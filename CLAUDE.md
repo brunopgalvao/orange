@@ -12,7 +12,7 @@ OrangeSDK is a framework for EVM-compatible solochains: a from-scratch RISC-V de
 
 ## Codex reference
 
-The long arc (vision, strategy, decisions, research) lives in the codex at `/Users/bruno/src/projects/solochain/solochain-codex/`. Before shaping the product, read in order: `company/vision.md`, `product/solo/vision.md`, `product/solo/features/README.md`, `product/solo/ideas/README.md`, `decisions/README.md`. Durable insights go back to the codex, not here. Architecture design doc: https://claude.ai/artifact/CZuDJPFeGe3piYY9MZJ8Gd
+The long arc (vision, strategy, decisions, research) lives in the codex at `/Users/bruno/src/projects/orangesdk/orangesdk-codex/`. Before shaping the product, read in order: `company/vision.md`, `product/solo/vision.md`, `product/solo/features/README.md`, `product/solo/ideas/README.md`, `decisions/README.md`. Durable insights go back to the codex, not here. Architecture design doc: https://claude.ai/artifact/CZuDJPFeGe3piYY9MZJ8Gd
 
 ## Layout
 
