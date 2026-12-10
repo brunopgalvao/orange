@@ -197,6 +197,9 @@ impl DriverStore {
             for (key, value) in &self.pending {
                 record(&mut bytes, key, value);
             }
+            // A write that failed part way left its first bytes behind:
+            // the batch goes after the last whole record, not after them.
+            self.journal.set_len(self.journal_len)?;
             self.journal.write_all(&bytes)?;
             self.journal.sync_data()?;
             self.journal_len += bytes.len() as u64;
@@ -444,6 +447,21 @@ mod tests {
         let mut cut = DriverStore::open(&dir).unwrap();
         assert_eq!(cut.take_loaded().0, live);
         assert_eq!(fs::metadata(dir.join(JOURNAL_FILE)).unwrap().len(), whole);
+        // What a write that failed part way left behind is overwritten by
+        // the retry, not kept before it, where it would cut off every
+        // record after it on the next open.
+        let mut journal = OpenOptions::new()
+            .append(true)
+            .open(dir.join(JOURNAL_FILE))
+            .unwrap();
+        journal.write_all(&[0xff, 0xff, 0, 0, 0, 0, 0]).unwrap();
+        drop(journal);
+        cut.pending.push((b"c".to_vec(), b"3".to_vec()));
+        cut.sync(None, &live).unwrap();
+        drop(cut);
+        let (retried, _) = DriverStore::open(&dir).unwrap().take_loaded();
+        assert_eq!(retried.get(b"c".as_slice()), Some(&b"3".to_vec()));
+        assert_eq!(retried.len(), live.len() + 1);
         // A header alone, and a key without its value, are cut short too.
         assert_eq!(replay(&[1, 0, 0, 0, 1, 0, 0, 0]).1, 0);
         assert_eq!(replay(&[1, 0, 0, 0, 1, 0, 0, 0, b'k']).1, 0);
