@@ -113,6 +113,7 @@ fn limits_default_to_the_constants() {
             max_ws_connections: 32,
             max_subscriptions: 128,
             log_matches_per_turn: 100_000,
+            log_bytes_per_turn: 32 << 20,
             max_message: MAX_BODY,
             ws_queue_bytes: 32 << 20,
             ping_ms: 30_000,

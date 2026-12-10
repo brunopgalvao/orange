@@ -112,6 +112,9 @@ pub struct Limits {
     /// Most log matches made for `logs` subscriptions in one turn
     /// ([`crate::subscriptions::LOG_MATCHES_PER_TURN`]).
     pub log_matches_per_turn: usize,
+    /// Most bytes of `logs` notifications sent in one turn
+    /// ([`crate::subscriptions::LOG_BYTES_PER_TURN`]).
+    pub log_bytes_per_turn: usize,
     /// Longest frame or message on a socket ([`crate::ws::MAX_MESSAGE`]).
     pub max_message: usize,
     /// Most bytes queued for one socket ([`crate::ws::WS_QUEUE_BYTES`]).
@@ -135,6 +138,7 @@ impl Default for Limits {
             max_ws_connections: crate::ws::MAX_WS_CONNECTIONS,
             max_subscriptions: crate::ws::MAX_SUBSCRIPTIONS,
             log_matches_per_turn: crate::subscriptions::LOG_MATCHES_PER_TURN,
+            log_bytes_per_turn: crate::subscriptions::LOG_BYTES_PER_TURN,
             max_message: crate::ws::MAX_MESSAGE,
             ws_queue_bytes: crate::ws::WS_QUEUE_BYTES,
             ping_ms: crate::ws::PING_MS,
@@ -572,6 +576,7 @@ impl Server {
             sockets: RefCell::new(Subscriptions::new(
                 limits.max_subscriptions,
                 limits.log_matches_per_turn,
+                limits.log_bytes_per_turn,
             )),
         }
     }

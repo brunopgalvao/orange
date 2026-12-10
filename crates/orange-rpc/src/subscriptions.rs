@@ -30,6 +30,10 @@ pub const BLOCKS_PER_TURN: u64 = 16;
 /// §8.7.3).
 pub const LOG_MATCHES_PER_TURN: usize = 100_000;
 
+/// Most bytes of `logs` notifications sent in one turn, one socket's queue
+/// ([`ws::WS_QUEUE_BYTES`]) (spec 20 §8.7.3).
+pub const LOG_BYTES_PER_TURN: usize = ws::WS_QUEUE_BYTES;
+
 /// What a subscription announces.
 enum Kind {
     Heads,
@@ -57,6 +61,9 @@ pub(crate) struct Subscriptions {
     max: usize,
     /// Most log matches made in one turn ([`LOG_MATCHES_PER_TURN`]).
     matches: usize,
+    /// Most bytes of `logs` notifications sent in one turn
+    /// ([`LOG_BYTES_PER_TURN`]).
+    bytes: usize,
     /// The logs of the block being announced, kept while a turn's matches
     /// run out before every subscription has read them.
     read: Option<Read>,
@@ -77,11 +84,11 @@ struct Look {
     next: u64,
 }
 
-/// The logs of the block at `height`, each with its view once a
-/// notification has carried it.
+/// The logs of the block at `height`, each with its view, as JSON text,
+/// once a notification has carried it.
 struct Read {
     height: u64,
-    logs: Vec<(BlockLog, Option<Value>)>,
+    logs: Vec<(BlockLog, Option<String>)>,
 }
 
 /// The pool's transaction hashes.
@@ -89,23 +96,23 @@ fn pool_hashes(rpc: &Rpc) -> BTreeSet<[u8; 32]> {
     rpc.node().mempool().iter().map(|tx| tx.hash).collect()
 }
 
-/// A notification of `result` under `id`, as a text frame.
-fn notification(id: &str, result: &Value) -> Vec<u8> {
-    let message = json!({
-        "jsonrpc": "2.0",
-        "method": "eth_subscription",
-        "params": { "subscription": id, "result": result },
-    });
-    ws::encode(opcode::TEXT, message.to_string().as_bytes())
+/// A notification of `result`, JSON text, under `id`, a `0x` hex id, as a
+/// text frame.
+fn notification(id: &str, result: &str) -> Vec<u8> {
+    let message = format!(
+        r#"{{"jsonrpc":"2.0","method":"eth_subscription","params":{{"subscription":"{id}","result":{result}}}}}"#
+    );
+    ws::encode(opcode::TEXT, message.as_bytes())
 }
 
 impl Subscriptions {
-    pub(crate) fn new(max: usize, matches: usize) -> Subscriptions {
+    pub(crate) fn new(max: usize, matches: usize, bytes: usize) -> Subscriptions {
         Subscriptions {
             sockets: BTreeMap::new(),
             next_socket: 0,
             max,
             matches,
+            bytes,
             read: None,
             seed: RandomState::new().hash_one(1u8),
             count: 0,
@@ -243,12 +250,16 @@ impl Subscriptions {
     /// Announces the blocks from `first` to the head, at most
     /// [`BLOCKS_PER_TURN`] of them, running the node's background work
     /// before each. Each `logs` subscription matches every log of the block
-    /// once; once a turn has made [`Subscriptions::matches`] matches, the
+    /// once, and a log's view is written once for all of them; once a turn
+    /// has made [`Subscriptions::matches`] matches or sent
+    /// [`Subscriptions::bytes`] bytes of their notifications, the
     /// subscriptions that have not read the block yet read it next turn.
+    /// A socket closed, as one whose queue overflowed is, is skipped.
     fn blocks(&mut self, rpc: &mut Rpc, first: u64) {
         let Ok(head) = rpc.block_number() else { return };
         let last = head.min(first.saturating_add(BLOCKS_PER_TURN - 1));
         let mut spent = 0;
+        let mut written = 0;
         for height in first..=last {
             rpc.run_background();
             let subs = || {
@@ -261,7 +272,8 @@ impl Subscriptions {
             let logs = subs().any(|s| matches!(s.kind, Kind::Logs(_)));
             let head = heads
                 .then(|| rpc.head_json(height).ok().flatten())
-                .flatten();
+                .flatten()
+                .map(|head| head.to_string());
             if logs && self.read.as_ref().is_none_or(|r| r.height != height) {
                 let logs = rpc.block_logs(height, &|_| true).unwrap_or_default();
                 let logs = logs.into_iter().map(|log| (log, None)).collect();
@@ -269,18 +281,21 @@ impl Subscriptions {
             }
             let mut cut = false;
             for open in self.sockets.values_mut() {
+                let socket = &open.socket;
                 for (id, sub) in open
                     .subscriptions
                     .iter_mut()
-                    .filter(|(_, s)| s.next <= height)
+                    .filter(|(_, s)| s.next <= height && socket.is_alive())
                 {
                     match &sub.kind {
                         Kind::Heads => {
                             if let Some(head) = &head {
-                                open.socket.send(notification(id, head));
+                                socket.send(notification(id, head));
                             }
                         }
-                        Kind::Logs(_) if spent > 0 && spent >= self.matches => {
+                        Kind::Logs(_)
+                            if spent > 0 && (spent >= self.matches || written >= self.bytes) =>
+                        {
                             cut = true;
                             continue;
                         }
@@ -290,8 +305,10 @@ impl Subscriptions {
                             for (log, view) in
                                 read.iter_mut().filter(|(l, _)| filter.matches(&l.log))
                             {
-                                let view = view.get_or_insert_with(|| log.view());
-                                open.socket.send(notification(id, view));
+                                let view = view.get_or_insert_with(|| log.view().to_string());
+                                let frame = notification(id, view);
+                                written += frame.len();
+                                socket.send(frame);
                             }
                         }
                         Kind::Pending => {}
@@ -342,7 +359,7 @@ impl Subscriptions {
                 .filter(|(_, s)| matches!(s.kind, Kind::Pending));
             for (id, _) in pending {
                 for hash in &new {
-                    open.socket.send(notification(id, hash));
+                    open.socket.send(notification(id, &hash.to_string()));
                 }
             }
         }
