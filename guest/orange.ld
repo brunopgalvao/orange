@@ -1,4 +1,4 @@
-/* OrangeSDK guest layout (spec 01 §3.2, 03 §7.2).
+/* orange guest layout (spec 01 §3.2, 03 §7.2).
  * Data lives below 4 GiB at the addresses the module will use. Code is given an
  * address only so the linker can resolve pc-relative references; the recompiler
  * never maps it into the instance's address space. */

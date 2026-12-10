@@ -1,5 +1,5 @@
 // ethers' WebSocketProvider and viem's webSocket transport against an
-// OrangeSDK node: ordinary calls over the socket, and the three
+// orange node: ordinary calls over the socket, and the three
 // subscriptions (spec 20 §8.7).
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
@@ -101,7 +101,7 @@ describe('ethers: WebSocketProvider', () => {
 describe('viem: webSocket transport', () => {
   const chain = defineChain({
     id: CHAIN_ID,
-    name: 'OrangeSDK devnet',
+    name: 'orange devnet',
     nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
     rpcUrls: { default: { http: [RPC], webSocket: [WS] } },
   });

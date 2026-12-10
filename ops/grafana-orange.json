@@ -1,7 +1,7 @@
 {
-  "title": "OrangeSDK node",
+  "title": "orange node",
   "uid": "orange-node",
-  "description": "Chain progress, kernel calls, peers and the mempool of OrangeSDK nodes (spec 11).",
+  "description": "Chain progress, kernel calls, peers and the mempool of orange nodes (spec 11).",
   "tags": [
     "orange"
   ],

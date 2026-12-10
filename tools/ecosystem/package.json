@@ -1,7 +1,7 @@
 {
   "name": "orange-ecosystem",
   "private": true,
-  "description": "Standard Ethereum clients (ethers, viem) against an OrangeSDK devnet",
+  "description": "Standard Ethereum clients (ethers, viem) against an orange devnet",
   "type": "module",
   "engines": {
     "node": ">=20"
