@@ -168,6 +168,24 @@ grep -q "scp -q -o BatchMode=yes" <<<"$dry" && grep -q "sudo.*/opt/orange/bin/or
 # and check-config refuses a key the node's user does not own.
 grep -q -e '-o\\ orange\\ -g\\ orange.*keys/validator.key' <<<"$dry" ||
     fail "deploy: --dry-run over ssh does not install the key owned by orange"
+# Files are staged in a private directory made for them, removed whatever
+# the install returns, never at a predictable name in the shared /tmp.
+grep -q 'mktemp\\ -d' <<<"$dry" && ! grep -q ":/tmp/" <<<"$dry" &&
+    grep -q -e 'keys/validator.key\\;\\ s=\\$\\?\\;\\ rm\\ -rf' <<<"$dry" ||
+    fail "deploy: --dry-run over ssh does not stage files in a private directory it then removes"
+# Over an ssh that runs here with the remote /tmp in $WORK/remote, and a sudo
+# that refuses: a failed copy or a failed install leaves nothing staged.
+mkdir -p "$WORK/remote"
+printf '#!/bin/sh\nshift\nexec sh -c "$(printf %%s "$1" | sed "s| /tmp/orange-ops| %s/orange-ops|")"\n' "$WORK/remote" >"$WORK/fake-ssh"
+printf '#!/bin/sh\nexec cp "$1" "${2#*:}"\n' >"$WORK/fake-scp"
+chmod +x "$WORK/fake-ssh" "$WORK/fake-scp"
+for scp in false "$WORK/fake-scp"; do
+    if ORANGE_OPS_SSH="$WORK/fake-ssh" ORANGE_OPS_SCP=$scp ORANGE_OPS_SUDO=false \
+        "$OPS" --inventory "$WORK/inventory.ssh" --hosts val-0 configure --network "$WORK/network" >/dev/null 2>&1; then
+        fail "deploy: configure over ssh succeeds with a sudo that refuses"
+    fi
+    [ -z "$(ls -A "$WORK/remote")" ] || fail "deploy: a failed configure over ssh left $(ls "$WORK/remote") staged"
+done
 refused=$(ORANGE_USER=nobody ORANGE_ROOT="$WORK/hosts/val-0" ORANGE_SERVICE=process \
     bash "$WORK/hosts/val-0/opt/orange/bin/orange-host" check-config 2>&1) || true
 grep -q "not by nobody" <<<"$refused" || fail "deploy: check-config passes a key the node's user does not own: $refused"

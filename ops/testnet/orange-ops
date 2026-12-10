@@ -197,11 +197,26 @@ put() {
         do_run mkdir -p "$(dirname "$root$dest")"
         do_run install -m "$mode" "$file" "$root$dest"
     else
-        local tmp=/tmp/orange-ops.$$.$(basename "$dest")
+        # Staged in a directory of the ssh user's own (mode 0700), not at a
+        # name in the shared /tmp another user could take first, and removed
+        # whether or not the copy or the install succeeds.
+        local dir tmp
         # shellcheck disable=SC2086
-        do_run $SCP "$file" "${SSHS[i]}:$tmp"
+        if [ "$DRY" = 1 ]; then
+            show $SSH "${SSHS[i]}" "mktemp -d /tmp/orange-ops.XXXXXXXX"
+            dir='<staging>'
+        else
+            dir=$($SSH "${SSHS[i]}" "mktemp -d /tmp/orange-ops.XXXXXXXX")
+        fi
+        tmp=$dir/$(basename "$dest")
         # shellcheck disable=SC2086
-        do_run $SSH "${SSHS[i]}" "$SUDO install -D -m $mode -o ${owner%%:*} -g ${owner##*:} $tmp $dest && rm -f $tmp"
+        do_run $SCP "$file" "${SSHS[i]}:$tmp" || {
+            # shellcheck disable=SC2086
+            $SSH "${SSHS[i]}" "rm -rf $dir"
+            die "${NAMES[i]}: copying $file failed"
+        }
+        # shellcheck disable=SC2086
+        do_run $SSH "${SSHS[i]}" "$SUDO install -D -m $mode -o ${owner%%:*} -g ${owner##*:} $tmp $dest; s=\$?; rm -rf $dir; exit \$s"
     fi
 }
 
