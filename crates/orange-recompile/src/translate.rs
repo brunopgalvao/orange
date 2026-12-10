@@ -653,9 +653,11 @@ impl<'a> Ctx<'a> {
                 rs2,
                 off: offset,
             }],
+            // A register-immediate or register-register operation into `zero`
+            // is a nop: it neither traps nor changes state, so it is deleted.
+            Rv::OpImm { rd: Reg::ZERO, .. } | Rv::Op { rd: Reg::ZERO, .. } | Rv::Fence => vec![],
             Rv::OpImm { op, rd, rs1, imm } => vec![Instruction::AluImm { op, rd, rs1, imm }],
             Rv::Op { op, rd, rs1, rs2 } => vec![Instruction::Alu { op, rd, rs1, rs2 }],
-            Rv::Fence => vec![],
             Rv::Ecall | Rv::Ebreak | Rv::Unimp => vec![Instruction::Trap],
             Rv::Lr { width, rd, rs1 } => vec![Instruction::Load {
                 width: load_width(width),
@@ -712,7 +714,7 @@ impl<'a> Ctx<'a> {
         }
         blocks.push(current);
         // Blocks must be non-empty; a block that translated to nothing (only
-        // fences, or a consumed jalr) gets an explicit fallthrough-free form.
+        // fences and nops, or a consumed jalr) gets an explicit placeholder.
         for b in &mut blocks {
             if b.is_empty() {
                 b.push(Instruction::AluImm {
@@ -1706,6 +1708,48 @@ mod tests {
         );
         let boxed: Box<dyn std::error::Error> = Box::new(RecompileError::NoExports);
         assert!(boxed.to_string().contains("export"));
+    }
+
+    #[test]
+    fn nop_equivalents_are_deleted() {
+        // nop ; c.nop ; c.li zero, 1 ; mul zero, a0, a1 ; addi a0, a0, 1 ; ret
+        let mut code: Vec<u8> = addi(0, 0, 0).to_le_bytes().to_vec();
+        code.extend(0x0001u16.to_le_bytes());
+        code.extend(0x4005u16.to_le_bytes());
+        for w in [enc_r(0x33, 0, 1, 0, 10, 11), addi(10, 10, 1), RET] {
+            code.extend(w.to_le_bytes());
+        }
+        let mut inp = input(&[], vec![], vec![]);
+        inp.text.size = code.len() as u64;
+        inp.text.bytes = code;
+        let m = module_of(&inp);
+        assert_eq!(
+            m.blocks,
+            vec![vec![
+                Instruction::AluImm {
+                    op: AluImmOp::Addi,
+                    rd: Reg::A0,
+                    rs1: Reg::A0,
+                    imm: 1
+                },
+                Instruction::JumpIndirect {
+                    rs1: Reg::RA,
+                    off: 0
+                },
+            ]]
+        );
+        // A block holding nothing but a nop keeps the placeholder.
+        let words = [enc_b(0, 0, 0, 8), addi(0, 0, 0), RET];
+        let m = module_of(&input(&words, vec![], vec![]));
+        assert_eq!(
+            m.blocks[1],
+            vec![Instruction::AluImm {
+                op: AluImmOp::Addi,
+                rd: Reg::ZERO,
+                rs1: Reg::ZERO,
+                imm: 0
+            }]
+        );
     }
 
     #[test]
