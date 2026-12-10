@@ -281,11 +281,15 @@ fn trust_key(args: &[String]) -> Result<String, String> {
             .ok_or_else(|| format!("{rpc}: the chain has adopted no threshold key yet"))?;
         keys.push((rpc.to_owned(), key.to_owned(), answer["keyId"].clone()));
     }
-    let (_, first, _) = keys.first().ok_or("--rpc names no node")?;
-    if keys.iter().any(|(_, key, _)| key != first) {
+    let (_, first, first_id) = keys.first().ok_or("--rpc names no node")?;
+    // The id sets the key set's horizon (spec 22 §7.5), so it must agree too.
+    if keys
+        .iter()
+        .any(|(_, key, id)| key != first || id != first_id)
+    {
         let said: Vec<String> = keys
             .iter()
-            .map(|(rpc, key, id)| format!("{rpc}: key set {id} {}", &key[..18]))
+            .map(|(rpc, key, id)| format!("{rpc}: key set {id} {}", key.get(..18).unwrap_or(key)))
             .collect();
         return Err(format!(
             "the nodes report different keys; ask again: {}",

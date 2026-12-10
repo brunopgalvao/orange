@@ -926,6 +926,20 @@ fn trust_key_needs_every_node_to_agree() {
         "{split}"
     );
     assert!(split.contains("key set \"0x2\" 0xcccc"), "{split}");
+    // The key set's id sets how far it is trusted, so one node alone does
+    // not decide it either; and a malformed key is reported, not sliced.
+    let later = fake_node(json!({"keyId": "0x9", "groupKey": format!("0x{}", "aa".repeat(96))}));
+    let split = trust(&format!("{a},{later}")).unwrap_err();
+    assert!(
+        split.contains(&format!("{later}: key set \"0x9\" 0xaaaa")),
+        "{split}"
+    );
+    let short = fake_node(json!({"keyId": "0x2", "groupKey": "0x1"}));
+    let split = trust(&format!("{a},{short}")).unwrap_err();
+    assert!(
+        split.ends_with(&format!("{short}: key set \"0x2\" 0x1")),
+        "{split}"
+    );
     assert_eq!(
         trust(&none),
         Err(format!(
