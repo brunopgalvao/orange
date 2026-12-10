@@ -75,6 +75,10 @@ pub enum RecompileError {
     UnknownReloc { address: u64, r_type: u32 },
     /// A data relocation outside its section.
     DataRelocOutOfRange { address: u64 },
+    /// A section that wraps past the end of the address space, a data
+    /// section past the 32-bit guest address space, `.bss` starting inside
+    /// `.data`, or a heap that would start past 4 GiB.
+    Layout { section: &'static str },
     /// No `orange_export_*` symbol.
     NoExports,
     /// The produced module failed validation; a recompiler bug.
@@ -104,6 +108,9 @@ impl fmt::Display for RecompileError {
             }
             RecompileError::DataRelocOutOfRange { address } => {
                 write!(f, "data relocation outside its section at {address:#x}")
+            }
+            RecompileError::Layout { section } => {
+                write!(f, "{section} lies outside the guest address space")
             }
             RecompileError::NoExports => write!(f, "no orange_export_* symbol"),
             RecompileError::Validation(e) => write!(f, "produced module failed validation: {e:?}"),
@@ -162,6 +169,12 @@ const fn is_call(rd: Reg) -> bool {
 }
 
 fn decode_text(input: &Input) -> Result<(Vec<Decoded>, HashMap<u64, usize>), RecompileError> {
+    // Every instruction address and the address after it fit below the end.
+    input
+        .text
+        .address
+        .checked_add(input.text.bytes.len() as u64)
+        .ok_or(RecompileError::Layout { section: ".text" })?;
     let mut insns = Vec::new();
     let mut index_of = HashMap::new();
     let mut offset = 0usize;
@@ -252,8 +265,10 @@ impl<'a> Ctx<'a> {
         u32::try_from(i).expect("import count fits u32")
     }
 
+    /// A relocation offset outside the text wraps to an address that names
+    /// no instruction, so the relocation is reported rather than overflowing.
     fn reloc_address(&self, r: &Reloc) -> u64 {
-        self.input.text.address + r.offset
+        self.input.text.address.wrapping_add(r.offset)
     }
 
     fn collect_facts(&mut self) -> Result<(), RecompileError> {
@@ -892,6 +907,15 @@ fn lower_amo(op: AmoOp, width: AmoWidth, rd: Reg, rs1: Reg, rs2: Reg) -> Option<
     ])
 }
 
+/// The end of `len` bytes at `address`, if it lies within the 32-bit guest
+/// address space.
+fn end_of(address: u64, len: u64, section: &'static str) -> Result<u64, RecompileError> {
+    address
+        .checked_add(len)
+        .filter(|end| u32::try_from(*end).is_ok())
+        .ok_or(RecompileError::Layout { section })
+}
+
 fn page_up(v: u64) -> u64 {
     v.div_ceil(u64::from(PAGE)) * u64::from(PAGE)
 }
@@ -903,7 +927,7 @@ fn patch_data(
     base: u64,
 ) -> Result<(), RecompileError> {
     for r in relocs {
-        let address = base + r.offset;
+        let address = base.wrapping_add(r.offset);
         let width = match r.r_type {
             reloc::R_RISCV_64 => 8,
             reloc::R_RISCV_32 => 4,
@@ -950,23 +974,36 @@ pub fn recompile(input: &Input, options: &Options) -> Result<Vec<u8>, RecompileE
     } else {
         0x1_0000
     };
-    let rodata_end = rodata_base + rodata.len() as u64;
+    let rodata_end = end_of(rodata_base, rodata.len() as u64, ".rodata")?;
     let (data_base, bss_size) = match (input.data.size > 0, input.bss.size > 0) {
-        (true, true) => (
-            input.data.address,
-            (input.bss.address + input.bss.size) - (input.data.address + data.len() as u64),
-        ),
-        (true, false) => (input.data.address, 0),
-        (false, true) => (input.bss.address, input.bss.size),
+        (true, true) => {
+            let data_end = end_of(input.data.address, data.len() as u64, ".data")?;
+            let bss_end = end_of(input.bss.address, input.bss.size, ".bss")?;
+            if input.bss.address < data_end {
+                return Err(RecompileError::Layout { section: ".bss" });
+            }
+            (input.data.address, bss_end - data_end)
+        }
+        (true, false) => {
+            end_of(input.data.address, data.len() as u64, ".data")?;
+            (input.data.address, 0)
+        }
+        (false, true) => {
+            end_of(input.bss.address, input.bss.size, ".bss")?;
+            (input.bss.address, input.bss.size)
+        }
         (false, false) => (page_up(rodata_end) + u64::from(PAGE), 0),
     };
+    // At most `u32::MAX`: the sections checked above end there.
     let data_end = data_base + data.len() as u64 + bss_size;
+    let heap_base = u32::try_from(page_up(data_end) + u64::from(PAGE))
+        .map_err(|_| RecompileError::Layout { section: "heap" })?;
     b.layout.ro_base = rodata_base as u32;
     b.layout.ro_size = rodata.len() as u32;
     b.layout.rw_base = data_base as u32;
     b.layout.data_size = data.len() as u32;
     b.layout.bss_size = bss_size as u32;
-    b.layout.heap_base = (page_up(data_end) + u64::from(PAGE)) as u32;
+    b.layout.heap_base = heap_base;
     b.layout.heap_max = options.heap_max;
     b.layout.stack_top = options.stack_top;
     b.layout.stack_base = options.stack_top - options.stack_size;
@@ -1641,6 +1678,57 @@ mod tests {
     }
 
     #[test]
+    fn crafted_section_addresses_are_layout_errors() {
+        let layout = |section| Err(RecompileError::Layout { section });
+        let section = |address, len: usize, size| Section {
+            address,
+            bytes: vec![0; len],
+            size,
+        };
+        // Code ending past the end of the address space.
+        let mut inp = input(&[RET, RET], vec![], vec![]);
+        inp.text.address = u64::MAX - 3;
+        inp.symbols[0].value = inp.text.address;
+        assert_eq!(recompile(&inp, &Options::default()), layout(".text"));
+        // Each data section ending past 4 GiB.
+        let mut inp = input(&[RET], vec![], vec![]);
+        inp.rodata = section(0xFFFF_FFF0, 0x20, 0x20);
+        assert_eq!(recompile(&inp, &Options::default()), layout(".rodata"));
+        let mut inp = input(&[RET], vec![], vec![]);
+        inp.data = section(0xFFFF_FFF0, 0x20, 0x20);
+        assert_eq!(recompile(&inp, &Options::default()), layout(".data"));
+        inp.bss = section(0x1_0000_0000, 0, 8);
+        assert_eq!(recompile(&inp, &Options::default()), layout(".data"));
+        inp.data = section(0x1_2000, 8, 8);
+        assert_eq!(recompile(&inp, &Options::default()), layout(".bss"));
+        let mut inp = input(&[RET], vec![], vec![]);
+        inp.bss = section(u64::MAX, 0, 8);
+        assert_eq!(recompile(&inp, &Options::default()), layout(".bss"));
+        // A .bss that starts inside .data.
+        let mut inp = input(&[RET], vec![], vec![]);
+        inp.data = section(0x1_2000, 16, 16);
+        inp.bss = section(0x1_2008, 0, 64);
+        assert_eq!(recompile(&inp, &Options::default()), layout(".bss"));
+        // Data ending in the last page leaves no room for the heap.
+        let mut inp = input(&[RET], vec![], vec![]);
+        inp.data = section(0xFFFF_F000, 16, 16);
+        assert_eq!(recompile(&inp, &Options::default()), layout("heap"));
+        // Relocation offsets far past their section wrap instead of overflowing.
+        let call = rel(u64::MAX, reloc::R_RISCV_CALL, func("f", 0), 0);
+        assert_eq!(
+            recompile(&input(&[RET], vec![], vec![call]), &Options::default()),
+            Err(RecompileError::BrokenCallPair { address: TEXT - 1 })
+        );
+        let mut inp = input(&[RET], vec![], vec![]);
+        inp.data = section(0x1_2000, 8, 8);
+        inp.data_relocs = vec![rel(u64::MAX, reloc::R_RISCV_64, func("f", 0), 0)];
+        assert_eq!(
+            recompile(&inp, &Options::default()),
+            Err(RecompileError::DataRelocOutOfRange { address: 0x1_1FFF })
+        );
+    }
+
+    #[test]
     fn exports_and_validation() {
         let mut inp = input(&[RET], vec![], vec![]);
         inp.symbols.clear();
@@ -1695,6 +1783,10 @@ mod tests {
             (
                 RecompileError::DataRelocOutOfRange { address: 16 },
                 "data relocation outside its section at 0x10",
+            ),
+            (
+                RecompileError::Layout { section: ".bss" },
+                ".bss lies outside the guest address space",
             ),
             (RecompileError::NoExports, "no orange_export_* symbol"),
         ];
