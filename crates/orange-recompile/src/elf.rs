@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use object::read::elf::{ElfFile64, FileHeader};
 use object::{
     Endianness, Object, ObjectSection, ObjectSymbol, RelocationFlags, RelocationTarget,
-    SectionIndex,
+    SectionFlags, SectionIndex,
 };
 
 /// Relocation types used by the recompiler (ELF `R_RISCV_*`).
@@ -96,6 +96,9 @@ pub enum ElfError {
     Section(&'static str),
     /// A relocation refers to a symbol the loader cannot resolve.
     Relocation(u64),
+    /// A non-empty allocated section other than `.text`, `.rodata`, `.data`
+    /// and `.bss`, whose contents and relocations the module would not carry.
+    Unhandled(String),
 }
 
 impl std::fmt::Display for ElfError {
@@ -104,6 +107,7 @@ impl std::fmt::Display for ElfError {
             ElfError::Parse(m) => write!(f, "cannot parse ELF: {m}"),
             ElfError::Section(n) => write!(f, "missing or unreadable section {n}"),
             ElfError::Relocation(o) => write!(f, "unresolvable relocation at offset {o:#x}"),
+            ElfError::Unhandled(n) => write!(f, "unhandled allocated section {n}"),
         }
     }
 }
@@ -111,6 +115,9 @@ impl std::fmt::Display for ElfError {
 impl std::error::Error for ElfError {}
 
 type Elf<'a> = ElfFile64<'a, Endianness>;
+
+/// The allocated sections the recompiler places in the module.
+const LOADED: [&str; 4] = [".text", ".rodata", ".data", ".bss"];
 
 fn load_section(file: &Elf<'_>, name: &'static str, loaded: bool) -> Result<Section, ElfError> {
     let Some(section) = file.section_by_name(name) else {
@@ -201,6 +208,18 @@ impl Input {
         let text_section = file
             .section_by_name(".text")
             .ok_or(ElfError::Section(".text"))?;
+        for section in file.sections() {
+            // An ELF file only yields ELF section flags.
+            #[rustfmt::skip]
+            let SectionFlags::Elf { sh_flags, .. } = section.flags() else { unreachable!() };
+            let name = section.name().unwrap_or_default();
+            if sh_flags.contains(object::elf::SHF_ALLOC)
+                && section.size() > 0
+                && !LOADED.contains(&name)
+            {
+                return Err(ElfError::Unhandled(name.to_owned()));
+            }
+        }
         let text_index = Some(text_section.index());
         let symbols = symbol_table(&file, text_index);
         Ok(Input {
@@ -365,6 +384,34 @@ mod tests {
         let mut bytes = HELLO.to_vec();
         bytes[size_at..size_at + 8].copy_from_slice(&0xFFFF_FFFFu64.to_le_bytes());
         assert_eq!(Input::load(&bytes), Err(ElfError::Section(".rodata")));
+    }
+
+    #[test]
+    fn other_allocated_sections_are_rejected() {
+        // Rename .rodata in the section header string table: its bytes would
+        // otherwise be dropped from the module without a word.
+        let file: Elf<'_> = ElfFile64::parse(HELLO).unwrap();
+        let (start, len) = file
+            .section_by_name(".shstrtab")
+            .unwrap()
+            .file_range()
+            .unwrap();
+        let start = usize::try_from(start).unwrap();
+        let names = start..start + usize::try_from(len).unwrap();
+        let mut bytes = HELLO.to_vec();
+        let pos = bytes[names.clone()]
+            .windows(9)
+            .position(|w| w == b"\0.rodata\0")
+            .unwrap();
+        bytes[names.start + pos + 2] = b'x';
+        assert_eq!(
+            Input::load(&bytes),
+            Err(ElfError::Unhandled(".xodata".to_owned()))
+        );
+        assert_eq!(
+            ElfError::Unhandled(".xodata".to_owned()).to_string(),
+            "unhandled allocated section .xodata"
+        );
     }
 
     #[test]
