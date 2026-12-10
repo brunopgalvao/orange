@@ -15,7 +15,7 @@ use crate::Rpc;
 use crate::filter::Filter;
 use crate::hex::data;
 use crate::http::wait_while;
-use crate::methods::{RpcError, param_str};
+use crate::methods::{BlockLog, RpcError, param_str};
 use crate::ws::{self, Socket, opcode};
 
 /// How often the pool is looked at for `newPendingTransactions` (spec 20
@@ -24,6 +24,11 @@ pub const PENDING_MS: u64 = 200;
 
 /// Most blocks announced in one turn (spec 20 §8.7.3).
 pub const BLOCKS_PER_TURN: u64 = 16;
+
+/// Most log matches made for `logs` subscriptions in one turn, a block's
+/// logs counted once for each subscription that reads them (spec 20
+/// §8.7.3).
+pub const LOG_MATCHES_PER_TURN: usize = 100_000;
 
 /// What a subscription announces.
 enum Kind {
@@ -50,6 +55,11 @@ pub(crate) struct Subscriptions {
     next_socket: u64,
     /// Most subscriptions one socket holds.
     max: usize,
+    /// Most log matches made in one turn ([`LOG_MATCHES_PER_TURN`]).
+    matches: usize,
+    /// The logs of the block being announced, kept while a turn's matches
+    /// run out before every subscription has read them.
+    read: Option<Read>,
     /// Random per server, so that ids cannot be guessed.
     seed: u64,
     count: u64,
@@ -64,6 +74,13 @@ struct Look {
     seen: BTreeSet<[u8; 32]>,
     at: Instant,
     next: u64,
+}
+
+/// The logs of the block at `height`, each with its view once a
+/// notification has carried it.
+struct Read {
+    height: u64,
+    logs: Vec<(BlockLog, Option<Value>)>,
 }
 
 /// The pool's transaction hashes.
@@ -82,11 +99,13 @@ fn notification(id: &str, result: &Value) -> Vec<u8> {
 }
 
 impl Subscriptions {
-    pub(crate) fn new(max: usize) -> Subscriptions {
+    pub(crate) fn new(max: usize, matches: usize) -> Subscriptions {
         Subscriptions {
             sockets: BTreeMap::new(),
             next_socket: 0,
             max,
+            matches,
+            read: None,
             seed: RandomState::new().hash_one(1u8),
             count: 0,
             pool: None,
@@ -221,52 +240,68 @@ impl Subscriptions {
     }
 
     /// Announces the blocks from `first` to the head, at most
-    /// [`BLOCKS_PER_TURN`] of them.
+    /// [`BLOCKS_PER_TURN`] of them, running the node's background work
+    /// before each. Each `logs` subscription matches every log of the block
+    /// once; once a turn has made [`Subscriptions::matches`] matches, the
+    /// subscriptions that have not read the block yet read it next turn.
     fn blocks(&mut self, rpc: &mut Rpc, first: u64) {
         let Ok(head) = rpc.block_number() else { return };
         let last = head.min(first.saturating_add(BLOCKS_PER_TURN - 1));
+        let mut spent = 0;
         for height in first..=last {
-            let due = |s: &&Subscription| s.next <= height;
-            let subs = || self.sockets.values().flat_map(|o| o.subscriptions.values());
-            let heads = subs().filter(due).any(|s| matches!(s.kind, Kind::Heads));
-            let filters: Vec<Filter> = subs()
-                .filter(due)
-                .filter_map(|s| match &s.kind {
-                    Kind::Logs(f) => Some(f.clone()),
-                    _ => None,
-                })
-                .collect();
+            rpc.run_background();
+            let subs = || {
+                self.sockets
+                    .values()
+                    .flat_map(|o| o.subscriptions.values())
+                    .filter(|s| s.next <= height)
+            };
+            let heads = subs().any(|s| matches!(s.kind, Kind::Heads));
+            let logs = subs().any(|s| matches!(s.kind, Kind::Logs(_)));
             let head = heads
                 .then(|| rpc.head_json(height).ok().flatten())
                 .flatten();
-            let logs = if filters.is_empty() {
-                Vec::new()
-            } else {
-                let keep = |log: &_| filters.iter().any(|f| f.matches(log));
-                rpc.block_logs(height, &keep).unwrap_or_default()
-            };
+            if logs && self.read.as_ref().is_none_or(|r| r.height != height) {
+                let logs = rpc.block_logs(height, &|_| true).unwrap_or_default();
+                let logs = logs.into_iter().map(|log| (log, None)).collect();
+                self.read = Some(Read { height, logs });
+            }
+            let mut cut = false;
             for open in self.sockets.values_mut() {
                 for (id, sub) in open
                     .subscriptions
                     .iter_mut()
                     .filter(|(_, s)| s.next <= height)
                 {
-                    sub.next = height + 1;
                     match &sub.kind {
                         Kind::Heads => {
                             if let Some(head) = &head {
                                 open.socket.send(notification(id, head));
                             }
                         }
+                        Kind::Logs(_) if spent > 0 && spent >= self.matches => {
+                            cut = true;
+                            continue;
+                        }
                         Kind::Logs(filter) => {
-                            for (_, view) in logs.iter().filter(|(log, _)| filter.matches(log)) {
+                            let read = self.read.as_mut().map_or(&mut [][..], |r| &mut r.logs);
+                            spent += read.len();
+                            for (log, view) in
+                                read.iter_mut().filter(|(l, _)| filter.matches(&l.log))
+                            {
+                                let view = view.get_or_insert_with(|| log.view());
                                 open.socket.send(notification(id, view));
                             }
                         }
                         Kind::Pending => {}
                     }
+                    sub.next = height + 1;
                 }
             }
+            if cut {
+                return;
+            }
+            self.read = None;
         }
     }
 

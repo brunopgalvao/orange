@@ -352,7 +352,9 @@ A socket's reader hands the node one message at a time and reads the next only o
 
 Any other kind, `syncing` included, gets -32602 `unsupported subscription kind: <kind>`. A socket holds at most `MAX_SUBSCRIPTIONS` (128) subscriptions; one more is refused with -32000 `too many subscriptions on this connection, the limit is 128`.
 
-The node's thread sends notifications after the requests of its turn (§8.6), for at most `BLOCKS_PER_TURN` (16) blocks a turn, so a node that executed many blocks at once announces them over several turns and is never held by them. A block is read only for the subscriptions that want it: its header for `newHeads`, its receipts for `logs`.
+The node's thread sends notifications after the requests of its turn (§8.6), for at most `BLOCKS_PER_TURN` (16) blocks a turn, running the node's background work before each, so a node that executed many blocks at once announces them over several turns and is never held by them. A block is read only for the subscriptions that want it: its header for `newHeads`, its receipts for `logs`, read once for every `logs` subscription. Each `logs` subscription matches each log of the block once, its filter's addresses and topic alternatives kept sorted so that a match costs a bisection, not a walk through 1 000 of them. A turn makes at most `LOG_MATCHES_PER_TURN` (100 000) matches, a block's logs counted once for each subscription that reads them, and always lets one subscription read a block: once they are spent, the subscriptions that have not read the block read it the next turn, each still in order. The 32 sockets of 128 subscriptions each that one client may open therefore delay notifications on a block of many logs, never the node's steps.
+
+Before 2026-12-10 every `logs` filter was copied and matched twice against every log of up to 16 blocks a turn, with no bound on the work: 4 096 subscriptions of 1 000 addresses each and blocks of thousands of logs held the node's thread for tens of seconds a turn.
 
 #### 8.7.4 What one socket can cost the node
 
