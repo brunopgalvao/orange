@@ -69,7 +69,8 @@ pub(crate) struct Subscriptions {
 }
 
 /// The last look at the pool for `newPendingTransactions`: the hashes it
-/// held then, when it was, and the first block not yet looked at.
+/// held then, with those seen or announced before while blocks remain to
+/// be looked at, when it was, and the first block not yet looked at.
 struct Look {
     seen: BTreeSet<[u8; 32]>,
     at: Instant,
@@ -309,7 +310,9 @@ impl Subscriptions {
     /// transactions the pool holds, or the blocks executed since hold (at
     /// most [`BLOCKS_PER_TURN`] of them a look), that the pool did not hold
     /// at the last look: a transaction pooled and mined between two looks
-    /// is announced all the same.
+    /// is announced all the same. One seen at a look stays seen until the
+    /// blocks executed by then are read, so that it is not announced again
+    /// from a block a later look reads.
     fn pending(&mut self, rpc: &mut Rpc) {
         let Some(look) = &self.pool else { return };
         if look.at.elapsed() < Duration::from_millis(PENDING_MS) {
@@ -343,8 +346,15 @@ impl Subscriptions {
                 }
             }
         }
+        // While blocks remain to be read, what was seen or announced may
+        // still lie in them, and stays seen until they are read.
+        let mut seen = now;
+        if next <= head {
+            seen.extend(look.seen.iter().copied());
+            seen.extend(told);
+        }
         self.pool = Some(Look {
-            seen: now,
+            seen,
             at: Instant::now(),
             next,
         });

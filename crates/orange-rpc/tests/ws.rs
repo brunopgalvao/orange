@@ -676,6 +676,55 @@ fn a_socket_serves_every_method_and_the_three_subscriptions() {
     until(s, &mut rpc, || (server.sockets() == 0).then_some(()));
 }
 
+/// A transaction announced from the pool and mined in a block that the
+/// next look at the pool does not reach, more than [`BLOCKS_PER_TURN`]
+/// blocks on, is not announced again from that block (spec 20 §8.7.3).
+#[test]
+fn a_pending_transaction_is_announced_once_however_far_behind_the_looks_are() {
+    let alice = Wallet::new(1);
+    let mut rpc = Rpc::new(node(&alice));
+    let listener = bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::start(listener, Limits::default());
+    let s = &server;
+    let mut client = Client::connect(addr, "");
+    opened(s, &mut rpc, &mut client);
+    let sub = ask(
+        s,
+        &mut rpc,
+        &mut client,
+        &request(1, "eth_subscribe", &json!(["newPendingTransactions"])),
+    );
+    let pending = sub["result"].as_str().unwrap().to_owned();
+    let transfer = |nonce| {
+        alice.legacy(&Fields {
+            nonce,
+            to: Some([9; 20]),
+            value: 1,
+            gas_limit: 21_000,
+            data: &[],
+        })
+    };
+    // A transaction queued behind a nonce gap is announced from the pool.
+    let gapped = send_raw(&mut rpc, &transfer(1));
+    let announced = message(s, &mut rpc, &mut client);
+    assert_eq!(announced["params"]["subscription"], pending.as_str());
+    assert_eq!(announced["params"]["result"], gapped.as_str());
+    // More empty blocks than one look reaches, then one that mines it
+    // behind the transaction that fills the gap: that one is announced
+    // from the block, the gapped one not again, and a third from the pool.
+    for _ in 0..=BLOCKS_PER_TURN {
+        mine(&mut rpc);
+    }
+    let filler = send_raw(&mut rpc, &transfer(0));
+    mine(&mut rpc);
+    let next = message(s, &mut rpc, &mut client);
+    assert_eq!(next["params"]["result"], filler.as_str(), "{next}");
+    let third = send_raw(&mut rpc, &transfer(2));
+    let next = message(s, &mut rpc, &mut client);
+    assert_eq!(next["params"]["result"], third.as_str(), "{next}");
+}
+
 /// The frames the client has got, once `n` of them are there and nothing
 /// more comes for 300 ms, without turning the server again.
 fn frames_after_one_turn(
