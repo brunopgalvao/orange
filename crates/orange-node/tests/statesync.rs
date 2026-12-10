@@ -14,7 +14,7 @@ use orange_abi::types::Genesis;
 use orange_abi::{Decode, Encode};
 use orange_host::hash::keccak256;
 use orange_node::statesync::{
-    Entry, Manifest, Offer, ServeLimits, SnapshotServer, StateSync, Summary, SyncEvent,
+    Entry, MAX_DEPTH, Manifest, Offer, ServeLimits, SnapshotServer, StateSync, Summary, SyncEvent,
     SyncRequest, SyncResponse, answer_unserved, combine, depth_for, finish, slice_of,
 };
 use orange_node::{Node, NodeConfig, NodeError, Sim, StoreConfig};
@@ -181,6 +181,7 @@ fn messages_round_trip_and_bad_ones_are_refused() {
         SyncRequest::Manifest { epoch: 3 },
         SyncRequest::Slice {
             epoch: 3,
+            depth: 4,
             slice: 7,
             after: Some([9; 32]),
         },
@@ -327,6 +328,7 @@ fn a_server_serves_the_latest_epochs_and_answers_every_request() {
             more,
         } = ask(SyncRequest::Slice {
             epoch: offers[0].epoch,
+            depth: manifest.depth,
             slice,
             after,
         })
@@ -351,11 +353,19 @@ fn a_server_serves_the_latest_epochs_and_answers_every_request() {
     let unavailable = [
         SyncRequest::Slice {
             epoch: offers[0].epoch,
+            depth: manifest.depth,
             slice: u32::MAX,
             after: None,
         },
         SyncRequest::Slice {
+            epoch: offers[0].epoch,
+            depth: MAX_DEPTH + 1,
+            slice: 0,
+            after: None,
+        },
+        SyncRequest::Slice {
             epoch: 99,
+            depth: 0,
             slice: 0,
             after: None,
         },
@@ -373,6 +383,7 @@ fn a_server_serves_the_latest_epochs_and_answers_every_request() {
     assert_eq!(
         ask(SyncRequest::Slice {
             epoch: offers[1].epoch,
+            depth: 0,
             slice: 0,
             after: None
         }),
@@ -759,6 +770,59 @@ fn a_peer_that_stops_serving_the_target_hands_it_to_others() {
     let mut peers = [halfway, honest()];
     drive(&mut sync, &node, &mut peers, 0, 3_000, &later);
     assert!(sync.done().is_some(), "{:?}", sync.failed());
+}
+
+/// Servers split a snapshot as their limits say, and a joining node takes
+/// whatever depth the manifest it accepted has: a slice request names that
+/// depth, and every server answers it at that depth. Before, a request named
+/// no depth, a server answered with its own slices, and a joining node that
+/// took its manifest from a server splitting otherwise banned every other
+/// server as a liar on its first slice; a single peer whose manifest named
+/// another depth (one of depth 0 is the record's root alone) got every
+/// honest server banned.
+#[test]
+fn servers_that_split_a_snapshot_differently_serve_each_others_manifests() {
+    let source = scratch("depths-source");
+    let genesis = chain();
+    let node = server(&source, &genesis, SMALL);
+    let offer = node.snapshot_server().unwrap().offers()[0];
+    let copy = scratch("depths-copy");
+    std::fs::create_dir_all(&copy).unwrap();
+    let served = node.snapshot_server().unwrap().path_for(offer.epoch);
+    std::fs::copy(&served, copy.join(served.file_name().unwrap())).unwrap();
+    let manifest = |answers: &dyn Answers| {
+        let request = SyncRequest::Manifest { epoch: offer.epoch }.to_bytes();
+        match SyncResponse::from_bytes(&answers.answer(&request)).unwrap() {
+            SyncResponse::Manifest(m) => m.depth,
+            other => panic!("{other:?}"),
+        }
+    };
+    let whole = std::rc::Rc::new(SnapshotServer::open(&copy, ServeLimits::default()).unwrap());
+    assert_eq!(manifest(&*whole), 0);
+    assert!(manifest(&node) >= 2);
+    // The manifest of one, whose sender then serves no slice, and the
+    // slices from the other: the shallow manifest first, then the deep one.
+    for first in [0, 1] {
+        let target = scratch(&format!("depths-target-{first}"));
+        let (_, mut sync) = joiner(&target, &genesis);
+        let other = whole.clone();
+        let shallow: Behaviour = Box::new(move |r, _| Some(other.answer(&r.to_bytes())));
+        let [sender, slices] = if first == 0 {
+            [shallow, honest()]
+        } else {
+            [honest(), shallow]
+        };
+        let mut sender = sender;
+        let manifest_only: Behaviour = Box::new(move |r, answer| match r {
+            SyncRequest::Slice { .. } => Some(SyncResponse::Unavailable.to_bytes()),
+            _ => sender(r, answer),
+        });
+        let mut peers = [manifest_only, slices];
+        drive(&mut sync, &node, &mut peers, 0, 3_000, &all(2));
+        let snapshot = sync.done().unwrap_or_else(|| panic!("{:?}", sync.failed()));
+        assert_eq!(snapshot.header.state_root, offer.state_root);
+        assert!(banned(&sync.take_events()).is_empty());
+    }
 }
 
 #[test]

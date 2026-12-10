@@ -79,9 +79,11 @@ pub enum SyncRequest {
     Offers,
     /// The header and manifest of one.
     Manifest { epoch: u64 },
-    /// A page of one slice: its entries above `after`.
+    /// A page of one slice of the snapshot split by `depth` path bits: its
+    /// entries above `after`.
     Slice {
         epoch: u64,
+        depth: u8,
         slice: u32,
         after: Option<Hash>,
     },
@@ -156,11 +158,12 @@ impl Encode for SyncRequest {
             }
             SyncRequest::Slice {
                 epoch,
+                depth,
                 slice,
                 after,
             } => {
                 e.raw(&[2]);
-                e.put(epoch).put(slice).put(after);
+                e.put(epoch).put(depth).put(slice).put(after);
             }
             SyncRequest::Handoffs { from, to } => {
                 e.raw(&[3]);
@@ -177,6 +180,7 @@ impl Decode for SyncRequest {
             1 => SyncRequest::Manifest { epoch: d.get()? },
             2 => SyncRequest::Slice {
                 epoch: d.get()?,
+                depth: d.get()?,
                 slice: d.get()?,
                 after: d.get()?,
             },
@@ -472,36 +476,55 @@ impl Served {
         }
     }
 
-    /// A page of `slice`: its entries above `after`, as many as fit in
-    /// the limits' bytes, at least one. It reads from the last mark at or
-    /// below `after`, every entry before which is at or below it, so that a
-    /// request costs at most a page more than its answer, whatever `after`.
-    fn page(&self, slice: u32, after: Option<Hash>) -> io::Result<SyncResponse> {
-        let (start, count) = *self
-            .starts
-            .get(slice as usize)
-            .ok_or_else(|| io::Error::other("no such slice"))?;
-        let marks = &self.marks[slice as usize];
-        let below = after.map_or(0, |a| marks.partition_point(|(path, _, _)| *path <= a));
-        let (start, skipped) = below
-            .checked_sub(1)
-            .map_or((start, 0), |i| (marks[i].1, marks[i].2));
+    /// A page of slice `slice` at `depth`, whatever depth this server
+    /// splits by: its entries above `after`, as many as fit in the limits'
+    /// bytes, at least one. The slice is a run of path order: several of
+    /// this server's slices in a row when `depth` is shallower, part of one
+    /// when it is deeper. Each of this server's slices is read from the last
+    /// mark below both the asked slice and `after`, every entry before which
+    /// is outside the page, so that a request costs at most a page and an
+    /// entry more than its answer, whatever `after`.
+    fn page(&self, depth: u8, slice: u32, after: Option<Hash>) -> io::Result<SyncResponse> {
+        if depth > MAX_DEPTH || u64::from(slice) >> depth != 0 {
+            return Err(io::Error::other("no such slice"));
+        }
+        let own = self.manifest.depth;
+        let (first, end) = if depth <= own {
+            (slice << (own - depth), (slice + 1) << (own - depth))
+        } else {
+            (slice >> (depth - own), (slice >> (depth - own)) + 1)
+        };
+        let first = after.map_or(first, |a| first.max(slice_of(&a, own)));
+        let below =
+            |path: &Hash| slice_of(path, depth) < slice || after.is_some_and(|a| *path <= a);
         let mut file = BufReader::new(File::open(self.snapshot.path())?);
-        file.seek(SeekFrom::Start(start))?;
         let mut entries = Vec::new();
         let mut bytes = 0;
-        for left in (0..count - skipped).rev() {
-            let (key, value) = read_entry(&mut file)?;
-            if after.is_some_and(|a| keccak256(&key) <= a) {
-                continue;
-            }
-            bytes += key.len() + value.len();
-            entries.push(Entry { key, value });
-            if bytes >= self.chunk_bytes && left > 0 {
-                return Ok(SyncResponse::Slice {
-                    entries,
-                    more: true,
-                });
+        for own_slice in first..end {
+            let (start, count) = self.starts[own_slice as usize];
+            let marks = &self.marks[own_slice as usize];
+            let (start, skipped) = marks
+                .partition_point(|(path, _, _)| below(path))
+                .checked_sub(1)
+                .map_or((start, 0), |i| (marks[i].1, marks[i].2));
+            file.seek(SeekFrom::Start(start))?;
+            for _ in skipped..count {
+                let (key, value) = read_entry(&mut file)?;
+                let path = keccak256(&key);
+                if slice_of(&path, depth) > slice {
+                    break;
+                }
+                if below(&path) {
+                    continue;
+                }
+                if bytes >= self.chunk_bytes {
+                    return Ok(SyncResponse::Slice {
+                        entries,
+                        more: true,
+                    });
+                }
+                bytes += key.len() + value.len();
+                entries.push(Entry { key, value });
             }
         }
         Ok(SyncResponse::Slice {
@@ -543,10 +566,11 @@ fn answer(served: &[Served], payload: &[u8]) -> Vec<u8> {
         }),
         Ok(SyncRequest::Slice {
             epoch,
+            depth,
             slice,
             after,
         }) => find(epoch)
-            .and_then(|s| s.page(slice, after).ok())
+            .and_then(|s| s.page(depth, slice, after).ok())
             .unwrap_or(SyncResponse::Unavailable),
         Ok(SyncRequest::Handoffs { .. }) => SyncResponse::Handoffs(Vec::new()),
         Err(_) => SyncResponse::Unavailable,
@@ -1465,7 +1489,7 @@ impl StateSync {
             );
             requests.push((peer, slice, None));
         }
-        let epoch = f.offer.epoch;
+        let (epoch, depth) = (f.offer.epoch, f.depth);
         if let Some(why) = failed {
             self.phase = Phase::Failed(why);
             return;
@@ -1473,6 +1497,7 @@ impl StateSync {
         for (peer, slice, after) in requests {
             let request = SyncRequest::Slice {
                 epoch,
+                depth,
                 slice,
                 after,
             };
@@ -1953,7 +1978,7 @@ mod tests {
         let served = Served::index(snapshot, limits).unwrap();
         // Pages of five entries of 24 bytes.
         let after = keccak256(&entries[20].0);
-        let page = served.page(0, Some(after)).unwrap();
+        let page = served.page(0, 0, Some(after)).unwrap();
         assert!(
             matches!(&page, SyncResponse::Slice { entries: got, more: true }
                 if got.len() == 5 && got[0].key == entries[21].0),
@@ -1961,7 +1986,7 @@ mod tests {
         );
         let last = keccak256(&entries[39].0);
         assert_eq!(
-            served.page(0, Some(last)).unwrap(),
+            served.page(0, 0, Some(last)).unwrap(),
             SyncResponse::Slice {
                 entries: Vec::new(),
                 more: false
@@ -1977,6 +2002,6 @@ mod tests {
             bytes[key] = entries[0].0[0] ^ flip;
         }
         fs::write(&path, &bytes).unwrap();
-        assert_eq!(served.page(0, Some(after)).unwrap(), page);
+        assert_eq!(served.page(0, 0, Some(after)).unwrap(), page);
     }
 }
