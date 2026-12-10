@@ -66,6 +66,9 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use k256::ecdsa::SigningKey;
+use orange_abi::Decode;
+use orange_abi::chain::ValidatorSet;
+use orange_abi::staking::ValidatorKey;
 use orange_host::hash::keccak256;
 use orange_node::PeerAddr;
 use orange_rpc::methods::{data, parse_hex};
@@ -471,22 +474,29 @@ fn summary(text: &str) -> String {
     )
 }
 
-/// Whether the genesis `v` lists validator `id` with DKG key `dkg_key`
-/// (where it has a `staking` object, which lists the DKG keys).
-fn check_listed(v: &Value, id: &[u8; 32], dkg_key: &[u8], who: &str) -> Result<(), String> {
-    let id = data(id);
-    let listed = v
-        .get("validators")
-        .and_then(Value::as_array)
-        .is_some_and(|ids| ids.iter().any(|i| i.as_str() == Some(id.as_str())));
-    if !listed {
-        return Err(format!("{who}: validator {id} is not in the genesis set"));
+/// Whether the genesis set `set` holds validator `id` and, where the genesis
+/// lists DKG keys (`keys`, from its `staking` object), lists `dkg_key` for
+/// it. Ids are compared as bytes, as the kernel does, so no spelling of an
+/// id escapes.
+fn check_listed(
+    set: &ValidatorSet,
+    keys: Option<&[ValidatorKey]>,
+    id: &[u8; 32],
+    dkg_key: &[u8],
+    who: &str,
+) -> Result<(), String> {
+    if !set.validators.0.iter().any(|v| v.id == *id) {
+        return Err(format!(
+            "{who}: validator {} is not in the genesis set",
+            data(id)
+        ));
     }
-    if let Some(staking) = v.get("staking") {
-        let listed = staking.get("keys").and_then(|k| k.get(&id));
-        if listed.and_then(Value::as_str) != Some(data(dkg_key).as_str()) {
+    if let Some(keys) = keys {
+        let listed = keys.iter().find(|k| k.id == *id);
+        if listed.map(|k| k.dkg_key.as_slice()) != Some(dkg_key) {
             return Err(format!(
-                "{who}: the genesis lists another DKG key for validator {id}, or none"
+                "{who}: the genesis lists another DKG key for validator {}, or none",
+                data(id)
             ));
         }
     }
@@ -512,10 +522,18 @@ fn verify_command(args: &[String]) -> Result<String, String> {
         ));
     }
     let v: Value = serde_json::from_str(&text).expect("genesis_hash parsed it");
+    let genesis = parse_genesis(&text).expect("genesis_hash parsed it");
+    let set = ValidatorSet::from_bytes(&genesis.validators).expect("parse_genesis encoded it");
+    let keys = v.get("staking").map(|_| {
+        crate::staking::parse_staking(&v)
+            .expect("parse_genesis parsed it")
+            .keys
+            .0
+    });
     let mut report = format!("{path}: genesis hash {} matches", data(&hash));
     if let Some(key) = key_argument(args)? {
         let mine = Operator::of_key(&key, "", None);
-        check_listed(&v, &mine.id, &mine.dkg_key, "--key-file")?;
+        check_listed(&set, keys.as_deref(), &mine.id, &mine.dkg_key, "--key-file")?;
         let _ = write!(
             report,
             "\n  your validator {} is in the set",
@@ -526,7 +544,13 @@ fn verify_command(args: &[String]) -> Result<String, String> {
     for card_path in args_all(args, "--operator") {
         let operator = read_card(&json_file(&card_path)?, chain_id)
             .map_err(|e| format!("{card_path}: {e}"))?;
-        check_listed(&v, &operator.id, &operator.dkg_key, &card_path)?;
+        check_listed(
+            &set,
+            keys.as_deref(),
+            &operator.id,
+            &operator.dkg_key,
+            &card_path,
+        )?;
         let _ = write!(
             report,
             "\n  operator {} ({}) is in the set",

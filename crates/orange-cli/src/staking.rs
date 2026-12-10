@@ -20,7 +20,8 @@
 //! and the handoff) is refused here, by name. `minStake` is
 //! in wei, as a balance is written in `alloc`. `keys` lists the DKG
 //! encryption key of each genesis validator that takes part in the DKG, as
-//! `orange key` prints it; a validator without one holds no share.
+//! `orange key` prints it; a validator without one holds no share. An id
+//! is listed at most once, however it is spelled.
 
 use orange_abi::codec::Seq;
 use orange_abi::rotation::HANDOFF_EPOCHS;
@@ -94,13 +95,19 @@ pub fn parse_staking(v: &Value) -> Result<StakingParams, String> {
         None => {}
         Some(Value::Object(entries)) => {
             for (id, key) in entries {
-                keys.push(ValidatorKey {
+                let key = ValidatorKey {
                     id: hex(Some(id), "validator id", 32)?
                         .try_into()
                         .ok()
                         .ok_or("genesis: staking.keys validator id must be 32 bytes")?,
                     dkg_key: hex(key.as_str(), "encryption key", 48)?,
-                });
+                };
+                // The kernel takes the first key listed for an id, so two
+                // spellings of one id would let the file say two things.
+                if keys.iter().any(|k: &ValidatorKey| k.id == key.id) {
+                    return Err(format!("genesis: staking.keys lists validator {id} twice"));
+                }
+                keys.push(key);
             }
         }
         Some(_) => return Err("genesis: staking.keys must be an object".to_owned()),
@@ -212,6 +219,17 @@ mod tests {
                 "staking.unbondingEpochs must exceed staking.maxKeyAge + 1",
             ),
         ];
+        // Two spellings of one id.
+        let id = "ab".repeat(32);
+        let key = format!("0x{}", "22".repeat(48));
+        let twice = serde_json::json!({"staking": {"epochBlocks": 8, "keys": {
+            format!("0x{id}"): key, format!("0x{}", id.to_uppercase()): key
+        }}});
+        let err = parse_staking(&twice).unwrap_err();
+        assert!(
+            err.to_lowercase() == format!("genesis: staking.keys lists validator 0x{id} twice"),
+            "{err}"
+        );
         for (v, message) in cases {
             let err = parse_staking(&v).unwrap_err();
             assert!(err.contains(message), "{v}: {err}");
