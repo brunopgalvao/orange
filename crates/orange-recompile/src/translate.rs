@@ -331,10 +331,13 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    /// The low offset of a relocation-less `auipc rd` at `i`, if every read of
-    /// `rd` before it is overwritten (within straight-line code) is an
-    /// `addi _, rd, lo` with the same `lo`. The `auipc` is then rewritten so
-    /// that each such `addi` yields the code slot of the target.
+    /// The low offset of a relocation-less `auipc rd` at `i`, if `rd` is
+    /// overwritten within the window of straight-line code after it and every
+    /// read of `rd` before that is an `addi _, rd, lo` with the same `lo`. The
+    /// `auipc` is then rewritten so that each such `addi` yields the code slot
+    /// of the target. A run that ends at the window or at a control transfer
+    /// with `rd` still live leaves the `auipc` unpaired, since a later read
+    /// would see the rewritten value instead of `pc + imm`.
     fn sole_low_part(&self, i: usize, rd: Reg) -> Option<i64> {
         let mut lo_seen = None;
         for d in self.insns.iter().skip(i + 1).take(LOCAL_PAIR_WINDOW) {
@@ -350,11 +353,14 @@ impl<'a> Ctx<'a> {
                     _ => return None,
                 }
             }
-            if control || dest == Some(rd) {
-                break;
+            if dest == Some(rd) {
+                return lo_seen;
+            }
+            if control {
+                return None;
             }
         }
-        lo_seen
+        None
     }
 
     fn require_instruction(&self, address: u64) -> Result<(), RecompileError> {
@@ -1851,12 +1857,22 @@ mod tests {
             recompile(&input(&words, vec![], vec![]), &Options::default()),
             Err(RecompileError::UnpairedAuipc { address: TEXT })
         );
-        // The scan stops after the window even without a branch or an overwrite: the
-        // agreeing addis inside it pair the auipc, so the module builds.
+        // The scan stops after the window without seeing the register overwritten, so a
+        // read past it could still need `pc + imm`: the auipc stays unpaired even though
+        // the addis inside the window agree.
         let mut words = vec![auipc(10, 0), addi(11, 10, 8), addi(12, 10, 8)];
         words.extend([addi(0, 0, 0); LOCAL_PAIR_WINDOW]);
         words.push(RET);
-        assert!(recompile(&input(&words, vec![], vec![]), &Options::default()).is_ok());
+        assert_eq!(
+            recompile(&input(&words, vec![], vec![]), &Options::default()),
+            Err(RecompileError::UnpairedAuipc { address: TEXT })
+        );
+        // So does one whose register is still live at a call: the callee may read it.
+        let words = [auipc(11, 0), addi(10, 11, 12), jal(1, 8), RET, RET];
+        assert_eq!(
+            recompile(&input(&words, vec![], vec![]), &Options::default()),
+            Err(RecompileError::UnpairedAuipc { address: TEXT })
+        );
     }
 
     #[test]
@@ -1893,8 +1909,8 @@ mod tests {
     fn local_pair_scan_reads_every_instruction_kind() {
         // After a relocation-less `auipc a0`, the scan passes a lui, a store, an ALU
         // op, an atomic, a store-conditional and a fence that leave a0 alone, takes the
-        // two addis that read it with the same offset, and stops at the jump: a1 and a2
-        // become code pointers to the `ret` at 40.
+        // two addis that read it with the same offset, and stops at the second, which
+        // overwrites a0: a1 and a0 become code pointers to the `ret` at 40.
         let words = [
             auipc(10, 0),
             lui(16, 1),
@@ -1904,7 +1920,7 @@ mod tests {
             amo(3, 2, 13, 14, 15),
             FENCE,
             addi(11, 10, 40),
-            addi(12, 10, 40),
+            addi(10, 10, 40),
             jal(0, 4),
             RET,
         ];
@@ -1917,10 +1933,16 @@ mod tests {
                 imm: 8 - 40
             }
         );
-        // A trap ends the straight-line run as a jump does.
-        let words = [auipc(10, 0), addi(11, 10, 12), UNIMP, RET];
+        // A jump that overwrites a0 ends the run with a0 dead.
+        let words = [auipc(10, 0), addi(11, 10, 8), jal(10, 4), RET];
         let m = module_of(&input(&words, vec![], vec![]));
-        assert_eq!(m.jump_table, vec![None, Some(1)]);
+        assert_eq!(m.jump_table, vec![None, Some(1), Some(2)]);
+        // A trap ends the straight-line run as a jump does, here with a0 still live.
+        let words = [auipc(10, 0), addi(11, 10, 12), UNIMP, RET];
+        assert_eq!(
+            recompile(&input(&words, vec![], vec![]), &Options::default()),
+            Err(RecompileError::UnpairedAuipc { address: TEXT })
+        );
         // Any other read of a0 before it is overwritten leaves the auipc unpaired.
         let words = [auipc(10, 0), enc_r(0x33, 0, 0, 11, 10, 10), RET];
         assert_eq!(
