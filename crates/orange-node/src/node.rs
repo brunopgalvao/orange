@@ -427,8 +427,19 @@ impl Node {
     }
 
     /// Takes the node up at the store's head with `kernel`, the kernel that
-    /// wrote it, if the store names one other than the module loaded.
+    /// wrote it, if the store names one other than the module loaded. Its
+    /// reads of the kernel (the upgrade status, the code of the kernel that
+    /// wrote the store and of a pending upgrade, the fee market) are the
+    /// host's own, as in a step: they run under the kernel budget, not the
+    /// cap [`Node::query_gas`] puts on what clients ask.
     fn take_up(&mut self, kernel: Option<[u8; 32]>) -> Result<(), NodeError> {
+        let cap = std::mem::replace(&mut self.query_gas, i64::MAX);
+        let taken = self.take_up_capless(kernel);
+        self.query_gas = cap;
+        taken
+    }
+
+    fn take_up_capless(&mut self, kernel: Option<[u8; 32]>) -> Result<(), NodeError> {
         let head = self.exec.state().base().head();
         self.opened_at = head;
         // What the node holds is finalized (spec 22 §5): its status says so

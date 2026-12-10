@@ -14,6 +14,7 @@ use std::path::Path;
 use orange_abi::chain::{Account, BlockHeader, UpgradeParams};
 use orange_host::Storage;
 use orange_host::hash::keccak256;
+use orange_node::node::QUERY_GAS;
 use orange_node::{Node, NodeConfig, NodeError, Sim, StoreConfig};
 use orange_scratch::Scratch;
 use orange_store::Fault;
@@ -280,7 +281,9 @@ fn a_kernel_switch_survives_a_restart() {
     };
     assert_eq!(include(&mut node, &gov.action(nonce, &proposal)).status, 1);
     // Stopped with the upgrade pending: the restarted node prepares it
-    // again and switches at the height.
+    // again and switches at the height. Reading the upgrade's code is the
+    // host's own read and runs under the kernel budget, also at open: the
+    // cap on clients' queries is too small for it.
     let stop = |node: &Node| {
         (
             node.persisted(),
@@ -296,10 +299,13 @@ fn a_kernel_switch_survives_a_restart() {
         NodeConfig {
             persisted,
             now_ms: now,
+            query_gas: 1_000,
             ..config.clone()
         },
     )
     .unwrap();
+    assert_eq!(node.query_gas, 1_000);
+    node.query_gas = QUERY_GAS;
     assert_eq!(node.upgrades().prepared, Some(keccak256(v2())));
     node.start(resumed).unwrap();
     run_until(&mut node, 30, &mut |n| {
@@ -319,10 +325,12 @@ fn a_kernel_switch_survives_a_restart() {
         NodeConfig {
             persisted: persisted.clone(),
             now_ms: now,
+            query_gas: 1_000,
             ..config.clone()
         },
     )
     .unwrap();
+    node.query_gas = QUERY_GAS;
     assert_eq!(node.kernel_hash(), keccak256(v2()));
     assert_eq!(node.kernel_version().unwrap(), 2);
     assert!(node.upgrades().switches.is_empty());
