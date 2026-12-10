@@ -362,11 +362,11 @@ Before 2026-12-10 every `logs` filter was copied and matched twice against every
 
 - **Messages.** A frame, and a message once its fragments are assembled, is at most `MAX_MESSAGE` (5 MiB, the HTTP body limit); a longer one closes the connection with 1009, from its length alone.
 - **Queue.** What the node sends a socket, answers and notifications, is queued for the socket's writer thread, which writes each frame within `WRITE_MS` (§8.6) or closes the socket. At most `WS_QUEUE_BYTES` (32 MiB) is queued for one socket, room for an answer of `MAX_RESPONSE_BYTES` and more: a frame that would take the queue past it closes the socket instead, and ends its subscriptions. A client that subscribes and never reads costs at most that much memory before it is cut off, and the node's thread never waits for a socket.
-- **Idle sockets.** A socket from which nothing has been read for `PING_MS` (30 000 ms) is sent a `Ping`; one from which nothing is read for another `PING_MS` after it is closed. A client that answers pings is kept, as geth keeps it.
+- **Idle sockets.** A socket from which nothing has been read for `PING_MS` (30 000 ms) is sent a `Ping`; one from which nothing is read for another `PING_MS` after it is closed. A client that answers pings is kept, as geth keeps it. The time a message waits for the node's answer is not silence: the count starts again when the node answers, so a request the node takes longer than twice `PING_MS` to answer does not close its socket.
 - **Stopping.** When the server stops it waits, at most `WRITE_MS`, for what is queued on its sockets to be written, then closes them, so the answer to an `orange_stop` sent over a socket reaches its caller.
 - **Threads.** An open socket costs two threads, its reader and its writer: at most `MAX_CONNECTIONS` HTTP threads and twice `MAX_WS_CONNECTIONS` socket threads run at once.
 
-Before 2026-11-06 the server had no WebSocket: `eth_subscribe` was refused, and a client that subscribes could not be used against an orange node.
+Before 2026-11-06 the server had no WebSocket: `eth_subscribe` was refused, and a client that subscribes could not be used against an orange node. Before 2026-12-10 the time a message waited for the node counted as silence: a socket whose request waited more than twice `PING_MS` was pinged and closed as soon as it was answered, without anything more being read from it, and its subscriptions ended.
 
 ## 9. Tracing
 

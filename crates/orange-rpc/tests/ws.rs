@@ -874,6 +874,43 @@ fn pings_closes_and_frames_that_break_the_protocol() {
     until(s, &mut rpc, || (server.sockets() == 0).then_some(()));
 }
 
+/// The time a message waits for the node's answer is not silence: a client
+/// whose request the node answers after more than twice `ping_ms` is kept,
+/// not pinged and closed before anything more is read from it (spec 20
+/// §8.7.4).
+#[test]
+fn a_request_the_node_answers_slowly_does_not_count_as_silence() {
+    let alice = Wallet::new(1);
+    let mut rpc = Rpc::new(node(&alice));
+    let listener = bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::start(
+        listener,
+        Limits {
+            ping_ms: 200,
+            ..Limits::default()
+        },
+    );
+    let s = &server;
+    let mut client = Client::connect(addr, "");
+    opened(s, &mut rpc, &mut client);
+    // The node takes three times `ping_ms` to turn to the request.
+    client.call(&request(1, "eth_chainId", &json!([])));
+    std::thread::sleep(Duration::from_millis(600));
+    let first = message(s, &mut rpc, &mut client);
+    assert_eq!(first["id"], 1, "{first}");
+    // The next request is read and answered, not met with a ping and the
+    // socket's end.
+    let second = ask(
+        s,
+        &mut rpc,
+        &mut client,
+        &request(2, "eth_chainId", &json!([])),
+    );
+    assert_eq!(second["id"], 2, "{second}");
+    assert_eq!(second["result"], first["result"]);
+}
+
 /// A socket that would be queued more than its bound is cut off, sockets
 /// past the limit and pages of other origins are refused, and a socket
 /// that closed frees its place (spec 20 §8.7.1, §8.7.4).

@@ -496,7 +496,8 @@ pub(crate) fn serve(
 /// The reader of socket `id`: frames in, one message at a time to the
 /// node, pings answered and sent, until the client closes, breaks the
 /// protocol, goes silent past [`Limits::ping_ms`] twice, or the socket is
-/// closed.
+/// closed. Silence is counted from the last read or the node's last
+/// answer, whichever is later.
 fn read_socket(
     stream: &TcpStream,
     socket: &Socket,
@@ -545,6 +546,9 @@ fn read_socket(
                         {
                             return;
                         }
+                        // The wait for the node is not the client's silence.
+                        heard = Instant::now();
+                        pinged = false;
                     }
                     Ok(None) => {}
                 }
