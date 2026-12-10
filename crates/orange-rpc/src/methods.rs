@@ -198,8 +198,9 @@ pub struct Rpc {
     pub max_log_range: u64,
     /// Most requests one batch may carry; [`MAX_BATCH`] unless changed.
     pub max_batch: usize,
-    /// Most bytes of JSON one batch's answers, and one `txpool_content`,
-    /// may take; [`MAX_RESPONSE_BYTES`] unless changed.
+    /// Most bytes of JSON one batch's answers, one `txpool_content` and the
+    /// logs of one `eth_getLogs` may take; [`MAX_RESPONSE_BYTES`] unless
+    /// changed.
     pub max_response_bytes: usize,
     /// Most logs one `eth_getLogs` request answers; [`MAX_LOGS`] unless
     /// changed.
@@ -1020,39 +1021,49 @@ impl Rpc {
         }
     }
 
-    /// `eth_getLogs`: at most [`Rpc::max_logs`] logs, or an error.
+    /// `eth_getLogs`: at most [`Rpc::max_logs`] logs and
+    /// [`Rpc::max_response_bytes`] bytes of JSON, or an error.
     pub(crate) fn logs(&mut self, filter: &Filter) -> Result<Value, RpcError> {
         let (from, to) = self.filter_heights(&filter.blocks)?;
-        let (logs, _) = self.scan_logs(filter, from, to)?;
+        let (logs, bytes, _) = self.scan_logs(filter, from, to)?;
         if logs.len() > self.max_logs {
             return Err(RpcError::with_code(
                 -32005,
                 format!("query returned more than {} results", self.max_logs),
             ));
         }
+        if bytes > self.max_response_bytes {
+            return Err(too_large());
+        }
         Ok(Value::Array(logs))
     }
 
-    /// The logs `filter` matches in the blocks `from..=to`, which exist, and
-    /// the last block scanned: the scan stops after the block that takes it
-    /// past [`Rpc::max_logs`], or at `to`. The node's background work runs
-    /// before each block.
+    /// The logs `filter` matches in the blocks `from..=to`, which exist,
+    /// their length as JSON, and the last block scanned: the scan stops
+    /// after the block that takes it past [`Rpc::max_logs`] logs or
+    /// [`Rpc::max_response_bytes`] bytes, or at `to`. The node's background
+    /// work runs before each block.
     pub(crate) fn scan_logs(
         &mut self,
         filter: &Filter,
         from: u64,
         to: u64,
-    ) -> Result<(Vec<Value>, u64), RpcError> {
+    ) -> Result<(Vec<Value>, usize, u64), RpcError> {
         let mut out = Vec::new();
+        let mut bytes = 0;
         for height in from..=to {
-            if out.len() > self.max_logs {
-                return Ok((out, height - 1));
+            if out.len() > self.max_logs || bytes > self.max_response_bytes {
+                return Ok((out, bytes, height - 1));
             }
             self.run_background();
             let logs = self.block_logs(height, &|log| filter.matches(log))?;
-            out.extend(logs.iter().map(BlockLog::view));
+            for log in &logs {
+                let view = log.view();
+                bytes += encoded_len(&view) + 1;
+                out.push(view);
+            }
         }
-        Ok((out, to))
+        Ok((out, bytes, to))
     }
 
     /// The logs of the block at `height`, which exists, that `keep` keeps,

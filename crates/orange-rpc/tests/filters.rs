@@ -354,3 +354,50 @@ fn log_answers_are_bounded() {
     assert_eq!(changes(&mut rpc, &filter), json!(logs[2..]));
     assert_eq!(changes(&mut rpc, &filter), json!([]));
 }
+
+/// `eth_getLogs`, `eth_getFilterLogs` and a poll of a log filter are
+/// bounded in bytes of JSON as well as in logs: a query whose logs take more
+/// than `max_response_bytes` is refused with -32003, and a poll stops after
+/// the block that takes it past them (spec 20 §8.6). Before, only the count
+/// of logs was bounded, so logs of large data made answers of gigabytes.
+#[test]
+fn log_answers_are_bounded_in_bytes() {
+    let alice = Wallet::new(1);
+    let (mut rpc, counter) = deployed(&alice);
+    let c = data(&counter);
+    let filter = ok(
+        &mut rpc,
+        "eth_newFilter",
+        json!([{ "address": c, "fromBlock": "0x2" }]),
+    );
+    for block in 0..2 {
+        for i in 0..2 {
+            send(&mut rpc, &increment(&alice, counter, 1 + block * 2 + i, 1));
+        }
+        mine(&mut rpc);
+    }
+    let all = ok(&mut rpc, "eth_getLogs", json!([{ "fromBlock": "0x2" }]));
+    let logs = all.as_array().unwrap();
+    let length = all.to_string().len();
+    rpc.max_response_bytes = length - 3;
+    let too_large = (-32003, "response too large".to_owned());
+    assert_eq!(
+        err(&mut rpc, "eth_getLogs", json!([{ "fromBlock": "0x2" }])),
+        too_large
+    );
+    assert_eq!(
+        err(&mut rpc, "eth_getFilterLogs", json!([filter])),
+        too_large
+    );
+    rpc.max_response_bytes = length;
+    assert_eq!(
+        ok(&mut rpc, "eth_getLogs", json!([{ "fromBlock": "0x2" }])),
+        all
+    );
+    // The first block's first log passes the bound: the poll reports that
+    // block whole, and the next poll the block after.
+    rpc.max_response_bytes = 1;
+    assert_eq!(changes(&mut rpc, &filter), json!(logs[..2]));
+    assert_eq!(changes(&mut rpc, &filter), json!(logs[2..]));
+    assert_eq!(changes(&mut rpc, &filter), json!([]));
+}
