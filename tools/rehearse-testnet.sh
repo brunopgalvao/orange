@@ -164,6 +164,13 @@ sed 's/ local / orange@198.51.100.1 /' "$INV" >"$WORK/inventory.ssh"
 dry=$("$OPS" --dry-run --inventory "$WORK/inventory.ssh" configure --network "$WORK/network" 2>/dev/null)
 grep -q "scp -q -o BatchMode=yes" <<<"$dry" && grep -q "sudo.*/opt/orange/bin/orange-host.*check-config" <<<"$dry" ||
     fail "deploy: --dry-run over ssh does not print the scp and ssh steps"
+# The node runs as orange and reads its key with mode 0600: orange owns it,
+# and check-config refuses a key the node's user does not own.
+grep -q -e '-o\\ orange\\ -g\\ orange.*keys/validator.key' <<<"$dry" ||
+    fail "deploy: --dry-run over ssh does not install the key owned by orange"
+refused=$(ORANGE_USER=nobody ORANGE_ROOT="$WORK/hosts/val-0" ORANGE_SERVICE=process \
+    bash "$WORK/hosts/val-0/opt/orange/bin/orange-host" check-config 2>&1) || true
+grep -q "not by nobody" <<<"$refused" || fail "deploy: check-config passes a key the node's user does not own: $refused"
 "$OPS" --inventory "$INV" render "$WORK/rendered" >/dev/null
 grep -q "127.0.0.1:$RPC" "$WORK/rendered/prometheus.yml" || fail "deploy: prometheus.yml lacks the nodes"
 pass "deploy: binary, genesis, kernel, keys and node.env on $((N + 2)) hosts, check-config ok; ssh dry run and prometheus.yml rendered"

@@ -186,9 +186,10 @@ on() {
 }
 
 # Copies local file $2 to path $3 (absolute, under the host's root) on host
-# $1 with mode $4.
+# $1 with mode $4, owned by $5 (user:group, default root:orange) on an ssh
+# host; a local host's files stay the invoking user's.
 put() {
-    local i=$1 file=$2 dest=$3 mode=$4
+    local i=$1 file=$2 dest=$3 mode=$4 owner=${5:-root:orange}
     [ "$DRY" = 1 ] || [ -f "$file" ] || die "$file: no such file"
     if [ "${SSHS[i]}" = local ]; then
         local root
@@ -199,7 +200,6 @@ put() {
         local tmp=/tmp/orange-ops.$$.$(basename "$dest")
         # shellcheck disable=SC2086
         do_run $SCP "$file" "${SSHS[i]}:$tmp"
-        local owner=root:orange
         # shellcheck disable=SC2086
         do_run $SSH "${SSHS[i]}" "$SUDO install -D -m $mode -o ${owner%%:*} -g ${owner##*:} $tmp $dest && rm -f $tmp"
     fi
@@ -416,7 +416,8 @@ case "$COMMAND" in
             key=$(opt "$i" key)
             if [ -n "$key" ]; then
                 if [ "${ROLES[i]}" = validator ]; then dest=validator.key; else dest=node.key; fi
-                put "$i" "$key" "/etc/orange/keys/$dest" 0600
+                # The node reads it as the orange user (orange-node.service).
+                put "$i" "$key" "/etc/orange/keys/$dest" 0600 orange:orange
             fi
             on "$i" check-config
         done
