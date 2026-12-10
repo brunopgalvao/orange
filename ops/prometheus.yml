@@ -1,4 +1,4 @@
-# A Prometheus configuration for OrangeSDK nodes (spec 11). Each node serves
+# A Prometheus configuration for orange nodes (spec 11). Each node serves
 # GET /metrics on its JSON-RPC address (`--rpc`, 127.0.0.1:8545 by default).
 global:
   scrape_interval: 15s

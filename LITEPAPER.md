@@ -1,11 +1,13 @@
-# OrangeSDK litepaper
+<img src="brand/mark.svg" width="56" height="56" alt="orange">
 
-Version 0.1 (draft), as of 2026-11-07. The first chain built with OrangeSDK is **tangerine**. The specification in [`spec/`](spec/README.md) is normative: where this paper and the specification disagree, the specification wins.
+# orange litepaper
+
+Version 0.1 (draft), as of 2026-11-07. The first chain built with orange is **tangerine**. The specification in [`spec/`](spec/README.md) is normative: where this paper and the specification disagree, the specification wins.
 
 ## Contents
 
 1. [Abstract](#abstract)
-2. [Why OrangeSDK](#why-orangesdk)
+2. [Why orange](#why-orange)
 3. [Architecture](#architecture)
 4. [The virtual machine](#the-virtual-machine)
 5. [Consensus and networking](#consensus-and-networking)
@@ -20,17 +22,17 @@ Version 0.1 (draft), as of 2026-11-07. The first chain built with OrangeSDK is *
 
 ## Abstract
 
-OrangeSDK is a framework for building EVM-compatible solochains, written from scratch with its own virtual machine. A chain built with it is two things: one host binary that every OrangeSDK chain shares, and a kernel that lives in chain state. The kernel holds everything that defines the chain: consensus, staking, governance, fees, the bridges and the EVM. Governance upgrades it on a running chain, with every node switching at the same block.
+orange is a framework for building EVM-compatible solochains, written from scratch with its own virtual machine. A chain built with it is two things: one host binary that every orange chain shares, and a kernel that lives in chain state. The kernel holds everything that defines the chain: consensus, staking, governance, fees, the bridges and the EVM. Governance upgrades it on a running chain, with every node switching at the same block.
 
 Chains are Type 2 Ethereum compatible. They run standard EVM bytecode at the Osaka fork with exact gas, produce Ethereum block headers, and serve the JSON-RPC that wallets, Foundry, ethers, viem and block explorers use. Finality comes from Simplex BFT with a fresh threshold BLS key each epoch. Its 97-byte certificates let a light client on Ethereum follow the chain. A sync-committee light client of Ethereum carries messages the other way, and a canonical token bridge runs over both channels.
 
-The first chain built with OrangeSDK is **tangerine**. The design is set down in 23 normative specification documents; this paper summarises them.
+The first chain built with orange is **tangerine**. The design is set down in 23 normative specification documents; this paper summarises them.
 
-## Why OrangeSDK
+## Why orange
 
 A team that wants its own EVM chain usually chooses between two poor options. One is to fork an Ethereum client and maintain the fork. The other is to adopt a large framework whose VM, consensus and upgrade machinery it does not control. Either way, changing consensus or the fee market means a coordinated binary release, and EVM compatibility is often approximate.
 
-OrangeSDK takes a different approach:
+orange takes a different approach:
 
 - **The chain's rules are data, not a binary.** The kernel, consensus included, is a program stored in chain state. A governance vote replaces it at an agreed height, and every node switches at the same block. Operators run one host binary that never encodes a chain's rules.
 - **One VM, fully specified.** The VM is RISC-V derived and specified down to every instruction, gas charge and trap. Stock Rust and C toolchains target it through a recompiler, and every backend must match the reference interpreter bit for bit.
@@ -42,7 +44,7 @@ OrangeSDK takes a different approach:
 
 *Spec: [05](spec/05-host-abi.md), [06](spec/06-driver-interface.md), [16](spec/16-modules.md)*
 
-An OrangeSDK chain has two layers. The kernel, stored in chain state, decides what the chain does; the host, the same binary for every chain, gives the kernel a machine, storage, a network and an RPC.
+An orange chain has two layers. The kernel, stored in chain state, decides what the chain does; the host, the same binary for every chain, gives the kernel a machine, storage, a network and an RPC.
 
 ```mermaid
 flowchart LR
@@ -79,13 +81,13 @@ flowchart LR
 - **Contracts** are ordinary EVM bytecode, or native contracts: kernel modules that Solidity calls like any other contract.
 - **On Ethereum**, a light client that follows the chain's threshold key, an inbox and an outbox, and a token gateway connect the two chains.
 
-A chain is therefore a kernel plus a genesis file. Two chains built with OrangeSDK differ only in their kernel and genesis, and their operators run the same host.
+A chain is therefore a kernel plus a genesis file. Two chains built with orange differ only in their kernel and genesis, and their operators run the same host.
 
 ## The virtual machine
 
 *Spec: [01](spec/01-machine-model.md), [02](spec/02-instruction-set.md), [03](spec/03-module-format.md), [04](spec/04-gas.md), [05](spec/05-host-abi.md), [07](spec/07-conformance.md), [16](spec/16-modules.md), [19](spec/19-precompiles.md)*
 
-The OrangeSDK VM keeps RISC-V's semantics, RV64I plus the M extension, and gives them an encoding of its own. Stock toolchains therefore target it, and riscv-tests and QEMU remain conformance oracles. Each instruction has exactly one byte representation, so a code hash identifies a program uniquely.
+The orange VM keeps RISC-V's semantics, RV64I plus the M extension, and gives them an encoding of its own. Stock toolchains therefore target it, and riscv-tests and QEMU remain conformance oracles. Each instruction has exactly one byte representation, so a code hash identifies a program uniquely.
 
 **Machine model.**
 
@@ -229,7 +231,7 @@ The switch to the stake track is permanent short of a kernel upgrade. The guardi
 
 *Spec: [14](spec/14-mempool.md), [23](spec/23-fee-market.md)*
 
-Every block has an EIP-1559 base fee, scaled to slot time. Ethereum lets the base fee move 12.5% per 12-second block. At 400 to 500 ms slots, an OrangeSDK chain moves it at most 1% per block, or 0.8% with the default denominator of 125.
+Every block has an EIP-1559 base fee, scaled to slot time. Ethereum lets the base fee move 12.5% per 12-second block. At 400 to 500 ms slots, an orange chain moves it at most 1% per block, or 0.8% with the default denominator of 125.
 
 - **Parameters.** The denominator, the elasticity (2 to 4) and a floor of up to 1 000 gwei are set at genesis and changed by governance. The block gas limit is 30 million. A development chain may run with the fee market off.
 - **Where fees go.** The base fee is burned, or paid to a treasury address. Priority fees go to a fee vault, which is the block's coinbase, and from there to the stakers' reward pool.
@@ -247,7 +249,7 @@ Every block has an EIP-1559 base fee, scaled to slot time. Ethereum lets the bas
 
 *Spec: [20](spec/20-ethereum-surface.md), [19](spec/19-precompiles.md), [07](spec/07-conformance.md)*
 
-OrangeSDK chains are Type 2 Ethereum compatible. Contracts, gas and RPC behave as on Ethereum, while the state root comes from OrangeSDK's binary trie.
+orange chains are Type 2 Ethereum compatible. Contracts, gas and RPC behave as on Ethereum, while the state root comes from orange's binary trie.
 
 **Execution.** The kernel runs revm at the Osaka fork, with Ethereum's gas schedule.
 
@@ -275,7 +277,7 @@ The RPC is hardened for public exposure: browser origins are refused unless allo
 
 *Spec: [17](spec/17-bridge-out.md), [18](spec/18-bridge-in.md), [21](spec/21-token-bridge.md)*
 
-OrangeSDK carries messages both ways between a chain and Ethereum. Each direction rests on a light client of the other chain, not on a separate bridge committee. A canonical token bridge runs over both channels.
+orange carries messages both ways between a chain and Ethereum. Each direction rests on a light client of the other chain, not on a separate bridge committee. A canonical token bridge runs over both channels.
 
 **To Ethereum.**
 
@@ -289,15 +291,15 @@ Submitting a certificate costs about 228 000 gas, a rotation about 240 000, prov
 **From Ethereum.**
 
 1. A contract calls `EthereumOutbox.send` on Ethereum, which stores the message hash.
-2. A sync-committee light client of the beacon chain, a native module on the OrangeSDK chain, follows Ethereum's finalized headers. Anyone keeps it current with ordinary transactions. It accepts an update only when two thirds of the 512-member committee sign.
+2. A sync-committee light client of the beacon chain, a native module on the orange chain, follows Ethereum's finalized headers. Anyone keeps it current with ordinary transactions. It accepts an update only when two thirds of the 512-member committee sign.
 3. Once the light client holds a finalized state root that stores the message, anyone delivers it with an `eth_getProof` proof. The message is delivered exactly once, after a delay, within a rate limit and unless paused. A delivery costs about 159 000 gas.
 
-**Safety controls.** Both inboxes have delays, per-window message and value limits, and limits per recipient. On Ethereum, a guardian can pause the inbox, veto a message or revoke a light-client root. On the OrangeSDK chain, governance can pause delivery and install a fresh checkpoint, which revokes every earlier root. An owner, a timelock or the chain's governance, sets parameters but can never deliver, alter or replay a message. If a valid rotation ever moves `OrangeLightClientV2` to a superseded key, its owner can pause it and recover it along a rotation signed by the key set it held before.
+**Safety controls.** Both inboxes have delays, per-window message and value limits, and limits per recipient. On Ethereum, a guardian can pause the inbox, veto a message or revoke a light-client root. On the orange chain, governance can pause delivery and install a fresh checkpoint, which revokes every earlier root. An owner, a timelock or the chain's governance, sets parameters but can never deliver, alter or replay a message. If a valid rotation ever moves `OrangeLightClientV2` to a superseded key, its owner can pause it and recover it along a rotation signed by the key set it held before.
 
 **The token bridge.** A gateway on each side carries the chain's tokens to the other:
 
 - **Lock and mint.** A gateway locks native tokens (ETH, the chain's currency or an ERC-20) and the paired gateway mints a wrapped ERC-20 at a `CREATE2` address anyone can compute. Burning the wrapped token releases the original.
-- **ETH stays separate.** ETH arrives on the OrangeSDK chain as an ERC-20, never as the chain's own currency, which protects stake and gas.
+- **ETH stays separate.** ETH arrives on the orange chain as an ERC-20, never as the chain's own currency, which protects stake and gas.
 - **Limits.** Each token has lock and mint caps and a refilling rate limit; excess transfers are queued. Unlisted and fee-taking tokens are refused, and a release that fails is kept owed until claimed.
 - **Refunds.** A deposit that can never arrive, because it was vetoed or its nonce was taken by a forgery, is refunded at home exactly once.
 - **The value invariant.** The amount locked always equals the amount minted plus messages in flight, so minted supply never exceeds what is locked. A randomized run of 900 operations checks this.
@@ -306,7 +308,7 @@ Submitting a certificate costs about 228 000 gas, a rotation about 240 000, prov
 
 *Spec: [07](spec/07-conformance.md), [11](spec/11-telemetry.md)*
 
-OrangeSDK treats its specification as the source of truth and tests every claim it makes against it.
+orange treats its specification as the source of truth and tests every claim it makes against it.
 
 - **Specification first.** The 23 documents are normative. Nothing is left implementation-defined, and a change to the spec requires a recorded design decision first.
 - **Full coverage.** CI fails below 100% line coverage across every crate. Dead lines are removed, not excluded.
@@ -327,7 +329,7 @@ OrangeSDK treats its specification as the source of truth and tests every claim 
 
 ## Status and what comes next
 
-As of 2026-11-07, OrangeSDK implements everything its specification describes, at version 0.1 (draft). The code is open source under Apache-2.0 at [github.com/brunopgalvao/OrangeSDK](https://github.com/brunopgalvao/OrangeSDK). It passes 1 001 tests with 100% line coverage.
+As of 2026-11-07, orange implements everything its specification describes, at version 0.1 (draft). The code is open source under Apache-2.0 at [github.com/brunopgalvao/orange](https://github.com/brunopgalvao/orange). It passes 1 001 tests with 100% line coverage.
 
 What runs today:
 

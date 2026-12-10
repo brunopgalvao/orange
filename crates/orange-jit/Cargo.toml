@@ -1,6 +1,6 @@
 [package]
 name = "orange-jit"
-description = "Native code backend for the OrangeSDK VM: compiles a validated program ahead of time and runs it in-process, bit-exact with the reference interpreter"
+description = "Native code backend for the orange VM: compiles a validated program ahead of time and runs it in-process, bit-exact with the reference interpreter"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

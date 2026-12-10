@@ -20,7 +20,7 @@ pub const MAX_FEE_HISTORY: u64 = 1024;
 pub const MAX_REWARD_PERCENTILES: usize = 100;
 
 /// Blocks the tip oracle samples below the head: geth samples 20, which at
-/// twelve-second blocks span four minutes; OrangeSDK's blocks are many times
+/// twelve-second blocks span four minutes; orange's blocks are many times
 /// shorter, so the oracle looks at 100 (spec 23 §7.1). It looks at up to
 /// twice as many when the blocks it finds are empty.
 pub const ORACLE_BLOCKS: u64 = 100;

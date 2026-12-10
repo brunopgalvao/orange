@@ -1,6 +1,6 @@
 [package]
 name = "hello"
-description = "The smallest OrangeSDK guest: adds its first two arguments, hashes a constant, returns both"
+description = "The smallest orange guest: adds its first two arguments, hashes a constant, returns both"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

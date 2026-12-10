@@ -1,6 +1,13 @@
-# OrangeSDK
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="brand/mark-reversed.svg">
+    <img src="brand/mark.svg" width="72" height="72" alt="orange">
+  </picture>
+</p>
 
-OrangeSDK is a framework for EVM-compatible solochains. The first chain built with it is **tangerine**.
+# orange
+
+orange is a framework for EVM-compatible solochains. The first chain built with it is **tangerine**.
 
 - **One VM.** A RISC-V derived virtual machine, specified in [`spec/`](spec/README.md), with a reference interpreter and a bit-exact native backend (AArch64, x86-64).
 - **One host binary for every chain.** A chain is a kernel plus a genesis file.
@@ -142,7 +149,7 @@ CI also runs the Docker Compose devnet and an ecosystem suite of ethers, viem an
 |---|---|
 | [`spec/`](spec/README.md) | The normative specification, 23 documents |
 | `crates/orange-vm`, `orange-jit` | Reference interpreter and native backend |
-| `crates/orange-recompile` | RV64 ELF to OrangeSDK module |
+| `crates/orange-recompile` | RV64 ELF to orange module |
 | `crates/orange-host` | Executor, storage overlays and the host ABI |
 | `crates/orange-node` | The node: driver loop, mempool, transport, keystore, chain state, and `Sim` for in-process networks |
 | `crates/orange-rpc` | Ethereum JSON-RPC, WebSocket and tracing |
@@ -157,6 +164,7 @@ CI also runs the Docker Compose devnet and an ecosystem suite of ethers, viem an
 | `guest/` | Programs that run on the VM: the reference kernel, kernel modules and the precompile module |
 | `contracts/` | Solidity contracts of the bridges and the token gateways, with compiled fixtures |
 | `ops/`, `tools/` | Operator assets, build and rehearsal scripts |
+| [`brand/`](brand/README.md) | The mark, colours and type, and how to use them |
 
 ## License
 

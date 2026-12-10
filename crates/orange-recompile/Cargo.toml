@@ -1,6 +1,6 @@
 [package]
 name = "orange-recompile"
-description = "Turns standard RV64 ELF binaries into OrangeSDK modules (spec 03 §8)"
+description = "Turns standard RV64 ELF binaries into orange modules (spec 03 §8)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
