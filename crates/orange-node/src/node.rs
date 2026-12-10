@@ -1016,16 +1016,24 @@ impl Node {
     /// See [`NodeError`].
     pub fn step(&mut self, input: Input) -> Result<(), NodeError> {
         let cap = std::mem::replace(&mut self.query_gas, i64::MAX);
+        let queued = self.services.borrow().outbound.len();
         let stepped = self.step_capless(input);
         self.query_gas = cap;
-        // A block the store refused is a block the driver believes executed:
-        // the node stops here, to be restarted over the store, which holds
-        // the block before (spec 22 §4). What the step queued for peers goes
-        // too: its driver state never reached the driver store, so a
-        // restarted node could sign otherwise in a view it signed in here.
-        if let Err(e @ NodeError::Store(_)) = &stepped {
-            self.upgrades.halt(e.clone());
-            self.take_outbound();
+        // A step that fails stops part way through its effects, before the
+        // driver state and tables they come with reach the driver store, so
+        // what it queued for peers goes: a restarted node could otherwise
+        // sign differently in a view where it already signed. A block the store
+        // refused is also a block the driver believes executed: the node
+        // stops there, to be restarted over the store, which holds the
+        // block before (spec 22 §4), and nothing queued before goes out.
+        if let Err(e) = &stepped {
+            let mut services = self.services.borrow_mut();
+            services.outbound.truncate(queued);
+            if let NodeError::Store(_) = e {
+                services.outbound.clear();
+                drop(services);
+                self.upgrades.halt(e.clone());
+            }
         }
         stepped
     }
