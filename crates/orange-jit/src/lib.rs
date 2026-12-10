@@ -118,8 +118,10 @@ pub struct Options {
     /// may offer fewer); the rest stay in memory. 0 keeps every guest
     /// register in memory.
     pub host_registers: usize,
-    /// Reject programs whose native code would exceed this many bytes (the
-    /// target's branch range is a further limit).
+    /// Reject programs whose native code would occupy more than this many
+    /// bytes of executable memory, counted in the whole 16 KiB pages that
+    /// [`Compiled::code_size`] reports (the target's branch range is a
+    /// further limit).
     pub code_limit: usize,
 }
 
@@ -243,6 +245,9 @@ fn compile(program: &Program, options: Options) -> Result<(Code, exec::ExecMem),
     let map = regmap::RegMap::choose(program, hosts);
     let limit = options.code_limit.min(arch::CODE_LIMIT);
     let code = code::drive(arch::Native::new(map), program, limit).ok_or(CompileError::TooLarge)?;
+    if exec::mapped_len(code.bytes.len()) > options.code_limit {
+        return Err(CompileError::TooLarge);
+    }
     let exec = exec::ExecMem::new(&code.bytes)?;
     Ok((code, exec))
 }
