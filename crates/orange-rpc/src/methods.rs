@@ -852,11 +852,27 @@ impl Rpc {
         }))
     }
 
-    /// The receipts of a block's transactions, in order.
+    /// The receipts of a block's transactions, in order, as the block
+    /// records them. A transaction the block records that could not run,
+    /// and that a later block then ran, has its receipt replaced by that
+    /// block's (codex ADR 0022); here it keeps the failed receipt this
+    /// block gave it: status 0, no logs and no gas (spec 20 §3.2).
     pub(crate) fn receipts_of(&mut self, header: &BlockHeader) -> Result<Vec<Receipt>, RpcError> {
         let mut out = Vec::with_capacity(header.tx_hashes.0.len());
-        for hash in &header.tx_hashes.0 {
-            out.push(self.node.receipt(hash)?.unwrap_or_default());
+        let mut cumulative = 0;
+        for (index, hash) in header.tx_hashes.0.iter().enumerate() {
+            let receipt = match self.node.receipt(hash)? {
+                Some(receipt) if receipt.height == header.height => receipt,
+                _ => Receipt {
+                    status: 0,
+                    height: header.height,
+                    index: u32::try_from(index).unwrap_or(u32::MAX),
+                    cumulative_gas_used: cumulative,
+                    ..Receipt::default()
+                },
+            };
+            cumulative = receipt.cumulative_gas_used;
+            out.push(receipt);
         }
         Ok(out)
     }
@@ -890,12 +906,9 @@ impl Rpc {
 
     fn receipt_json(&mut self, hash: &[u8; 32], receipt: &Receipt) -> Result<Value, RpcError> {
         let (header, block_hash) = self.header_at(receipt.height)?.unwrap_or_default();
-        let earlier = header.tx_hashes.0.iter().take(receipt.index as usize);
-        let mut first_log = 0;
-        for tx_hash in earlier {
-            let logs = self.node.receipt(tx_hash)?.unwrap_or_default().logs;
-            first_log += logs.0.len() as u64;
-        }
+        let receipts = self.receipts_of(&header)?;
+        let earlier = receipts.iter().take(receipt.index as usize);
+        let first_log = earlier.map(|r| r.logs.0.len() as u64).sum();
         let destination = if self.node.transaction(hash)?.is_none() {
             // A system receipt, of no transaction: its logs are the
             // governance address's end of the block.
@@ -1095,8 +1108,9 @@ impl Rpc {
                 log_index += 1;
             }
         };
-        for tx_hash in &header.tx_hashes.0 {
-            push(self.node.receipt(tx_hash)?.unwrap_or_default(), *tx_hash);
+        let receipts = self.receipts_of(&header)?;
+        for (tx_hash, receipt) in header.tx_hashes.0.iter().zip(receipts) {
+            push(receipt, *tx_hash);
         }
         // What the end of the block logged comes after its transactions'
         // logs, under the system receipt's hash (spec 20 §3.5).

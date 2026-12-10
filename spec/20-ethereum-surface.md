@@ -62,6 +62,8 @@ geth's builder runs each transaction and drops one that fails; the reference dri
 
 A set-code transaction's view has `type` `0x4`, the dynamic-fee fields, `accessList` and `authorizationList`: `{chainId, address, nonce, yParity, r, s}` per authorization, quantities as geth writes them. Its receipt has `type` `0x4`; nothing else in it differs from a dynamic-fee transaction's receipt.
 
+A transaction a block records that could not run keeps its hash, and a later block that runs it replaces the receipt stored under that hash (codex ADR 0022). `eth_getTransactionReceipt` answers the later block's receipt; every view of the first block (`eth_getBlockReceipts`, its logs in `eth_getLogs`, the filters and `logs` subscriptions, the log indexes of its other receipts, the fee views and the trace check of §9) shows the failed receipt that block gave it (§3.2): status 0, no gas and no logs. Before 2026-12-10 those views read the later receipt, so the transaction's logs were answered under both blocks.
+
 ## 3. The block header
 
 ### 3.1 Ethereum header and block hash
