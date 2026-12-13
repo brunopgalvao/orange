@@ -759,6 +759,14 @@ impl Ctx {
             signature,
         });
         self.handle_proposal(proposal, hash);
+        // Signed, the proposal is this view's whether or not this node could
+        // vote for it: a late notarization may have moved its tip, since it
+        // armed the view, to a timestamp its own clock finds untimely. Its
+        // persisted `voted` keeps it from signing another here after a
+        // restart, an equivocation (spec 08 §5).
+        if self.s.view == view {
+            self.s.voted = true;
+        }
     }
 
     /// The hashes of the transactions that the unexecuted ancestors of the tip
