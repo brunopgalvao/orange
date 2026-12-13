@@ -50,8 +50,9 @@ const HANDOFF_KEY: &[u8] = b"dkg/handoff/";
 const EVIDENCE_KEY: &[u8] = b"dkg/evidence";
 /// Most pieces of evidence this node keeps to report.
 const EVIDENCE_CAP: usize = 16;
-/// The finalize votes' partials this node verified, each a key set
-/// (big-endian u64), a share index (big-endian u32) and a proposal hash.
+/// The partials this node verified, each a key set (big-endian u64), a share
+/// index (big-endian u32) and the hash of what it signs: a finalize vote's
+/// proposal hash, or `keccak256` of a rotation share's target and key.
 const INSPECTED_KEY: &[u8] = b"dkg/inspected";
 /// Bytes of one entry of `INSPECTED_KEY`.
 const INSPECTED_ENTRY: usize = 8 + 4 + 32;
@@ -481,8 +482,12 @@ fn add_share(share: &RotationShare, signer: &Hash) {
 
 /// Evidence of a rotation share that no honest shareholder signs: a partial
 /// over the rotation message to a key set with another group key than the
-/// one the chain adopted, or to one never adopted whose epoch is over. Of
-/// a share's partials, the first that shows an offence.
+/// one the chain adopted, or to one never adopted whose epoch is over. Only
+/// a share's first partial is looked at, since its signer chose them all and
+/// one is enough, and it is verified at most once, like a finalize vote's
+/// partial ([`first_inspection`]), and not at all when this node holds or
+/// chain state records the offence: a share with many partials, sent again
+/// and again, costs at most one pairing.
 fn rotation_fraud(share: &RotationShare, signer: &Hash) -> Option<ThresholdEvidence> {
     let honest =
         staking::key_set(share.to).is_some_and(|t| t.group_key() == Some(share.key.as_slice()));
@@ -490,20 +495,23 @@ fn rotation_fraud(share: &RotationShare, signer: &Hash) -> Option<ThresholdEvide
         return None;
     }
     let subject = [&share.to.to_be_bytes()[..], &share.key].concat();
-    share.partials.0.iter().find_map(|p| {
-        let record = staking::key_set(p.key_set)?;
-        if p.index == 0 || record.shareholders.0.get(p.index as usize - 1) != Some(signer) {
-            return None;
-        }
-        let evidence = ThresholdEvidence {
-            kind: offence::ROTATION,
-            key_set: p.key_set,
-            index: p.index,
-            signature: p.signature.clone(),
-            subject: subject.clone(),
-        };
-        rotation::offender(&evidence, state::height().unwrap_or(0) + 1).map(|_| evidence)
-    })
+    let p = share.partials.0.first()?;
+    let record = staking::key_set(p.key_set)?;
+    if p.index == 0 || record.shareholders.0.get(p.index as usize - 1) != Some(signer) {
+        return None;
+    }
+    let signed = state::keccak256(&subject);
+    let evidence = ThresholdEvidence {
+        kind: offence::ROTATION,
+        key_set: p.key_set,
+        index: p.index,
+        signature: p.signature.clone(),
+        subject,
+    };
+    if known(&evidence) || !first_inspection(p, &signed) {
+        return None;
+    }
+    rotation::offender(&evidence, state::height().unwrap_or(0) + 1).map(|_| evidence)
 }
 
 /// The key sets whose partials a finalize vote may carry (spec 08 §6a), as
@@ -590,16 +598,21 @@ pub fn inspect(chain_id: u64, partial: &PartialShare, p: &Proposal, hash: &Hash)
         signature: partial.signature.clone(),
         subject: p.to_bytes(),
     };
-    let held = persist::get::<Seq<ThresholdEvidence>>(EVIDENCE_KEY)
-        .is_some_and(|s| s.0.iter().any(|e| e.id() == evidence.id()));
-    if rotation::on_record(&evidence)
-        || held
+    if known(&evidence)
         || !first_inspection(partial, hash)
         || rotation::offender(&evidence, state::height().unwrap_or(0) + 1).is_none()
     {
         return Vec::new();
     }
     report(chain_id, evidence)
+}
+
+/// Whether this node holds `evidence`'s offence to report or chain state
+/// records it.
+fn known(evidence: &ThresholdEvidence) -> bool {
+    rotation::on_record(evidence)
+        || persist::get::<Seq<ThresholdEvidence>>(EVIDENCE_KEY)
+            .is_some_and(|s| s.0.iter().any(|e| e.id() == evidence.id()))
 }
 
 /// Keeps `evidence` to report until chain state holds its offence, and

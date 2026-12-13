@@ -2424,6 +2424,44 @@ fn a_repeated_invalid_partial_costs_its_pairing_once() {
 }
 
 #[test]
+fn a_repeated_rotation_share_with_many_invalid_partials_costs_one_pairing() {
+    // Four validators with key set 0 active. Validator 1 sends a rotation share to a key
+    // the chain did not adopt, so its partials look like evidence (spec 15 §6.6), with
+    // many partials of its own shares that do not verify.
+    let keys = keys(4);
+    let kernel = kernel_module();
+    let genesis = genesis(&keys, &[0, 1, 2, 3], &[STAKE; 4], &staking(24, 4));
+    let mut sim = Sim::new(kernel, &genesis, &keys, 0, &at(10_000), 20).unwrap();
+    let done = sim
+        .run_until(80 * SLOT_MS, |s| adopted(s, &[0, 1, 2, 3], 0))
+        .unwrap();
+    assert!(done, "{:?}", sim.finalized_heights().unwrap());
+    let node = &mut sim.nodes[0];
+    let wrong = key_set(node, 0).unwrap().public_shares.0[0].clone();
+    let elsewhere = certificate_message_v2(CHAIN_ID, 0, 1, &[0x77; 32]);
+    let partials = partials_of(node, &keys[1], 0, &elsewhere);
+    let share = orange_abi::rotation::RotationShare {
+        to: 0,
+        key: wrong,
+        partials: Seq(partials.iter().cycle().take(16).cloned().collect()),
+    };
+    let m = envelope_of(&keys[1], 0, envelope::ROTATION_SHARE, share.to_bytes());
+    let mut cost = || {
+        let before = driver_gas(node);
+        node.deliver(validator_id(&keys[1]), TOPIC, m.to_bytes())
+            .unwrap();
+        driver_gas(node) - before
+    };
+    // The first copy pays one pairing (100 000 gas, spec 05 §4.3), for its first
+    // partial; a copy after it pays none.
+    let (first, second, third) = (cost(), cost(), cost());
+    assert!(first >= second + 100_000, "{first} {second}");
+    assert!(first < second + 2 * 100_000, "{first} {second}");
+    assert_eq!(second, third);
+    assert_eq!(evidence_count(&mut sim.nodes[0]), 0);
+}
+
+#[test]
 fn checks_that_need_a_pairing_spend_a_block_budget() {
     // A leader puts staking transactions that fail a pairing check into its proposal:
     // they use no gas, but each costs every node a pairing, so they draw on a budget of
