@@ -15,7 +15,9 @@ use orange_host::hash::keccak256;
 use orange_rpc::Rpc;
 use orange_rpc::http::{Handshake, Limits, Request, Server, bind, read_request, serve};
 use orange_rpc::methods::data;
-use orange_rpc::subscriptions::{BLOCKS_PER_TURN, PENDING_MS};
+use orange_rpc::subscriptions::{
+    BLOCKS_PER_TURN, LOG_BYTES_PER_TURN, LOG_MATCHES_PER_TURN, PENDING_MS,
+};
 use orange_rpc::ws::{
     self, Assembler, Event, Frame, MAX_MESSAGE, MAX_SUBSCRIPTIONS, MAX_WS_CONNECTIONS, PING_MS,
     WS_QUEUE_BYTES, accept_key, base64, base64_len, close_frame, decode, encode, encode_masked,
@@ -676,6 +678,291 @@ fn a_socket_serves_every_method_and_the_three_subscriptions() {
     until(s, &mut rpc, || (server.sockets() == 0).then_some(()));
 }
 
+/// A transaction announced from the pool and mined in a block that the
+/// next look at the pool does not reach, more than [`BLOCKS_PER_TURN`]
+/// blocks on, is not announced again from that block (spec 20 §8.7.3).
+#[test]
+fn a_pending_transaction_is_announced_once_however_far_behind_the_looks_are() {
+    let alice = Wallet::new(1);
+    let mut rpc = Rpc::new(node(&alice));
+    let listener = bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::start(listener, Limits::default());
+    let s = &server;
+    let mut client = Client::connect(addr, "");
+    opened(s, &mut rpc, &mut client);
+    let sub = ask(
+        s,
+        &mut rpc,
+        &mut client,
+        &request(1, "eth_subscribe", &json!(["newPendingTransactions"])),
+    );
+    let pending = sub["result"].as_str().unwrap().to_owned();
+    let transfer = |nonce| {
+        alice.legacy(&Fields {
+            nonce,
+            to: Some([9; 20]),
+            value: 1,
+            gas_limit: 21_000,
+            data: &[],
+        })
+    };
+    // A transaction queued behind a nonce gap is announced from the pool.
+    let gapped = send_raw(&mut rpc, &transfer(1));
+    let announced = message(s, &mut rpc, &mut client);
+    assert_eq!(announced["params"]["subscription"], pending.as_str());
+    assert_eq!(announced["params"]["result"], gapped.as_str());
+    // More empty blocks than one look reaches, then one that mines it
+    // behind the transaction that fills the gap: that one is announced
+    // from the block, the gapped one not again, and a third from the pool.
+    for _ in 0..=BLOCKS_PER_TURN {
+        mine(&mut rpc);
+    }
+    let filler = send_raw(&mut rpc, &transfer(0));
+    mine(&mut rpc);
+    let next = message(s, &mut rpc, &mut client);
+    assert_eq!(next["params"]["result"], filler.as_str(), "{next}");
+    let third = send_raw(&mut rpc, &transfer(2));
+    let next = message(s, &mut rpc, &mut client);
+    assert_eq!(next["params"]["result"], third.as_str(), "{next}");
+}
+
+/// The frames the client has got, once `n` of them are there and nothing
+/// more comes for 300 ms, without turning the server again.
+fn frames_after_one_turn(
+    server: &Server,
+    rpc: &mut Rpc,
+    client: &mut Client,
+    n: usize,
+) -> Vec<Value> {
+    server.turn(rpc, Duration::from_millis(1));
+    let mut got = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut quiet = Instant::now() + Duration::from_millis(300);
+    while got.len() < n || Instant::now() < quiet {
+        assert!(Instant::now() < deadline, "nothing came");
+        if let Some((_, payload)) = client.frame() {
+            got.push(serde_json::from_slice::<Value>(&payload).unwrap()["params"].clone());
+            quiet = Instant::now() + Duration::from_millis(300);
+        }
+    }
+    got
+}
+
+/// `logs` subscriptions match each log of a block once, against filters
+/// whose addresses and topics are kept sorted, and a turn makes at most
+/// `log_matches_per_turn` matches: the subscriptions that have not read the
+/// block then read it the next turn, so many subscriptions and a block of
+/// many logs never hold the node's thread (spec 20 §8.7.3). Before, every
+/// filter was cloned and matched twice against every log of up to 16
+/// blocks a turn, with no bound on the work.
+#[test]
+fn logs_subscriptions_make_a_bounded_number_of_matches_a_turn() {
+    let alice = Wallet::new(1);
+    let mut rpc = Rpc::new(node(&alice));
+    let listener = bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::start(
+        listener,
+        Limits {
+            log_matches_per_turn: 1,
+            ..Limits::default()
+        },
+    );
+    let s = &server;
+    let mut client = Client::connect(addr, "");
+    opened(s, &mut rpc, &mut client);
+    let initcode = counter_initcode(5);
+    send_raw(
+        &mut rpc,
+        &alice.legacy(&Fields {
+            nonce: 0,
+            to: None,
+            value: 0,
+            gas_limit: 1_000_000,
+            data: &initcode,
+        }),
+    );
+    mine(&mut rpc);
+    let counter = data(&created_address(&alice.address, 0));
+    let incremented = data(&keccak256(b"Incremented(address,uint256,uint256)"));
+    // Unsorted and repeated alternatives match as a set.
+    let filter = json!({
+        "address": [data(&[0xff; 20]), counter, data(&[1; 20]), counter],
+        "topics": [[data(&[0xff; 32]), incremented, data(&[1; 32])]],
+    });
+    let mut subs = Vec::new();
+    for params in [
+        json!(["newHeads"]),
+        json!(["logs", filter]),
+        json!(["logs"]),
+    ] {
+        let answer = ask(
+            s,
+            &mut rpc,
+            &mut client,
+            &request(1, "eth_subscribe", &params),
+        );
+        subs.push(answer["result"].as_str().unwrap().to_owned());
+    }
+    send_raw(
+        &mut rpc,
+        &alice.legacy(&Fields {
+            nonce: 1,
+            to: Some(created_address(&alice.address, 0)),
+            value: 0,
+            gas_limit: 100_000,
+            data: &calldata("increment(uint256)", &[2]),
+        }),
+    );
+    mine(&mut rpc);
+    // One match a turn: the head and one subscription's log, then the
+    // other's.
+    let first = frames_after_one_turn(s, &mut rpc, &mut client, 2);
+    assert_eq!(first.len(), 2, "{first:?}");
+    let second = frames_after_one_turn(s, &mut rpc, &mut client, 1);
+    assert_eq!(second.len(), 1, "{second:?}");
+    let all: Vec<Value> = first.into_iter().chain(second).collect();
+    let by = |id: &str| all.iter().find(|n| n["subscription"] == id).unwrap()["result"].clone();
+    assert_eq!(by(&subs[0])["number"], "0x2");
+    let got = rpc.handle(&request(
+        1,
+        "eth_getLogs",
+        &json!([{ "fromBlock": "0x2", "toBlock": "0x2" }]),
+    ));
+    assert_eq!(by(&subs[1]), got["result"][0]);
+    assert_eq!(by(&subs[2]), got["result"][0]);
+    assert_eq!(LOG_MATCHES_PER_TURN, 100_000);
+}
+
+/// A creation transaction whose code logs `len` zero bytes with `LOG0`.
+fn large_log(wallet: &Wallet, nonce: u64, len: u16) -> Vec<u8> {
+    let [hi, lo] = len.to_be_bytes();
+    wallet.legacy(&Fields {
+        nonce,
+        to: None,
+        value: 0,
+        gas_limit: 1_000_000,
+        data: &[0x61, hi, lo, 0x60, 0x00, 0xa0, 0x00],
+    })
+}
+
+/// A log's view is written once for every `logs` subscription that
+/// announces it, and a turn sends at most `log_bytes_per_turn` bytes of
+/// their notifications: one large log read by many subscriptions is
+/// announced to the rest the next turns, so it never makes the node's
+/// thread write it again and again (spec 20 §8.7.3). Before, every
+/// notification wrote the log's view again and only matches were counted.
+#[test]
+fn logs_subscriptions_send_a_bounded_number_of_bytes_a_turn() {
+    let alice = Wallet::new(1);
+    let mut rpc = Rpc::new(node(&alice));
+    let listener = bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::start(
+        listener,
+        Limits {
+            log_bytes_per_turn: 1,
+            ..Limits::default()
+        },
+    );
+    let s = &server;
+    let mut client = Client::connect(addr, "");
+    opened(s, &mut rpc, &mut client);
+    let mut subs = Vec::new();
+    for params in [
+        json!(["newHeads"]),
+        json!(["logs"]),
+        json!(["logs"]),
+        json!(["logs"]),
+    ] {
+        let answer = ask(
+            s,
+            &mut rpc,
+            &mut client,
+            &request(1, "eth_subscribe", &params),
+        );
+        subs.push(answer["result"].as_str().unwrap().to_owned());
+    }
+    send_raw(&mut rpc, &large_log(&alice, 0, 20_000));
+    mine(&mut rpc);
+    // The matches are far from spent, the bytes after one notification:
+    // the head and one subscription's log, then one log a turn.
+    let mut all = frames_after_one_turn(s, &mut rpc, &mut client, 2);
+    assert_eq!(all.len(), 2, "{all:?}");
+    for _ in 0..2 {
+        let next = frames_after_one_turn(s, &mut rpc, &mut client, 1);
+        assert_eq!(next.len(), 1, "{next:?}");
+        all.extend(next);
+    }
+    let got = rpc.handle(&request(
+        1,
+        "eth_getLogs",
+        &json!([{ "fromBlock": "0x1", "toBlock": "0x1" }]),
+    ));
+    assert_eq!(got["result"][0]["data"].as_str().unwrap().len(), 2 + 40_000);
+    for sub in &subs[1..] {
+        let n: Vec<_> = all.iter().filter(|n| n["subscription"] == *sub).collect();
+        assert_eq!(n.len(), 1, "{all:?}");
+        assert_eq!(n[0]["result"], got["result"][0]);
+    }
+    assert_eq!(LOG_BYTES_PER_TURN, WS_QUEUE_BYTES);
+}
+
+/// A socket closed while a turn announces, as one whose queue a large log
+/// overflows is, is skipped for the rest of the turn: its other
+/// subscriptions neither write the log again nor spend the turn's bytes,
+/// and the other sockets are announced the next block in the same turn
+/// (spec 20 §8.7.3).
+#[test]
+fn a_socket_closed_during_a_turn_is_not_announced_to() {
+    let alice = Wallet::new(1);
+    let mut rpc = Rpc::new(node(&alice));
+    let listener = bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::start(
+        listener,
+        Limits {
+            log_bytes_per_turn: 1,
+            ws_queue_bytes: 10_000,
+            ..Limits::default()
+        },
+    );
+    let s = &server;
+    let mut slow = Client::connect(addr, "");
+    opened(s, &mut rpc, &mut slow);
+    for _ in 0..2 {
+        let answer = ask(
+            s,
+            &mut rpc,
+            &mut slow,
+            &request(1, "eth_subscribe", &json!(["logs"])),
+        );
+        assert!(answer["result"].is_string(), "{answer}");
+    }
+    let mut heads = Client::connect(addr, "");
+    opened(s, &mut rpc, &mut heads);
+    let answer = ask(
+        s,
+        &mut rpc,
+        &mut heads,
+        &request(1, "eth_subscribe", &json!(["newHeads"])),
+    );
+    assert!(answer["result"].is_string(), "{answer}");
+    send_raw(&mut rpc, &large_log(&alice, 0, 20_000));
+    mine(&mut rpc);
+    mine(&mut rpc);
+    // The log, about 40 000 bytes, closes the first socket at its first
+    // subscription; both heads still come in one turn.
+    let got = frames_after_one_turn(s, &mut rpc, &mut heads, 2);
+    let numbers: Vec<_> = got.iter().map(|n| n["result"]["number"].clone()).collect();
+    assert_eq!(numbers, [json!("0x1"), json!("0x2")]);
+    until(s, &mut rpc, || {
+        slow.pump();
+        slow.eof.then_some(())
+    });
+}
+
 /// A socket's pings, its closing handshake and the frames that end it
 /// (spec 20 §8.7.2, §8.7.4).
 #[test]
@@ -764,6 +1051,43 @@ fn pings_closes_and_frames_that_break_the_protocol() {
         status::PROTOCOL
     );
     until(s, &mut rpc, || (server.sockets() == 0).then_some(()));
+}
+
+/// The time a message waits for the node's answer is not silence: a client
+/// whose request the node answers after more than twice `ping_ms` is kept,
+/// not pinged and closed before anything more is read from it (spec 20
+/// §8.7.4).
+#[test]
+fn a_request_the_node_answers_slowly_does_not_count_as_silence() {
+    let alice = Wallet::new(1);
+    let mut rpc = Rpc::new(node(&alice));
+    let listener = bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::start(
+        listener,
+        Limits {
+            ping_ms: 200,
+            ..Limits::default()
+        },
+    );
+    let s = &server;
+    let mut client = Client::connect(addr, "");
+    opened(s, &mut rpc, &mut client);
+    // The node takes three times `ping_ms` to turn to the request.
+    client.call(&request(1, "eth_chainId", &json!([])));
+    std::thread::sleep(Duration::from_millis(600));
+    let first = message(s, &mut rpc, &mut client);
+    assert_eq!(first["id"], 1, "{first}");
+    // The next request is read and answered, not met with a ping and the
+    // socket's end.
+    let second = ask(
+        s,
+        &mut rpc,
+        &mut client,
+        &request(2, "eth_chainId", &json!([])),
+    );
+    assert_eq!(second["id"], 2, "{second}");
+    assert_eq!(second["result"], first["result"]);
 }
 
 /// A socket that would be queued more than its bound is cut off, sockets

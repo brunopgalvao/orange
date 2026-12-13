@@ -441,8 +441,10 @@ impl Rpc {
                 "trace diverged from block {height}: it executed other transactions than the block records"
             )));
         }
-        for trace in &traces {
-            let receipt = self.node_mut().receipt(&trace.tx_hash)?.unwrap_or_default();
+        let receipts = self.receipts_of(header)?;
+        let recorded = header.tx_hashes.0.iter().zip(&receipts);
+        let recorded = recorded.filter(|(h, _)| only.is_none_or(|o| o == **h));
+        for (trace, (_, receipt)) in traces.iter().zip(recorded) {
             if (trace.gas_used, trace.status) != (receipt.gas_used, receipt.status) {
                 return Err(RpcError::server(format!(
                     "trace diverged from block {height}: transaction {} used {} gas with status {}, its receipt records {} with status {}",

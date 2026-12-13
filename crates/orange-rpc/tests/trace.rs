@@ -779,6 +779,32 @@ fn traces_are_checked_against_the_block() {
             },
         })
         .unwrap();
+    // A transaction of a nonce ahead of the sender's cannot run in block 4
+    // and runs in block 5, whose receipt replaces block 4's.
+    let late = tx(&w, 3, Some(dead()), 1, 21_000, &[]);
+    let ran_later = [
+        (4, vec![late.clone()]),
+        (
+            5,
+            vec![tx(&w, 2, Some(dead()), 1, 21_000, &[]), late.clone()],
+        ),
+    ];
+    for (height, txs) in &ran_later {
+        let header = BlockHeader {
+            height: *height,
+            timestamp_ms: 9_000 + height,
+            ..BlockHeader::default()
+        };
+        rpc.node_mut()
+            .apply_effect(Effect::ExecuteBlock {
+                block: Block {
+                    header: header.to_bytes(),
+                    txs: Seq(txs.clone()),
+                    participation: vec![],
+                },
+            })
+            .unwrap();
+    }
     let mut tables = rpc.node().persisted();
     drop(rpc);
     let at = |prefix: &[u8], h: u64| [prefix, &h.to_le_bytes()[..]].concat();
@@ -809,6 +835,17 @@ fn traces_are_checked_against_the_block() {
             ..Proposal::default()
         },
     );
+    for (height, txs) in ran_later {
+        put(
+            &mut tables,
+            &Proposal {
+                height,
+                timestamp_ms: 9_000 + height,
+                txs: Seq(txs),
+                ..Proposal::default()
+            },
+        );
+    }
     tables.remove(&at(b"final/", 1));
     let node = orange_node::Node::open(&common::kernel_module(), &genesis, config(tables)).unwrap();
     let mut rpc = debug_rpc(node);
@@ -847,6 +884,16 @@ fn traces_are_checked_against_the_block() {
             "trace diverged from block 2: it executed other transactions than the block records"
                 .into()
         )
+    );
+    // Block 4 is traced against the failed receipt it gave the transaction
+    // that ran in block 5, not against block 5's.
+    assert_eq!(
+        ok(
+            &mut rpc,
+            "debug_traceBlockByNumber",
+            json!(["0x4", call_tracer(false)])
+        ),
+        json!([{"txHash": data(&keccak256(&late)), "error": "transaction could not run: it fails the kernel's validation"}])
     );
     let garbage = data(&keccak256(b"garbage"));
     assert_eq!(
