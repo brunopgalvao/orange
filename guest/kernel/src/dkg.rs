@@ -811,12 +811,45 @@ pub fn partials(chain_id: u64, me: &Hash, height: u64, hash: &Hash) -> Vec<Parti
     )
 }
 
-/// Whether `partial`, carried by a finalize vote of validator `signer`,
-/// names the signer's own share of a key set the chain adopted.
-pub fn belongs(partial: &PartialShare, signer: &Hash) -> bool {
-    partial.index != 0
-        && staking::key_set(partial.key_set)
-            .is_some_and(|k| k.shareholders.0.get(partial.index as usize - 1) == Some(signer))
+/// The partials of a finalize vote of validator `signer` that are looked
+/// at: in order, each of a key set `keys` inspects that the chain adopted,
+/// naming one of the signer's own shares of it, up to the first that is
+/// not or that repeats a share; the rest are dropped. An honest vote
+/// carries one partial per share its voter holds of one key set, so none
+/// of its partials is dropped, and however many a vote carries, each key
+/// set's record is read once and no state is read for a partial after the
+/// first that fails (spec 08 §6a).
+pub fn own_partials(
+    partials: Vec<PartialShare>,
+    signer: &Hash,
+    keys: &VoteKeys,
+) -> Vec<PartialShare> {
+    let mut records: Vec<(u64, KeySetRecord)> = Vec::new();
+    let mut own: Vec<PartialShare> = Vec::new();
+    for partial in partials {
+        let id = partial.key_set;
+        let record = match records.iter().position(|(r, _)| *r == id) {
+            Some(at) => &records[at].1,
+            None => {
+                let Some(record) = keys.inspected(id).then(|| staking::key_set(id)).flatten()
+                else {
+                    break;
+                };
+                records.push((id, record));
+                &records[records.len() - 1].1
+            }
+        };
+        let fits = partial.index != 0
+            && record.shareholders.0.get(partial.index as usize - 1) == Some(signer)
+            && !own
+                .iter()
+                .any(|p| (p.key_set, p.index) == (id, partial.index));
+        if !fits {
+            break;
+        }
+        own.push(partial);
+    }
+    own
 }
 
 /// A version-2 threshold certificate for the proposal at `height` with

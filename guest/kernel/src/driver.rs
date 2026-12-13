@@ -462,17 +462,25 @@ impl Ctx {
         persist::get(&key(prefix, &[&view.to_le_bytes(), hash])).unwrap_or_default()
     }
 
-    /// Keeps a threshold partial signature for `(view, hash)`, one per key
+    /// Keeps threshold partial signatures for `(view, hash)`, one per key
     /// set and shareholder.
-    fn add_partial(view: u64, hash: &Hash, partial: PartialShare) {
+    fn add_partials(view: u64, hash: &Hash, new: Vec<PartialShare>) {
+        if new.is_empty() {
+            return;
+        }
         let k = key(b"part/", &[&view.to_le_bytes(), hash]);
         let mut partials: Seq<PartialShare> = persist::get(&k).unwrap_or_default();
-        if !partials
-            .0
-            .iter()
-            .any(|p| (p.key_set, p.index) == (partial.key_set, partial.index))
-        {
-            partials.0.push(partial);
+        let before = partials.0.len();
+        for partial in new {
+            if !partials
+                .0
+                .iter()
+                .any(|p| (p.key_set, p.index) == (partial.key_set, partial.index))
+            {
+                partials.0.push(partial);
+            }
+        }
+        if partials.0.len() != before {
             persist::set(&k, &partials);
         }
     }
@@ -999,9 +1007,12 @@ impl Ctx {
             dkg::VoteKeys::now()
         };
         let proposal = keys.as_ref().and_then(|_| Self::proposal(&hash));
-        for partial in partials.into_iter().filter(|p| {
-            keys.as_ref().is_some_and(|k| k.inspected(p.key_set)) && dkg::belongs(p, &voter)
-        }) {
+        let mut kept = Vec::new();
+        for partial in keys
+            .as_ref()
+            .map(|k| dkg::own_partials(partials, &voter, k))
+            .unwrap_or_default()
+        {
             // A partial no honest shareholder signs is evidence (spec 15
             // §5.1); one piece per vote is enough.
             if !reported && let Some(p) = &proposal {
@@ -1011,9 +1022,10 @@ impl Ctx {
                 }
             }
             if keys.as_ref().is_some_and(|k| k.kept(partial.key_set)) {
-                Self::add_partial(view, &hash, partial);
+                kept.push(partial);
             }
         }
+        Self::add_partials(view, &hash, kept);
         Self::add_vote(
             b"fin/",
             view,
@@ -1366,9 +1378,7 @@ impl Ctx {
                 signature,
             });
         } else {
-            for partial in &partials {
-                Self::add_partial(view, &hash, partial.clone());
-            }
+            Self::add_partials(view, &hash, partials.clone());
             self.broadcast(&ConsensusMessage::FinalizeShare {
                 view,
                 hash,

@@ -2424,6 +2424,48 @@ fn a_repeated_invalid_partial_costs_its_pairing_once() {
 }
 
 #[test]
+fn a_finalize_vote_padded_with_partials_costs_no_state_reads_for_them() {
+    // Four validators with key set 0 active. Validator 1 sends a finalize vote with its
+    // four partials, then the same vote with thousands more partials repeating its own
+    // shares: they are dropped before any state is read for them (spec 08 §6a).
+    let keys = keys(4);
+    let kernel = kernel_module();
+    let genesis = genesis(&keys, &[0, 1, 2, 3], &[STAKE; 4], &staking(24, 4));
+    let mut sim = Sim::new(kernel, &genesis, &keys, 0, &at(10_000), 20).unwrap();
+    let done = sim
+        .run_until(80 * SLOT_MS, |s| adopted(s, &[0, 1, 2, 3], 0))
+        .unwrap();
+    assert!(done, "{:?}", sim.finalized_heights().unwrap());
+    let node = &mut sim.nodes[0];
+    let state = node.simplex_state().unwrap();
+    let view = state.view + 1_000_000;
+    assert_eq!(view_epoch(view), view_epoch(state.view));
+    let hash = [0x55; 32];
+    let message = certificate_message_v2(CHAIN_ID, 0, state.tip_height + 1, &hash);
+    let partials = partials_of(node, &keys[1], 0, &message);
+    assert_eq!(partials.len(), 4);
+    let vote = |partials: Vec<PartialShare>| ConsensusMessage::FinalizeShare {
+        view,
+        hash,
+        signature: signed(&keys[1], KIND_FINALIZE, view, hash),
+        partials: Seq(partials),
+    };
+    let honest = vote(partials.clone());
+    let padded = vote(partials.iter().cycle().take(4_000).cloned().collect());
+    let mut cost = |m: &ConsensusMessage| {
+        let before = driver_gas(node);
+        node.deliver(validator_id(&keys[1]), TOPIC, m.to_bytes())
+            .unwrap();
+        driver_gas(node) - before
+    };
+    cost(&honest);
+    let (honest, padded) = (cost(&honest), cost(&padded));
+    // What the padding adds is its decoding, about 1 250 gas a partial, not a key set's
+    // record read and decoded per partial, which made it about 45 000.
+    assert!(padded < honest + 4_000 * 2_500, "{honest} {padded}");
+}
+
+#[test]
 fn a_repeated_rotation_share_with_many_invalid_partials_costs_one_pairing() {
     // Four validators with key set 0 active. Validator 1 sends a rotation share to a key
     // the chain did not adopt, so its partials look like evidence (spec 15 §6.6), with
