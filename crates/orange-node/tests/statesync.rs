@@ -889,6 +889,78 @@ fn a_peer_that_never_ends_a_slice_is_banned_once_it_outgrows_the_snapshot() {
     assert_eq!(banned(&sync.take_events()), vec![(peer(0), OVERFULL)]);
 }
 
+/// A slice holds no more entries than the count most of the target's peers
+/// offer it with, the smaller of a tie, either: a peer that offers the
+/// snapshot with a count of its own as large as it likes, and answers a
+/// slice with entries without end, is asked for the target no more once the
+/// slice outnumbers that count, and its slice is fetched from another. Before,
+/// a slice was bounded by its own peer's count alone, so such a peer filled
+/// the joining node's disk all the same.
+#[test]
+fn a_peer_that_offers_a_snapshot_of_endless_entries_is_bounded_by_its_servers() {
+    let source = scratch("overcount-source");
+    let genesis = chain();
+    let node = server(&source, &genesis, SMALL);
+    let offer = node.snapshot_server().unwrap().offers()[0];
+    let target = scratch("overcount-target");
+    let (_, mut sync) = joiner(&target, &genesis);
+    let mut keys: Vec<(orange_trie::Hash, Vec<u8>)> = (0u32..100_000)
+        .map(|i| format!("overcount/{i}").into_bytes())
+        .map(|key| (keccak256(&key), key))
+        .collect();
+    keys.sort();
+    let pages = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let asked = pages.clone();
+    let overcount: Behaviour = Box::new(move |r, answer| {
+        Some(match (r, SyncResponse::from_bytes(&answer).unwrap()) {
+            (
+                &SyncRequest::Slice {
+                    depth,
+                    slice,
+                    after,
+                    ..
+                },
+                _,
+            ) => {
+                asked.set(asked.get() + 1);
+                let entries = keys
+                    .iter()
+                    .filter(|(path, _)| {
+                        slice_of(path, depth) == slice && after.is_none_or(|a| *path > a)
+                    })
+                    .take(4)
+                    .map(|(_, key)| Entry {
+                        key: key.clone(),
+                        value: vec![1],
+                    })
+                    .collect();
+                SyncResponse::Slice {
+                    entries,
+                    more: true,
+                }
+                .to_bytes()
+            }
+            (_, SyncResponse::Offers(mut offers)) => {
+                for o in &mut offers {
+                    o.entries = u64::MAX;
+                }
+                SyncResponse::Offers(offers).to_bytes()
+            }
+            _ => answer,
+        })
+    });
+    let mut peers = [overcount, honest()];
+    drive(&mut sync, &node, &mut peers, 0, 3_000, &all(2));
+    let snapshot = sync.done().unwrap_or_else(|| panic!("{:?}", sync.failed()));
+    assert_eq!(snapshot.header.state_root, offer.state_root);
+    assert_eq!(snapshot.header.entries, offer.entries);
+    // Pages of four entries, until the slice outnumbers the honest count.
+    assert!(pages.get() > 0);
+    assert!(pages.get() <= offer.entries / 4 + 1, "{}", pages.get());
+    // It contradicts no count of its own, so it is not banned.
+    assert_eq!(banned(&sync.take_events()), vec![]);
+}
+
 /// A snapshot is the same whatever entry count a peer offers it with, as no
 /// certificate covers the count: its slices are asked of every peer that
 /// offers it. Before, the first peer's offer, count and all, was the target,

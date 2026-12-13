@@ -1195,14 +1195,19 @@ impl StateSync {
         if !(answered || waited) {
             return;
         }
-        let mut tally: BTreeMap<(u64, u64, Hash), (usize, Offer)> = BTreeMap::new();
+        // Peers naming each snapshot, by the entry count they name it with.
+        let mut tally: BTreeMap<(u64, u64, Hash), BTreeMap<u64, usize>> = BTreeMap::new();
         let mut past = Vec::new();
         for offer in peers.iter().filter_map(|p| p.offers.as_ref()).flatten() {
             let key = (offer.epoch, offer.height, offer.state_root);
             if self.horizon().is_some_and(|h| offer.epoch > h) {
                 past.push(offer.epoch);
             } else if !self.set_aside.contains(&key) {
-                tally.entry(key).or_insert((0, *offer)).0 += 1;
+                *tally
+                    .entry(key)
+                    .or_default()
+                    .entry(offer.entries)
+                    .or_default() += 1;
             }
         }
         if let Some(horizon) = self.horizon() {
@@ -1212,10 +1217,21 @@ impl StateSync {
                 }
             }
         }
-        let Some((_, offer)) = tally
+        // The count is the one the most of its peers name, the smaller of
+        // a tie, so that no peer alone names a larger one than its servers.
+        let Some(offer) = tally
             .into_iter()
-            .max_by_key(|((epoch, _, _), (count, _))| (*epoch, *count))
-            .map(|(_, v)| v)
+            .max_by_key(|((epoch, _, _), counts)| (*epoch, counts.values().sum::<usize>()))
+            .map(|((epoch, height, state_root), counts)| Offer {
+                epoch,
+                height,
+                state_root,
+                entries: counts
+                    .into_iter()
+                    .rev()
+                    .max_by_key(|(_, peers)| *peers)
+                    .map_or(0, |(entries, _)| entries),
+            })
         else {
             // Nobody serves anything yet: ask again a while after each
             // answer.
@@ -1545,15 +1561,29 @@ impl StateSync {
             .expect("slices are answered while fetching");
         let summary = f.slices[slice as usize];
         let depth = f.depth;
+        let target = f.offer;
         let verified: u64 = f.done.values().sum();
         let active = f
             .active
             .get_mut(&slice)
             .expect("a slice asked for is active");
-        // The entries the slice may hold: what the verified slices leave of
-        // the count its peer offered the snapshot with.
-        let room = active.offered.saturating_sub(verified);
-        let ingested = if active.count + entries.len() as u64 > room {
+        // The entries the slice would hold with the verified slices': no
+        // more than its peer offered the snapshot with, nor than the count
+        // the target was chosen with.
+        let held = verified
+            .saturating_add(active.count)
+            .saturating_add(entries.len() as u64);
+        if held <= active.offered && held > target.entries {
+            // Its peer may be honest and the count the target was chosen
+            // with not: the slice goes back, and the peer serves the target
+            // no more until discovery chooses again.
+            let p = self.peers.get_mut(&peer).expect("asked peers are known");
+            let offers = p.offers.get_or_insert_with(Vec::new);
+            offers.retain(|o| !o.same(&target));
+            self.requeue(peer, Asked::Slice(slice));
+            return;
+        }
+        let ingested = if held > active.offered {
             Err(Fault::Peer(OVERFULL))
         } else {
             Self::ingest(active, &parts, slice, depth, &summary, entries, more)
@@ -1944,12 +1974,11 @@ mod tests {
             depth: 0,
             slices: vec![Summary::Branch { hash: [1; 32] }],
         };
-        s.enter_fetch(
-            offer(),
-            SnapshotHeader::default(),
-            manifest,
-            BTreeMap::new(),
-        );
+        let offer = Offer {
+            entries: 2,
+            ..offer()
+        };
+        s.enter_fetch(offer, SnapshotHeader::default(), manifest, BTreeMap::new());
         let f = s.fetch_mut().unwrap();
         f.todo.clear();
         f.active.insert(
