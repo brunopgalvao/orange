@@ -63,6 +63,21 @@ fn compile_errors() {
         Compiled::with_options(&p, small).err(),
         Some(CompileError::TooLarge)
     );
+    // The limit bounds the mapped pages, not just the bytes emitted.
+    let size = Compiled::new(&p).unwrap().code_size();
+    let exact = Options {
+        code_limit: size,
+        ..Options::default()
+    };
+    assert_eq!(Compiled::with_options(&p, exact).unwrap().code_size(), size);
+    let short = Options {
+        code_limit: size - 1,
+        ..Options::default()
+    };
+    assert_eq!(
+        Compiled::with_options(&p, short).err(),
+        Some(CompileError::TooLarge)
+    );
     for e in [
         CompileError::Unsupported,
         CompileError::Memory,

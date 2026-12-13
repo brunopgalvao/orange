@@ -43,12 +43,17 @@ unsafe impl Send for ExecMem {}
 // SAFETY: as above; shared references only ever read or execute it.
 unsafe impl Sync for ExecMem {}
 
+/// Bytes of executable memory that `code` bytes of native code map to: a
+/// whole number of 16 KiB pages, and at least one.
+pub(crate) fn mapped_len(code: usize) -> usize {
+    let page = 1usize << 14;
+    code.div_ceil(page).max(1) * page
+}
+
 impl ExecMem {
     /// Maps `code` as executable memory.
     pub(crate) fn new(code: &[u8]) -> Result<ExecMem, CompileError> {
-        let page = 1usize << 14;
-        let len = code.len().div_ceil(page).max(1) * page;
-        let mem = ExecMem::map(len)?;
+        let mem = ExecMem::map(mapped_len(code.len()))?;
         mem.fill(code)?;
         Ok(mem)
     }

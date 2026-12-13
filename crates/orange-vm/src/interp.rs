@@ -169,14 +169,14 @@ impl<'p> Instance<'p> {
     pub fn run_with_step_limit(&mut self, host: &mut dyn Host, limit: u64) -> Termination {
         let mut budget = limit;
         loop {
+            if budget == 0 {
+                return Termination::StepLimit;
+            }
             if self.index == 0 {
                 let cost = self.program.block_costs[self.block as usize];
                 if let Err(t) = self.charge(cost) {
                     return t;
                 }
-            }
-            if budget == 0 {
-                return Termination::StepLimit;
             }
             budget -= 1;
             self.steps += 1;
@@ -1312,6 +1312,15 @@ mod tests {
         assert_eq!(inst.run(&mut host), Termination::Halt);
         assert_eq!(inst.steps(), 4);
         assert_eq!(inst.reg(A2), 3);
+        assert_eq!(inst.gas(), 100 - 4);
+        // A stop at a block boundary charges the block only once it runs.
+        let mut inst = Instance::new(&p, &host, Capability::Sandboxed, "main", &[], 100).unwrap();
+        assert_eq!(
+            inst.run_with_step_limit(&mut host, 0),
+            Termination::StepLimit
+        );
+        assert_eq!(inst.gas(), 100);
+        assert_eq!(inst.run(&mut host), Termination::Halt);
         assert_eq!(inst.gas(), 100 - 4);
     }
 }
