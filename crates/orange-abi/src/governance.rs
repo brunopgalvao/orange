@@ -113,7 +113,7 @@ pub const ACTION_GAS: u64 = 1 << 26;
 pub fn surcharge(to: Option<&Address>, data: &[u8]) -> u64 {
     match to {
         Some(to) if *to == GOVERNANCE_ADDRESS => match Call::decode(data) {
-            Some(Call::SubmitCall { gas, .. }) => GOVERNANCE_GAS + gas,
+            Some(Call::SubmitCall { gas, .. }) => GOVERNANCE_GAS.saturating_add(gas),
             Some(_) => GOVERNANCE_GAS,
             None => 0,
         },
@@ -1541,6 +1541,15 @@ mod tests {
             surcharge(Some(&GOVERNANCE_ADDRESS), &call),
             GOVERNANCE_GAS + 70_000
         );
+        // Whatever gas the calldata names, the sum stops at the largest.
+        let call = Call::SubmitCall {
+            target: [0x51; 20],
+            value: 0,
+            gas: u64::MAX - 1,
+            data: vec![],
+        }
+        .encode();
+        assert_eq!(surcharge(Some(&GOVERNANCE_ADDRESS), &call), u64::MAX);
     }
 
     #[test]

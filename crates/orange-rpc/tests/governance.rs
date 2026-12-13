@@ -220,6 +220,45 @@ fn proposals_are_read_from_submission_to_execution() {
             "intrinsic gas too low: gas 71859, minimum needed 71860".into()
         )
     );
+    // A governed call that names the largest gas needs more than any gas
+    // limit, and both the call and the refusal say so rather than overflow.
+    let greedy = Call::SubmitCall {
+        target: [0x51; 20],
+        value: 0,
+        gas: u64::MAX,
+        data: vec![],
+    }
+    .encode();
+    let needed = format!("minimum needed {}", u64::MAX);
+    assert_eq!(
+        err(
+            &mut rpc,
+            "eth_call",
+            json!([{"from": data(&voter.address), "to": data(&GOVERNANCE_ADDRESS), "data": data(&greedy), "gas": "0x100000"}, "latest"]),
+        ),
+        (
+            -32000,
+            format!("intrinsic gas too low: gas 1048576, {needed}")
+        )
+    );
+    let raw = voter.legacy_on(
+        &Fields {
+            nonce: 0,
+            to: Some(GOVERNANCE_ADDRESS),
+            value: 0,
+            gas_limit: 1_000_000,
+            data: &greedy,
+        },
+        0,
+        CHAIN_ID,
+    );
+    assert_eq!(
+        err(&mut rpc, "eth_sendRawTransaction", json!([data(&raw)])),
+        (
+            -32000,
+            format!("intrinsic gas too low: gas 1000000, {needed}")
+        )
+    );
     let hash = ok(
         &mut rpc,
         "eth_sendRawTransaction",
