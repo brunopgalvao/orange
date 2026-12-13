@@ -70,10 +70,29 @@ fn credit(address: &Address, amount: u128) {
     state::set_account(address, &account);
 }
 
+/// Takes `amount` from `address`; traps on a balance short of it, which
+/// every caller has ruled out, rather than let the balance wrap.
 fn debit(address: &Address, amount: u128) {
     let mut account: Account = state::account(address);
-    account.balance -= amount;
+    account.balance = account
+        .balance
+        .checked_sub(amount)
+        .unwrap_or_else(|| orange_guest::trap());
     state::set_account(address, &account);
+}
+
+/// The price a gas of `s` pays in `block`: the transaction's effective price.
+fn price(s: &Signed, block: BlockFields) -> u128 {
+    let base_fee = u128::from(block.base_fee);
+    s.tx.effective_gas_price(base_fee).unwrap_or(base_fee)
+}
+
+/// Pays the beneficiary the priority part of `gas` at `price`.
+fn pay_tip(gas: u64, price: u128, block: BlockFields) {
+    let tip = u128::from(gas) * price.saturating_sub(u128::from(block.base_fee));
+    if tip != 0 {
+        credit(&block.beneficiary, tip);
+    }
 }
 
 /// Charges the sender of `s` a surcharge of `gas` at the transaction's
@@ -81,13 +100,31 @@ fn debit(address: &Address, amount: u128) {
 /// the beneficiary, the base part is burned, and [`route_base_fee`] then
 /// credits the treasury, if any, for the transaction's whole gas.
 pub fn pay_surcharge(s: &Signed, gas: u64, block: BlockFields) {
-    let base_fee = u128::from(block.base_fee);
-    let price = s.tx.effective_gas_price(base_fee).unwrap_or(base_fee);
+    let price = price(s, block);
     debit(&s.from, u128::from(gas) * price);
-    let tip = u128::from(gas) * price.saturating_sub(base_fee);
-    if tip != 0 {
-        credit(&block.beneficiary, tip);
+    pay_tip(gas, price, block);
+}
+
+/// Takes `gas` at the transaction's effective price from the sender of `s`
+/// before the work it pays for runs, as the EVM buys a transaction's gas
+/// up front, so that the work cannot spend it first; false, taking nothing,
+/// if the sender holds less. [`settle`] then accounts for it.
+pub fn reserve(s: &Signed, gas: u64, block: BlockFields) -> bool {
+    let cost = u128::from(gas) * price(s, block);
+    if state::account(&s.from).balance < cost {
+        return false;
     }
+    debit(&s.from, cost);
+    true
+}
+
+/// Settles a [`reserve`] of `reserved` gas of which the work used `used`:
+/// the rest goes back to the sender, and what was used is paid as
+/// [`pay_surcharge`] pays it.
+pub fn settle(s: &Signed, reserved: u64, used: u64, block: BlockFields) {
+    let price = price(s, block);
+    credit(&s.from, u128::from(reserved.saturating_sub(used)) * price);
+    pay_tip(used, price, block);
 }
 
 /// The base fee of a transaction that used `gas_used` in `block`: credited

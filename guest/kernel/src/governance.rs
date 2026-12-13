@@ -169,7 +169,10 @@ fn credit(address: &Address, amount: u128) {
 
 fn debit(address: &Address, amount: u128) {
     let mut account: Account = state::account(address);
-    account.balance -= amount;
+    account.balance = account
+        .balance
+        .checked_sub(amount)
+        .unwrap_or_else(|| orange_guest::trap());
     state::set_account(address, &account);
 }
 
@@ -1037,9 +1040,10 @@ fn open_proposal(
 /// `target` with `value` and `data` and a gas limit of `gas`, at a gas price
 /// of zero, its state changes kept if it succeeds; `value` only from what
 /// the address holds beyond the deposits of open proposals. The executor of
-/// `s` pays the gas it used, which `called` accumulates. Whatever the call
-/// does, it returns the logs to record: the call's own on success, then
-/// `CallExecuted`.
+/// `s` pays its gas limit before it runs, gets back what it did not use, and
+/// does not run it if it cannot pay; the gas used `called` accumulates.
+/// Whatever the call does, it returns the logs to record: the call's own on
+/// success, then `CallExecuted`.
 fn governed_call(
     id: u64,
     p: &Proposal,
@@ -1055,7 +1059,10 @@ fn governed_call(
     let funds = state::account(&GOVERNANCE_ADDRESS)
         .balance
         .saturating_sub(held);
-    let outcome = (p.value <= funds).then(|| {
+    // The call's whole gas is the executor's to pay before the call runs, so
+    // that a call that spends the executor's balance cannot leave it unpaid.
+    let reserved = crate::fees::reserve(s, p.gas, block);
+    let outcome = (reserved && p.value <= funds).then(|| {
         crate::native::run(
             Message {
                 tx_type: 0,
@@ -1081,7 +1088,9 @@ fn governed_call(
         None => (false, 0, Vec::new(), Vec::new()),
     };
     *called += used;
-    crate::fees::pay_surcharge(s, used, block);
+    if reserved {
+        crate::fees::settle(s, p.gas, used, block);
+    }
     logs.push(gov::call_executed_log(
         id, &p.target, success, used, &output,
     ));

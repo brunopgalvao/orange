@@ -347,7 +347,10 @@ fn credit(address: &Address, amount: u128) {
 
 fn debit(address: &Address, amount: u128) {
     let mut account: Account = state::account(address);
-    account.balance -= amount;
+    account.balance = account
+        .balance
+        .checked_sub(amount)
+        .unwrap_or_else(|| orange_guest::trap());
     state::set_account(address, &account);
 }
 

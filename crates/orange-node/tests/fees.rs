@@ -765,6 +765,68 @@ fn the_treasury_takes_the_base_fee_and_governance_changes_the_parameters() {
     );
 }
 
+/// A governed call's gas is taken from its sender before the call runs and
+/// what it did not use given back after (spec 13 §9.5), so a call that
+/// empties the sender's account cannot leave the charge unpaid: the key's
+/// account delegates (EIP-7702) to code that sends its whole balance away,
+/// and the key has the governance address call it.
+#[test]
+fn a_governed_call_cannot_spend_the_gas_its_sender_owes() {
+    let key = SigningKey::from_slice(&[0x42; 32]).unwrap();
+    let alice = Wallet::new(1);
+    // `CALL(GAS, SINK, SELFBALANCE, 0, 0, 0, 0)`.
+    let sink = [0x5A; 20];
+    let drain = [0x55; 20];
+    let mut drain_code = vec![0x5F, 0x5F, 0x5F, 0x5F, 0x47, 0x73];
+    drain_code.extend_from_slice(&sink);
+    drain_code.extend_from_slice(&[0x5A, 0xF1, 0x00]);
+    let setup = Setup {
+        allocations: vec![
+            Allocation {
+                address: alice.address,
+                balance: 1_000 * ETHER,
+                code: [&[0xEF, 0x01, 0x00][..], &drain].concat(),
+                ..Allocation::default()
+            },
+            predeploy(drain, drain_code),
+        ],
+        fees: market([0; 20]),
+        staking: StakingParams::default(),
+        governance: GovernanceParams::default(),
+        key: alice.address,
+    };
+    let genesis = genesis(std::slice::from_ref(&key), &[1], setup);
+    let mut chain = Chain::new(&genesis, &key);
+    let price = 2 * u128::from(FLOOR);
+    let start = chain.balance(alice.address);
+    let call = Call::SubmitCall {
+        target: alice.address,
+        value: 0,
+        gas: 100_000,
+        data: vec![],
+    };
+    let receipts = chain.block(&[alice.send(
+        Fee::Legacy(price),
+        GOVERNANCE_ADDRESS,
+        0,
+        &call.encode(),
+        300_000,
+    )]);
+    let r = &receipts[0];
+    assert_eq!(r.status, 1);
+    let used = u64::from_be_bytes(r.logs.0[1].data[56..64].try_into().unwrap());
+    assert_eq!(
+        r.logs.0[1],
+        gov::call_executed_log(0, &alice.address, true, used, &[])
+    );
+    // The sink got everything but the transaction's gas and the call's
+    // whole limit; the part of the limit the call left is the key's again.
+    let gas = u128::from(r.gas_used);
+    let rest = u128::from(100_000 - used) * price;
+    assert_eq!(chain.balance(alice.address), rest);
+    assert_eq!(chain.balance(sink), start - gas * price - rest);
+}
+
 /// `kernel_init` traps on parameters that cannot work (spec 23 §2): a
 /// treasury at the staking address, a floor above the bound, factors out
 /// of range; the bound itself starts a chain.
