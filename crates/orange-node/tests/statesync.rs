@@ -196,6 +196,7 @@ fn messages_round_trip_and_bad_ones_are_refused() {
             height: 8,
             state_root: [2; 32],
             entries: 5,
+            bytes: 70,
         }]),
         SyncResponse::Manifest(Manifest {
             header: vec![1, 2],
@@ -943,6 +944,7 @@ fn a_peer_that_offers_a_snapshot_of_endless_entries_is_bounded_by_its_servers() 
             (_, SyncResponse::Offers(mut offers)) => {
                 for o in &mut offers {
                     o.entries = u64::MAX;
+                    o.bytes = u64::MAX;
                 }
                 SyncResponse::Offers(offers).to_bytes()
             }
@@ -959,6 +961,80 @@ fn a_peer_that_offers_a_snapshot_of_endless_entries_is_bounded_by_its_servers() 
     assert!(pages.get() <= offer.entries / 4 + 1, "{}", pages.get());
     // It contradicts no count of its own, so it is not banned.
     assert_eq!(banned(&sync.take_events()), vec![]);
+}
+
+/// A slice holds no more bytes than the snapshot either, as the peer that
+/// sends it and most of the target's peers offer it with: a peer that answers
+/// a slice with entries of the longest value the state holds, as many as the
+/// snapshot's count, is banned when it offered the snapshot's own bytes and
+/// asked for the target no more when it offered bytes without end, both on its
+/// first page. Before, a slice was bounded by entries alone, so such a peer
+/// filled the disk with 64 KiB for every entry the snapshot holds, in every
+/// slice in flight, and the full disk failed the sync.
+#[test]
+fn a_peer_that_answers_a_slice_with_the_longest_values_is_bounded_by_the_snapshots_bytes() {
+    let source = scratch("longest-source");
+    let genesis = chain();
+    let node = server(&source, &genesis, SMALL);
+    let offer = node.snapshot_server().unwrap().offers()[0];
+    assert!(offer.entries > 2 && offer.bytes < MAX_VALUE_LEN as u64);
+    let mut keys: Vec<(orange_trie::Hash, Vec<u8>)> = (0u32..10_000)
+        .map(|i| format!("longest/{i}").into_bytes())
+        .map(|key| (keccak256(&key), key))
+        .collect();
+    keys.sort();
+    let keys = std::rc::Rc::new(keys);
+    for (inflate, bans) in [(false, vec![(peer(0), OVERFULL)]), (true, vec![])] {
+        let target = scratch(&format!("longest-target-{inflate}"));
+        let (_, mut sync) = joiner(&target, &genesis);
+        let pages = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let (asked, keys) = (pages.clone(), keys.clone());
+        let longest: Behaviour = Box::new(move |r, answer| {
+            Some(match (r, SyncResponse::from_bytes(&answer).unwrap()) {
+                (
+                    &SyncRequest::Slice {
+                        depth,
+                        slice,
+                        after,
+                        ..
+                    },
+                    _,
+                ) => {
+                    asked.set(asked.get() + 1);
+                    let entries = keys
+                        .iter()
+                        .filter(|(path, _)| {
+                            slice_of(path, depth) == slice && after.is_none_or(|a| *path > a)
+                        })
+                        .take(1)
+                        .map(|(_, key)| Entry {
+                            key: key.clone(),
+                            value: vec![7; MAX_VALUE_LEN],
+                        })
+                        .collect();
+                    SyncResponse::Slice {
+                        entries,
+                        more: true,
+                    }
+                    .to_bytes()
+                }
+                (_, SyncResponse::Offers(mut offers)) if inflate => {
+                    for o in &mut offers {
+                        o.bytes = u64::MAX;
+                    }
+                    SyncResponse::Offers(offers).to_bytes()
+                }
+                _ => answer,
+            })
+        });
+        let mut peers = [longest, honest()];
+        drive(&mut sync, &node, &mut peers, 0, 3_000, &all(2));
+        let snapshot = sync.done().unwrap_or_else(|| panic!("{:?}", sync.failed()));
+        assert_eq!(snapshot.header.state_root, offer.state_root);
+        // No page of it is written: the first is past the snapshot's bytes.
+        assert!((1..=2).contains(&pages.get()), "{}", pages.get());
+        assert_eq!(banned(&sync.take_events()), bans);
+    }
 }
 
 /// A snapshot is the same whatever entry count a peer offers it with, as no
@@ -1173,22 +1249,29 @@ fn a_sync_directory_that_cannot_be_used_is_reported() {
     }
     drive(&mut sync, &node, &mut peers, 100_000, 2_000, &all(1));
     assert!(sync.failed().is_some());
-    // So does a slice whose part file vanishes between its pages.
+    // A slice whose part file vanishes between its pages, as a write the
+    // disk refuses, is fetched again: the sync goes on.
     config.dir = target.join("unlinked");
     let mut sync = StateSync::new(config.clone()).unwrap();
-    for round in 0..2_000u64 {
-        if sync.failed().is_some() {
-            break;
-        }
-        drive(&mut sync, &node, &mut peers, round * 10, 1, &all(1));
+    let mut unwritten = false;
+    let mut now = 0;
+    while !unwritten {
+        assert!(now < 20_000 && sync.failed().is_none());
+        drive(&mut sync, &node, &mut peers, now, 1, &all(1));
+        now += 10;
         for part in std::fs::read_dir(config.dir.join("parts")).unwrap() {
             let path = part.unwrap().path();
             if path.extension().is_some_and(|x| x == "tmp") {
                 std::fs::remove_file(path).unwrap();
             }
         }
+        unwritten = sync
+            .take_events()
+            .iter()
+            .any(|e| matches!(e, SyncEvent::Unwritten { .. }));
     }
-    assert!(sync.failed().is_some());
+    drive(&mut sync, &node, &mut peers, now, 3_000, &all(1));
+    assert!(sync.done().is_some(), "{:?}", sync.failed());
     // So does a directory where the manifest cannot be written.
     config.dir = target.join("blocked");
     let mut sync = StateSync::new(config.clone()).unwrap();
