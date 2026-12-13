@@ -29,9 +29,11 @@ pub enum Blocks {
 pub struct Filter {
     /// The blocks to search.
     pub blocks: Blocks,
-    /// Contracts whose logs match; empty matches every contract.
+    /// Contracts whose logs match, sorted and without repeats; empty
+    /// matches every contract.
     pub addresses: Vec<[u8; 20]>,
-    /// Per topic position, the values that match; `None` matches anything.
+    /// Per topic position, the values that match, sorted and without
+    /// repeats; `None` matches anything.
     pub topics: Vec<Option<Vec<[u8; 32]>>>,
 }
 
@@ -50,8 +52,16 @@ fn tag(object: &Map<String, Value>, name: &str) -> Result<Option<String>, RpcErr
     }
 }
 
+/// `list` sorted and without repeats, so that [`Filter::matches`] looks a
+/// value up by bisection rather than through up to 1 000 of them.
+fn sorted<T: Ord>(mut list: Vec<T>) -> Vec<T> {
+    list.sort_unstable();
+    list.dedup();
+    list
+}
+
 fn addresses(value: Option<&Value>) -> Result<Vec<[u8; 20]>, RpcError> {
-    match value {
+    let list = match value {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Array(list)) if list.len() > MAX_FILTER_ADDRESSES => {
             Err(RpcError::invalid_params("exceed max addresses"))
@@ -61,7 +71,8 @@ fn addresses(value: Option<&Value>) -> Result<Vec<[u8; 20]>, RpcError> {
             .map(|a| parse_address(&string(a, "address")?))
             .collect(),
         Some(single) => Ok(vec![parse_address(&string(single, "address")?)?]),
-    }
+    };
+    list.map(sorted)
 }
 
 /// One topic position: null, an empty list or a list with a null member
@@ -81,7 +92,7 @@ fn position(value: &Value) -> Result<Option<Vec<[u8; 32]>>, RpcError> {
             .iter()
             .map(|t| parse_hash(&string(t, "topic")?))
             .collect::<Result<Vec<_>, _>>()
-            .map(Some),
+            .map(|list| Some(sorted(list))),
         single => Ok(Some(vec![parse_hash(&string(single, "topic")?)?])),
     }
 }
@@ -130,12 +141,12 @@ impl Filter {
     #[must_use]
     pub fn matches(&self, log: &Log) -> bool {
         let topics = &log.topics.0;
-        (self.addresses.is_empty() || self.addresses.contains(&log.address))
+        (self.addresses.is_empty() || self.addresses.binary_search(&log.address).is_ok())
             && self.topics.len() <= topics.len()
             && self
                 .topics
                 .iter()
                 .zip(topics)
-                .all(|(want, have)| want.as_ref().is_none_or(|w| w.contains(have)))
+                .all(|(want, have)| want.as_ref().is_none_or(|w| w.binary_search(have).is_ok()))
     }
 }

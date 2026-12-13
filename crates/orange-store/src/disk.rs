@@ -1049,7 +1049,6 @@ impl DiskStore {
                 for key in &keys {
                     persist.path(&mut nodes, &trie.path_nodes(key))?;
                 }
-                persist.bump(&mut nodes, &trie.root())?;
             }
             for key in &keys {
                 persist.path(&mut nodes, &self.trie.path_nodes(key))?;
@@ -1454,16 +1453,23 @@ impl DiskStore {
 }
 
 /// The node `hash` with `preimage`, named by one parent or, for the root,
-/// by the current state: its row with one reference. A loaded trie's nodes
-/// are each named once, and the genesis trie is released before they are
-/// written, so no row is there already.
+/// by the current state: one reference more. A loaded trie's nodes are each
+/// named once, and the genesis trie is released before they are written,
+/// so no row is there already, unless an earlier build, which counted a
+/// header root twice, left the genesis header's trie behind: its row then
+/// keeps the references its own parents give it.
 fn adopt(
     table: &mut NodesTable<'_>,
     hash: &Hash,
     preimage: &[u8; NODE_LEN],
 ) -> Result<(), StoreError> {
+    let refs = table
+        .get(hash)
+        .map_err(redb::Error::from)
+        .map_err(db)?
+        .map_or(0, |row| node_refs(row.value()));
     table
-        .insert(hash, node_row(1, preimage).as_slice())
+        .insert(hash, node_row(refs + 1, preimage).as_slice())
         .map_err(redb::Error::from)
         .map_err(db)?;
     Ok(())
@@ -1835,12 +1841,21 @@ mod tests {
         assert_eq!(s.history_keys(), 0);
         assert_eq!(read(&mut s, 4).2, Some(b"later".to_vec()));
         // The current state's nodes all survive: every key still proves.
+        // Nothing else does: the header tries of the pruned versions are
+        // gone with them, and the file holds the current trie's nodes alone.
         let trie = s.state_trie();
+        let mut fresh = Trie::new();
         for (k, v) in s.scan(&[]) {
             if committed(&k) {
                 assert_eq!(trie.get(&k), Some(orange_trie::keccak256(&v)), "{k:?}");
+                fresh.insert(&k, &v);
             }
         }
+        let mut on_paths = BTreeSet::new();
+        for (k, _) in s.scan(&[]) {
+            on_paths.extend(fresh.path_nodes(&k).iter().map(|n| n.hash));
+        }
+        assert_eq!(s.stats().nodes, on_paths.len() as u64);
         drop(s);
         let s = DiskStore::open(&dir).unwrap();
         assert_eq!(s.versions(), Some((4, 4)));
@@ -2198,8 +2213,14 @@ mod tests {
         };
         // Only over the genesis alone.
         refused(s.load(7, &root, by_path(&entries), &local), "genesis alone");
-        s.seal(0, None).unwrap();
+        // The genesis header's trie, which a later write leaves behind.
+        let header = s.state_trie();
+        s.set(b"meta/height", b"0");
+        let state = s.state_trie().root();
+        s.seal(0, Some(&header)).unwrap();
         let genesis = s.genesis_root().unwrap();
+        assert_eq!(genesis, header.root());
+        assert_ne!(genesis, state);
         refused(s.load(0, &root, by_path(&entries), &local), "genesis alone");
         // Whatever fails leaves the genesis as it was: a wrong root, a
         // node-local entry, entries out of path order, an entry the stream
@@ -2220,8 +2241,30 @@ mod tests {
         assert_eq!(s.load(7, &root, broken, &local), Err(StoreError::Injected));
         assert_eq!(s.versions(), Some((0, 0)));
         assert_eq!(s.get(b"acct/genesis"), Some(b"g".to_vec()));
-        assert_eq!(s.state_trie().root(), genesis);
+        assert_eq!(s.state_trie().root(), state);
+        // A row of the snapshot's trie that an earlier build left behind
+        // keeps the count it had and gains the snapshot's reference.
+        let mut trie = Trie::new();
+        for (k, v) in &entries {
+            trie.insert(k, v);
+        }
+        let leaf = *trie.path_nodes(b"acct/2").last().unwrap();
+        let txn = s.db.begin_write().unwrap();
+        txn.open_table(NODES)
+            .unwrap()
+            .insert(&leaf.hash, node_row(1, &leaf.preimage.unwrap()).as_slice())
+            .unwrap();
+        txn.commit().unwrap();
         s.load(7, &root, by_path(&entries), &local).unwrap();
+        let txn = s.db.begin_read().unwrap();
+        let refs = txn
+            .open_table(NODES)
+            .unwrap()
+            .get(&leaf.hash)
+            .unwrap()
+            .map(|row| node_refs(row.value()));
+        assert_eq!(refs, Some(2));
+        drop(txn);
         assert_eq!(s.versions(), Some((7, 7)));
         assert_eq!(s.head(), 7);
         assert_eq!(s.genesis_root(), Some(genesis));
@@ -2233,11 +2276,7 @@ mod tests {
         assert!(s.trie_at(0).is_none());
         assert_eq!(s.history_keys(), 0);
         // The file holds the snapshot's trie and nothing of the genesis's:
-        // a node per leaf and branch, each named once.
-        let mut trie = Trie::new();
-        for (k, v) in &entries {
-            trie.insert(k, v);
-        }
+        // a node per leaf and branch.
         let mut on_paths = BTreeSet::new();
         for (k, _) in &entries {
             on_paths.extend(trie.path_nodes(k).iter().map(|n| n.hash));

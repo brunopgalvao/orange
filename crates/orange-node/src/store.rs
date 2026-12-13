@@ -107,14 +107,18 @@ fn serialize(tables: &Tables) -> Vec<u8> {
     out
 }
 
-/// Writes `bytes` to `path` so that a reader sees the old file or the new
-/// one, never a mix: a temporary beside it, synced, then renamed over it.
-fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Writes `bytes` to `name` in `dir` so that a reader sees the old file or
+/// the new one, never a mix: a temporary beside it, synced, then renamed
+/// over it, and the directory synced, without which the rename itself can
+/// be lost to a power cut and the old file come back.
+fn replace(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let path = dir.join(name);
     let tmp = path.with_extension("tmp");
     let mut file = File::create(&tmp)?;
     file.write_all(bytes)?;
     file.sync_data()?;
-    fs::rename(&tmp, path)
+    fs::rename(&tmp, &path)?;
+    File::open(dir)?.sync_all()
 }
 
 fn open_journal(path: &Path) -> io::Result<File> {
@@ -189,7 +193,7 @@ impl DriverStore {
         if let Some(state) = state
             && self.last_state.as_deref() != Some(state)
         {
-            replace(&self.dir.join(STATE_FILE), state)?;
+            replace(&self.dir, STATE_FILE, state)?;
             self.last_state = Some(state.to_vec());
         }
         if !self.pending.is_empty() {
@@ -197,6 +201,9 @@ impl DriverStore {
             for (key, value) in &self.pending {
                 record(&mut bytes, key, value);
             }
+            // A write that failed part way left its first bytes behind:
+            // the batch goes after the last whole record, not after them.
+            self.journal.set_len(self.journal_len)?;
             self.journal.write_all(&bytes)?;
             self.journal.sync_data()?;
             self.journal_len += bytes.len() as u64;
@@ -207,9 +214,8 @@ impl DriverStore {
         }
         if self.journal_len > 2 * serialized_len(live) + COMPACTION_SLACK {
             let live_bytes = serialize(live);
-            let path = self.dir.join(JOURNAL_FILE);
-            replace(&path, &live_bytes)?;
-            self.journal = open_journal(&path)?;
+            replace(&self.dir, JOURNAL_FILE, &live_bytes)?;
+            self.journal = open_journal(&self.dir.join(JOURNAL_FILE))?;
             self.journal_len = live_bytes.len() as u64;
         }
         self.check_at = self.journal_len + COMPACTION_CHECK;
@@ -444,6 +450,21 @@ mod tests {
         let mut cut = DriverStore::open(&dir).unwrap();
         assert_eq!(cut.take_loaded().0, live);
         assert_eq!(fs::metadata(dir.join(JOURNAL_FILE)).unwrap().len(), whole);
+        // What a write that failed part way left behind is overwritten by
+        // the retry, not kept before it, where it would cut off every
+        // record after it on the next open.
+        let mut journal = OpenOptions::new()
+            .append(true)
+            .open(dir.join(JOURNAL_FILE))
+            .unwrap();
+        journal.write_all(&[0xff, 0xff, 0, 0, 0, 0, 0]).unwrap();
+        drop(journal);
+        cut.pending.push((b"c".to_vec(), b"3".to_vec()));
+        cut.sync(None, &live).unwrap();
+        drop(cut);
+        let (retried, _) = DriverStore::open(&dir).unwrap().take_loaded();
+        assert_eq!(retried.get(b"c".as_slice()), Some(&b"3".to_vec()));
+        assert_eq!(retried.len(), live.len() + 1);
         // A header alone, and a key without its value, are cut short too.
         assert_eq!(replay(&[1, 0, 0, 0, 1, 0, 0, 0]).1, 0);
         assert_eq!(replay(&[1, 0, 0, 0, 1, 0, 0, 0, b'k']).1, 0);
@@ -504,6 +525,14 @@ mod tests {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
         store.sync(Some(b"s"), &live).unwrap();
         assert!(!store.is_dirty(Some(b"s")));
+        // A directory that cannot be read cannot be synced, and the state
+        // renamed into it is not durable until it is: written again.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o300)).unwrap();
+        assert!(store.sync(Some(b"t"), &live).is_err());
+        assert!(store.is_dirty(Some(b"t")));
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        store.sync(Some(b"t"), &live).unwrap();
+        assert!(!store.is_dirty(Some(b"t")));
         // A state file that cannot be read, or a journal that cannot be opened, refuses to open.
         fs::set_permissions(dir.join(STATE_FILE), fs::Permissions::from_mode(0o000)).unwrap();
         assert!(DriverStore::open(&dir).is_err());

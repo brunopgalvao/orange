@@ -1682,6 +1682,99 @@ fn a_restarted_leader_does_not_propose_twice_in_a_view() {
     assert_agreement(&sim, &[0, 1, 2, 3]);
 }
 
+/// A leader whose tip a late notarization moves to a timestamp past its own
+/// clock's drift, after it armed its view and before it proposes, signs a
+/// proposal it cannot vote for itself. It remembers it signed (spec 08
+/// §5), so that restarted in the same view it does not sign a second one,
+/// which its peers would record as an equivocation.
+#[test]
+fn a_leader_restarted_after_an_untimely_proposal_does_not_propose_again() {
+    let keys = keys(4);
+    let kernel = kernel_module();
+    let genesis = genesis(&keys, address(&keys[0]));
+    let mut sim = Sim::new(kernel, &genesis, &keys, 0, &at(10_000), 20).unwrap();
+    // Run until node 0 has just taken a new tip, then leave it alone: the test speaks
+    // for the others.
+    assert!(
+        sim.run_until(20 * SLOT_MS, |s| {
+            let state = simplex(s, 0);
+            state.tip_height >= 2
+                && leader(state.view, 4) != 0
+                && state.tip_timestamp_ms + SLOT_MS > s.nodes[0].now_ms() + SLOT_MS / 2
+        })
+        .unwrap()
+    );
+    for i in 1..4 {
+        sim.crash(i);
+    }
+    let from = |i: usize| validator_id(&keys[i]);
+    let state = simplex(&sim, 0);
+    // Timeout votes for the view before one it leads move it there, its proposal due a
+    // slot after its tip's time.
+    let mut view = state.view + 2;
+    while leader(view, 4) != 0 {
+        view += 1;
+    }
+    for (i, key) in keys.iter().enumerate().skip(1) {
+        sim.nodes[0]
+            .deliver(from(i), TOPIC, vote(key, view - 1, [0; 32]))
+            .unwrap();
+    }
+    let state = simplex(&sim, 0);
+    assert_eq!((state.view, state.voted), (view, false));
+    // A late notarization of the view before makes a block 1 500 ms ahead of its clock
+    // its tip.
+    let ahead = Proposal {
+        view: view - 1,
+        height: state.tip_height + 1,
+        parent: state.tip_hash,
+        timestamp_ms: sim.nodes[0].now_ms() + 1_500,
+        ..Proposal::default()
+    };
+    let hash = keccak256(&ahead.to_bytes());
+    let late = ConsensusMessage::Certificate {
+        certificate: Certificate {
+            kind: KIND_VOTE,
+            view: view - 1,
+            hash,
+            votes: Seq((1..4)
+                .map(|i| SignedVote {
+                    validator: u32::try_from(i).unwrap(),
+                    signature: signed(&keys[i], KIND_VOTE, view - 1, hash).signature,
+                })
+                .collect()),
+        },
+        proposal: Some(ahead),
+    };
+    sim.nodes[0]
+        .deliver(from(1), TOPIC, late.to_bytes())
+        .unwrap();
+    let state = simplex(&sim, 0);
+    assert_eq!((state.view, state.tip_hash), (view, hash));
+    // Its proposal time comes: it proposes on the new tip, a timestamp it finds untimely.
+    let proposals = |node: &Node| -> Vec<Proposal> {
+        node.persisted()
+            .iter()
+            .filter(|(k, _)| k.starts_with(b"prop/"))
+            .map(|(_, v)| Proposal::from_bytes(v).unwrap())
+            .filter(|p| p.view == view)
+            .collect()
+    };
+    assert!(
+        sim.run_until(2 * SLOT_MS, |s| !proposals(&s.nodes[0]).is_empty())
+            .unwrap()
+    );
+    let first = proposals(&sim.nodes[0]);
+    assert!(first[0].timestamp_ms > sim.nodes[0].now_ms() + MAX_DRIFT_MS);
+    // Restarted in the same view once that timestamp is past, it signs nothing new.
+    sim.crash(0);
+    sim.advance(2_000).unwrap();
+    sim.revive(0, kernel, &genesis).unwrap();
+    sim.advance(SLOT_MS).unwrap();
+    assert_eq!(simplex(&sim, 0).view, view);
+    assert_eq!(proposals(&sim.nodes[0]), first);
+}
+
 /// A leader that loses its data right after proposing, while the network
 /// cannot leave its view, comes back with nothing and does not propose in
 /// that view again (spec 08 §7b): the one validator it hears is no quorum
@@ -1945,7 +2038,17 @@ fn tip_fetching_messages_are_checked_and_bounded() {
     while leader_of(v) != 0 {
         v += 1;
     }
+    assert_eq!(v, st1.view);
     let leader_id = validator_id(&keys[0]);
+    // A proposal of a view far ahead asks for nothing, so that a leader cannot use one
+    // up to suppress the node's fetches in every view up to it.
+    node.deliver(
+        leader_id,
+        TOPIC,
+        propose(&keys[0], lacking(v + 4_000, [0xAD; 32], st1.tip_height + 2)),
+    )
+    .unwrap();
+    assert!(sends(node, &leader_id).is_empty());
     node.deliver(
         leader_id,
         TOPIC,

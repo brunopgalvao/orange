@@ -56,6 +56,22 @@ pub const MAX_PROOF_KEYS: usize = 1024;
 /// gas estimation.
 const CALL_STIPEND: u64 = 2_300;
 
+/// One log of a block and where it sits: its transaction, the
+/// transaction's position and the log's index in the block.
+pub(crate) struct BlockLog {
+    pub(crate) log: Log,
+    tx_hash: [u8; 32],
+    position: Position,
+    log_index: u64,
+}
+
+impl BlockLog {
+    /// The log as `eth_getLogs` answers it.
+    pub(crate) fn view(&self) -> Value {
+        views::log(&self.log, &self.tx_hash, &self.position, self.log_index)
+    }
+}
+
 /// A JSON-RPC error with Ethereum's conventional codes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RpcError {
@@ -182,8 +198,9 @@ pub struct Rpc {
     pub max_log_range: u64,
     /// Most requests one batch may carry; [`MAX_BATCH`] unless changed.
     pub max_batch: usize,
-    /// Most bytes of JSON one batch's answers, and one `txpool_content`,
-    /// may take; [`MAX_RESPONSE_BYTES`] unless changed.
+    /// Most bytes of JSON one batch's answers, one `txpool_content` and the
+    /// logs of one `eth_getLogs` may take; [`MAX_RESPONSE_BYTES`] unless
+    /// changed.
     pub max_response_bytes: usize,
     /// Most logs one `eth_getLogs` request answers; [`MAX_LOGS`] unless
     /// changed.
@@ -625,7 +642,8 @@ impl Rpc {
             reason::GAS_TOO_LOW => format!(
                 "{text}: gas {}, minimum needed {}",
                 tx.gas_limit,
-                tx.min_gas_limit() + orange_abi::governance::surcharge(tx.to.as_ref(), &tx.input)
+                tx.min_gas_limit()
+                    .saturating_add(orange_abi::governance::surcharge(tx.to.as_ref(), &tx.input))
             ),
             reason::GAS_LIMIT_TOO_HIGH => format!(
                 "{text} (cap: {}, tx: {})",
@@ -835,11 +853,27 @@ impl Rpc {
         }))
     }
 
-    /// The receipts of a block's transactions, in order.
+    /// The receipts of a block's transactions, in order, as the block
+    /// records them. A transaction the block records that could not run,
+    /// and that a later block then ran, has its receipt replaced by that
+    /// block's (codex ADR 0022); here it keeps the failed receipt this
+    /// block gave it: status 0, no logs and no gas (spec 20 §3.2).
     pub(crate) fn receipts_of(&mut self, header: &BlockHeader) -> Result<Vec<Receipt>, RpcError> {
         let mut out = Vec::with_capacity(header.tx_hashes.0.len());
-        for hash in &header.tx_hashes.0 {
-            out.push(self.node.receipt(hash)?.unwrap_or_default());
+        let mut cumulative = 0;
+        for (index, hash) in header.tx_hashes.0.iter().enumerate() {
+            let receipt = match self.node.receipt(hash)? {
+                Some(receipt) if receipt.height == header.height => receipt,
+                _ => Receipt {
+                    status: 0,
+                    height: header.height,
+                    index: u32::try_from(index).unwrap_or(u32::MAX),
+                    cumulative_gas_used: cumulative,
+                    ..Receipt::default()
+                },
+            };
+            cumulative = receipt.cumulative_gas_used;
+            out.push(receipt);
         }
         Ok(out)
     }
@@ -873,12 +907,9 @@ impl Rpc {
 
     fn receipt_json(&mut self, hash: &[u8; 32], receipt: &Receipt) -> Result<Value, RpcError> {
         let (header, block_hash) = self.header_at(receipt.height)?.unwrap_or_default();
-        let earlier = header.tx_hashes.0.iter().take(receipt.index as usize);
-        let mut first_log = 0;
-        for tx_hash in earlier {
-            let logs = self.node.receipt(tx_hash)?.unwrap_or_default().logs;
-            first_log += logs.0.len() as u64;
-        }
+        let receipts = self.receipts_of(&header)?;
+        let earlier = receipts.iter().take(receipt.index as usize);
+        let first_log = earlier.map(|r| r.logs.0.len() as u64).sum();
         let destination = if self.node.transaction(hash)?.is_none() {
             // A system receipt, of no transaction: its logs are the
             // governance address's end of the block.
@@ -1004,80 +1035,88 @@ impl Rpc {
         }
     }
 
-    /// `eth_getLogs`: at most [`Rpc::max_logs`] logs, or an error.
+    /// `eth_getLogs`: at most [`Rpc::max_logs`] logs and
+    /// [`Rpc::max_response_bytes`] bytes of JSON, or an error.
     pub(crate) fn logs(&mut self, filter: &Filter) -> Result<Value, RpcError> {
         let (from, to) = self.filter_heights(&filter.blocks)?;
-        let (logs, _) = self.scan_logs(filter, from, to)?;
+        let (logs, bytes, _) = self.scan_logs(filter, from, to)?;
         if logs.len() > self.max_logs {
             return Err(RpcError::with_code(
                 -32005,
                 format!("query returned more than {} results", self.max_logs),
             ));
         }
+        if bytes > self.max_response_bytes {
+            return Err(too_large());
+        }
         Ok(Value::Array(logs))
     }
 
-    /// The logs `filter` matches in the blocks `from..=to`, which exist, and
-    /// the last block scanned: the scan stops after the block that takes it
-    /// past [`Rpc::max_logs`], or at `to`. The node's background work runs
-    /// before each block.
+    /// The logs `filter` matches in the blocks `from..=to`, which exist,
+    /// their length as JSON, and the last block scanned: the scan stops
+    /// after the block that takes it past [`Rpc::max_logs`] logs or
+    /// [`Rpc::max_response_bytes`] bytes, or at `to`. The node's background
+    /// work runs before each block.
     pub(crate) fn scan_logs(
         &mut self,
         filter: &Filter,
         from: u64,
         to: u64,
-    ) -> Result<(Vec<Value>, u64), RpcError> {
+    ) -> Result<(Vec<Value>, usize, u64), RpcError> {
         let mut out = Vec::new();
+        let mut bytes = 0;
         for height in from..=to {
-            if out.len() > self.max_logs {
-                return Ok((out, height - 1));
+            if out.len() > self.max_logs || bytes > self.max_response_bytes {
+                return Ok((out, bytes, height - 1));
             }
             self.run_background();
             let logs = self.block_logs(height, &|log| filter.matches(log))?;
-            out.extend(logs.into_iter().map(|(_, view)| view));
+            for log in &logs {
+                let view = log.view();
+                bytes += encoded_len(&view) + 1;
+                out.push(view);
+            }
         }
-        Ok((out, to))
+        Ok((out, bytes, to))
     }
 
     /// The logs of the block at `height`, which exists, that `keep` keeps,
-    /// each with its view, in the order `eth_getLogs` answers them: its
+    /// each where it sits, in the order `eth_getLogs` answers them: its
     /// transactions' logs, then the system receipt's (spec 20 §3.5).
     pub(crate) fn block_logs(
         &mut self,
         height: u64,
         keep: &dyn Fn(&Log) -> bool,
-    ) -> Result<Vec<(Log, Value)>, RpcError> {
+    ) -> Result<Vec<BlockLog>, RpcError> {
         let mut out = Vec::new();
         let (header, block_hash) = self.header_at(height)?.unwrap_or_default();
         let mut log_index = 0;
-        for tx_hash in &header.tx_hashes.0 {
-            let receipt = self.node.receipt(tx_hash)?.unwrap_or_default();
+        let mut push = |receipt: Receipt, tx_hash: [u8; 32]| {
             let position = Position {
                 block_hash,
                 height,
                 index: receipt.index,
             };
-            for log in &receipt.logs.0 {
-                if keep(log) {
-                    out.push((log.clone(), views::log(log, tx_hash, &position, log_index)));
+            for log in receipt.logs.0 {
+                if keep(&log) {
+                    out.push(BlockLog {
+                        log,
+                        tx_hash,
+                        position,
+                        log_index,
+                    });
                 }
                 log_index += 1;
             }
+        };
+        let receipts = self.receipts_of(&header)?;
+        for (tx_hash, receipt) in header.tx_hashes.0.iter().zip(receipts) {
+            push(receipt, *tx_hash);
         }
         // What the end of the block logged comes after its transactions'
         // logs, under the system receipt's hash (spec 20 §3.5).
         if let Some((hash, receipt)) = self.system_receipt(&block_hash)? {
-            let position = Position {
-                block_hash,
-                height,
-                index: receipt.index,
-            };
-            for log in &receipt.logs.0 {
-                if keep(log) {
-                    out.push((log.clone(), views::log(log, &hash, &position, log_index)));
-                }
-                log_index += 1;
-            }
+            push(receipt, hash);
         }
         Ok(out)
     }

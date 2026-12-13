@@ -1310,10 +1310,18 @@ fn a_node_fetches_its_state_from_a_peer_that_serves_snapshots() {
         height: 8,
         state_root: [0; 32],
         entries: 9,
+        bytes: 300,
     };
     assert_eq!(
         snapshot::describe_event(&SyncEvent::Target(offer)),
-        "fetching epoch 2 (block 8, 9 entries)"
+        "fetching epoch 2 (block 8, 9 entries, 300 bytes)"
+    );
+    assert_eq!(
+        snapshot::describe_event(&SyncEvent::Unwritten {
+            slice: 4,
+            why: "No space left on device".to_owned()
+        }),
+        "slice 4 not written (No space left on device): fetching it again from another peer"
     );
     assert_eq!(
         snapshot::describe_event(&SyncEvent::Resumed { slices: 3 }),

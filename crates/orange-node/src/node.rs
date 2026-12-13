@@ -427,8 +427,19 @@ impl Node {
     }
 
     /// Takes the node up at the store's head with `kernel`, the kernel that
-    /// wrote it, if the store names one other than the module loaded.
+    /// wrote it, if the store names one other than the module loaded. Its
+    /// reads of the kernel (the upgrade status, the code of the kernel that
+    /// wrote the store and of a pending upgrade, the fee market) are the
+    /// host's own, as in a step: they run under the kernel budget, not the
+    /// cap [`Node::query_gas`] puts on what clients ask.
     fn take_up(&mut self, kernel: Option<[u8; 32]>) -> Result<(), NodeError> {
+        let cap = std::mem::replace(&mut self.query_gas, i64::MAX);
+        let taken = self.take_up_capless(kernel);
+        self.query_gas = cap;
+        taken
+    }
+
+    fn take_up_capless(&mut self, kernel: Option<[u8; 32]>) -> Result<(), NodeError> {
         let head = self.exec.state().base().head();
         self.opened_at = head;
         // What the node holds is finalized (spec 22 §5): its status says so
@@ -864,6 +875,26 @@ impl Node {
         std::mem::take(&mut self.services.borrow_mut().outbound)
     }
 
+    /// The driver's answers among the messages waiting for the transport
+    /// from the `from`th on, as `(request id, payload length)`, and how many
+    /// messages wait: what the transport counts against each connection's
+    /// mark before it seals them (spec 09 §5b).
+    pub(crate) fn answers_since(&self, from: usize) -> (usize, Vec<(u64, usize)>) {
+        let services = self.services.borrow();
+        let outbound = &services.outbound;
+        let answers = outbound[from.min(outbound.len())..]
+            .iter()
+            .filter_map(|o| match o {
+                Outbound::Respond {
+                    request_id,
+                    payload,
+                } => Some((*request_id, payload.len())),
+                _ => None,
+            })
+            .collect();
+        (outbound.len(), answers)
+    }
+
     /// Raw transactions that became pending since the last call, for peers;
     /// queued ones stay local until they are executable (spec 14 §6).
     pub fn take_tx_gossip(&mut self) -> Vec<Vec<u8>> {
@@ -1016,16 +1047,24 @@ impl Node {
     /// See [`NodeError`].
     pub fn step(&mut self, input: Input) -> Result<(), NodeError> {
         let cap = std::mem::replace(&mut self.query_gas, i64::MAX);
+        let queued = self.services.borrow().outbound.len();
         let stepped = self.step_capless(input);
         self.query_gas = cap;
-        // A block the store refused is a block the driver believes executed:
-        // the node stops here, to be restarted over the store, which holds
-        // the block before (spec 22 §4). What the step queued for peers goes
-        // too: its driver state never reached the driver store, so a
-        // restarted node could sign otherwise in a view it signed in here.
-        if let Err(e @ NodeError::Store(_)) = &stepped {
-            self.upgrades.halt(e.clone());
-            self.take_outbound();
+        // A step that fails stops part way through its effects, before the
+        // driver state and tables they come with reach the driver store, so
+        // what it queued for peers goes: a restarted node could otherwise
+        // sign differently in a view where it already signed. A block the store
+        // refused is also a block the driver believes executed: the node
+        // stops there, to be restarted over the store, which holds the
+        // block before (spec 22 §4), and nothing queued before goes out.
+        if let Err(e) = &stepped {
+            let mut services = self.services.borrow_mut();
+            services.outbound.truncate(queued);
+            if let NodeError::Store(_) = e {
+                services.outbound.clear();
+                drop(services);
+                self.upgrades.halt(e.clone());
+            }
         }
         stepped
     }
@@ -1804,12 +1843,6 @@ impl Node {
             .base()
             .trie_at(height)
             .map(|trie| trie.prove(key))
-    }
-
-    /// Log lines emitted by the kernel.
-    #[must_use]
-    pub fn logs(&self) -> &[(u32, Vec<u8>)] {
-        self.exec.logs()
     }
 
     /// A raw value of the kernel's storage, by the key the kernel uses, for

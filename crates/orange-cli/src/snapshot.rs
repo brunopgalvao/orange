@@ -193,8 +193,8 @@ pub fn describe_event(event: &orange_node::statesync::SyncEvent) -> String {
     use orange_node::statesync::SyncEvent;
     match event {
         SyncEvent::Target(offer) => format!(
-            "fetching epoch {} (block {}, {} entries)",
-            offer.epoch, offer.height, offer.entries
+            "fetching epoch {} (block {}, {} entries, {} bytes)",
+            offer.epoch, offer.height, offer.entries, offer.bytes
         ),
         SyncEvent::Resumed { slices } => {
             format!("{slices} slices verified by an earlier run kept")
@@ -208,6 +208,9 @@ pub fn describe_event(event: &orange_node::statesync::SyncEvent) -> String {
         ),
         SyncEvent::Followed { handoffs, key_set } => {
             format!("{handoffs} handoffs verified, reaching key set {key_set}")
+        }
+        SyncEvent::Unwritten { slice, why } => {
+            format!("slice {slice} not written ({why}): fetching it again from another peer")
         }
         SyncEvent::Banned { peer, why } => format!(
             "peer {} no longer asked: {why}",
@@ -281,11 +284,15 @@ fn trust_key(args: &[String]) -> Result<String, String> {
             .ok_or_else(|| format!("{rpc}: the chain has adopted no threshold key yet"))?;
         keys.push((rpc.to_owned(), key.to_owned(), answer["keyId"].clone()));
     }
-    let (_, first, _) = keys.first().ok_or("--rpc names no node")?;
-    if keys.iter().any(|(_, key, _)| key != first) {
+    let (_, first, first_id) = keys.first().ok_or("--rpc names no node")?;
+    // The id sets the key set's horizon (spec 22 §7.5), so it must agree too.
+    if keys
+        .iter()
+        .any(|(_, key, id)| key != first || id != first_id)
+    {
         let said: Vec<String> = keys
             .iter()
-            .map(|(rpc, key, id)| format!("{rpc}: key set {id} {}", &key[..18]))
+            .map(|(rpc, key, id)| format!("{rpc}: key set {id} {}", key.get(..18).unwrap_or(key)))
             .collect();
         return Err(format!(
             "the nodes report different keys; ask again: {}",

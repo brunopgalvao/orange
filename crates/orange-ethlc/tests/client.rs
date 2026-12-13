@@ -955,6 +955,13 @@ fn admission_checks() {
         client::admit(&light, &messages, &INBOX_ADDRESS, 0, &abi::DELIVER),
         Err(reason::BRIDGE_CALL)
     );
+    // `blockNumber` is a `uint64`, so its word's high bytes must be zero.
+    let mut dirty = deliver.clone();
+    dirty[4] = 1;
+    assert_eq!(
+        client::admit(&light, &messages, &INBOX_ADDRESS, 0, &dirty),
+        Err(reason::BRIDGE_CALL)
+    );
     messages.set(&verifier::keys::delivered(0), Some(&[1]));
     assert_eq!(
         client::admit(&light, &messages, &INBOX_ADDRESS, 0, &deliver),

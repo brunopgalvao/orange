@@ -685,6 +685,38 @@ fn every_ceremony_mistake_is_named() {
         ])
         .contains("lists another DKG key for validator")
     );
+    // Ids are bytes: a second spelling of the id with another DKG key is
+    // refused, since the kernel would take whichever it meets first, and a
+    // genesis that spells every id in capitals verifies.
+    let upper = format!("0x{}", id[2..].to_uppercase());
+    let mut v = read_json(&out);
+    v["staking"]["keys"][&upper] = read_json(&stranger_card)["dkgKey"].clone();
+    write_json(&tampered, &v);
+    assert_eq!(
+        genesis(&["hash", "--genesis", &tampered, "--kernel", &kernel])
+            .unwrap_err()
+            .to_lowercase(),
+        format!("genesis: staking.keys lists validator {id} twice")
+    );
+    let mut v = read_json(&out);
+    let ours = v["staking"]["keys"][&id].clone();
+    v["staking"]["keys"] = json!({ upper.clone(): ours });
+    v["validators"] = json!([upper]);
+    write_json(&tampered, &v);
+    let hash = genesis(&["hash", "--genesis", &tampered, "--kernel", &kernel]).unwrap();
+    let report = genesis(&[
+        "verify",
+        "--genesis",
+        &tampered,
+        "--kernel",
+        &kernel,
+        "--hash",
+        &hash,
+        "--key-file",
+        &key,
+    ])
+    .unwrap();
+    assert!(report.contains(&format!("your validator {id} is in the set")));
     assert_eq!(
         genesis(&["hash", "--genesis", &out]),
         Err("--kernel is required".to_owned())
@@ -894,6 +926,20 @@ fn trust_key_needs_every_node_to_agree() {
         "{split}"
     );
     assert!(split.contains("key set \"0x2\" 0xcccc"), "{split}");
+    // The key set's id sets how far it is trusted, so one node alone does
+    // not decide it either; and a malformed key is reported, not sliced.
+    let later = fake_node(json!({"keyId": "0x9", "groupKey": format!("0x{}", "aa".repeat(96))}));
+    let split = trust(&format!("{a},{later}")).unwrap_err();
+    assert!(
+        split.contains(&format!("{later}: key set \"0x9\" 0xaaaa")),
+        "{split}"
+    );
+    let short = fake_node(json!({"keyId": "0x2", "groupKey": "0x1"}));
+    let split = trust(&format!("{a},{short}")).unwrap_err();
+    assert!(
+        split.ends_with(&format!("{short}: key set \"0x2\" 0x1")),
+        "{split}"
+    );
     assert_eq!(
         trust(&none),
         Err(format!(

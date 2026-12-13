@@ -20,21 +20,34 @@
 # home-directory paths remapped; a rebuild from any checkout with the same
 # toolchain leaves `git status` clean. Builds from several checkouts take
 # turns on a lock. The staging directory, target included, is removed at
-# the end unless ORANGE_GUEST_KEEP=1 keeps it for faster rebuilds.
+# the end unless ORANGE_GUEST_KEEP=1 keeps it for faster rebuilds. /tmp is
+# shared, so the lock and the staging directory must be this user's own
+# (mode 0700): another user's could hold the build forever, or change the
+# sources and binaries that become the fixtures.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 BUILD=/tmp/orange-guest-build
 LOCK=$BUILD.lock
-until mkdir "$LOCK" 2>/dev/null; do
+until mkdir -m 0700 "$LOCK" 2>/dev/null; do
+    if [ -L "$LOCK" ] || { [ -e "$LOCK" ] && [ ! -O "$LOCK" ]; }; then
+        echo "$LOCK: not a directory of this user's; remove it" >&2
+        exit 1
+    fi
     echo "waiting for another guest build ($LOCK)" >&2
     sleep 5
 done
+trap 'rmdir "$LOCK"' EXIT
+mkdir -m 0700 "$BUILD" 2>/dev/null || true
+if [ -L "$BUILD" ] || [ ! -d "$BUILD" ] || [ ! -O "$BUILD" ]; then
+    echo "$BUILD: not a directory of this user's; remove it" >&2
+    exit 1
+fi
+chmod 0700 "$BUILD"
 cleanup() {
     [ "${ORANGE_GUEST_KEEP:-0}" = 1 ] || rm -rf "$BUILD"
     rmdir "$LOCK"
 }
 trap cleanup EXIT
-mkdir -p "$BUILD"
 rsync -a --delete --exclude /.git --exclude /target --exclude /guest/target \
     --exclude /.downloads --exclude /.conformance --exclude /coverage --exclude /.claude \
     "$ROOT/" "$BUILD/"

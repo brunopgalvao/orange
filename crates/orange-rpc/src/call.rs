@@ -152,8 +152,8 @@ pub fn call_request(value: Option<&Value>) -> Result<CallRequest, RpcError> {
 #[must_use]
 pub fn min_gas(request: &CallRequest) -> u64 {
     let surcharge = orange_abi::governance::surcharge(request.to.as_ref(), &request.data);
-    surcharge
-        + Tx {
+    surcharge.saturating_add(
+        Tx {
             tx_type: 0,
             chain_id: None,
             nonce: 0,
@@ -183,7 +183,8 @@ pub fn min_gas(request: &CallRequest) -> u64 {
             s: [0; 32],
             signing_payload: Vec::new(),
         }
-        .min_gas_limit()
+        .min_gas_limit(),
+    )
 }
 
 /// A call's authorization as `orange-eth` reads one from a transaction.

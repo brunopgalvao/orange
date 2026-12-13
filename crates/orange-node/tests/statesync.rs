@@ -13,9 +13,10 @@ use orange_abi::chain::{UpgradeParams, keys as ckeys};
 use orange_abi::types::Genesis;
 use orange_abi::{Decode, Encode};
 use orange_host::hash::keccak256;
+use orange_host::storage::MAX_VALUE_LEN;
 use orange_node::statesync::{
-    Entry, Manifest, Offer, ServeLimits, SnapshotServer, StateSync, Summary, SyncEvent,
-    SyncRequest, SyncResponse, answer_unserved, combine, depth_for, finish, slice_of,
+    Entry, MAX_DEPTH, Manifest, OVERFULL, Offer, ServeLimits, SnapshotServer, StateSync, Summary,
+    SyncEvent, SyncRequest, SyncResponse, answer_unserved, combine, depth_for, finish, slice_of,
 };
 use orange_node::{Node, NodeConfig, NodeError, Sim, StoreConfig};
 use orange_scratch::Scratch;
@@ -181,6 +182,7 @@ fn messages_round_trip_and_bad_ones_are_refused() {
         SyncRequest::Manifest { epoch: 3 },
         SyncRequest::Slice {
             epoch: 3,
+            depth: 4,
             slice: 7,
             after: Some([9; 32]),
         },
@@ -194,6 +196,7 @@ fn messages_round_trip_and_bad_ones_are_refused() {
             height: 8,
             state_root: [2; 32],
             entries: 5,
+            bytes: 70,
         }]),
         SyncResponse::Manifest(Manifest {
             header: vec![1, 2],
@@ -327,6 +330,7 @@ fn a_server_serves_the_latest_epochs_and_answers_every_request() {
             more,
         } = ask(SyncRequest::Slice {
             epoch: offers[0].epoch,
+            depth: manifest.depth,
             slice,
             after,
         })
@@ -351,11 +355,19 @@ fn a_server_serves_the_latest_epochs_and_answers_every_request() {
     let unavailable = [
         SyncRequest::Slice {
             epoch: offers[0].epoch,
+            depth: manifest.depth,
             slice: u32::MAX,
             after: None,
         },
         SyncRequest::Slice {
+            epoch: offers[0].epoch,
+            depth: MAX_DEPTH + 1,
+            slice: 0,
+            after: None,
+        },
+        SyncRequest::Slice {
             epoch: 99,
+            depth: 0,
             slice: 0,
             after: None,
         },
@@ -373,6 +385,7 @@ fn a_server_serves_the_latest_epochs_and_answers_every_request() {
     assert_eq!(
         ask(SyncRequest::Slice {
             epoch: offers[1].epoch,
+            depth: 0,
             slice: 0,
             after: None
         }),
@@ -644,6 +657,11 @@ fn lying_peers_are_banned_and_the_sync_completes_from_honest_ones() {
             page_lie(|entries, _| entries[0].value.push(1)),
             "a slice that does not hash to its summary",
         ),
+        (
+            "a value longer than a value can be",
+            page_lie(|entries, _| entries[0].value = vec![0; MAX_VALUE_LEN + 1]),
+            "an entry longer than the state holds",
+        ),
     ];
     for (name, liar, reason) in cases {
         let target = scratch(&format!("liars-{}", name.replace(' ', "-")));
@@ -761,6 +779,298 @@ fn a_peer_that_stops_serving_the_target_hands_it_to_others() {
     assert!(sync.done().is_some(), "{:?}", sync.failed());
 }
 
+/// Servers split a snapshot as their limits say, and a joining node takes
+/// whatever depth the manifest it accepted has: a slice request names that
+/// depth, and every server answers it at that depth. Before, a request named
+/// no depth, a server answered with its own slices, and a joining node that
+/// took its manifest from a server splitting otherwise banned every other
+/// server as a liar on its first slice; a single peer whose manifest named
+/// another depth (one of depth 0 is the record's root alone) got every
+/// honest server banned.
+#[test]
+fn servers_that_split_a_snapshot_differently_serve_each_others_manifests() {
+    let source = scratch("depths-source");
+    let genesis = chain();
+    let node = server(&source, &genesis, SMALL);
+    let offer = node.snapshot_server().unwrap().offers()[0];
+    let copy = scratch("depths-copy");
+    std::fs::create_dir_all(&copy).unwrap();
+    let served = node.snapshot_server().unwrap().path_for(offer.epoch);
+    std::fs::copy(&served, copy.join(served.file_name().unwrap())).unwrap();
+    let manifest = |answers: &dyn Answers| {
+        let request = SyncRequest::Manifest { epoch: offer.epoch }.to_bytes();
+        match SyncResponse::from_bytes(&answers.answer(&request)).unwrap() {
+            SyncResponse::Manifest(m) => m.depth,
+            other => panic!("{other:?}"),
+        }
+    };
+    let whole = std::rc::Rc::new(SnapshotServer::open(&copy, ServeLimits::default()).unwrap());
+    assert_eq!(manifest(&*whole), 0);
+    assert!(manifest(&node) >= 2);
+    // The manifest of one, whose sender then serves no slice, and the
+    // slices from the other: the shallow manifest first, then the deep one.
+    for first in [0, 1] {
+        let target = scratch(&format!("depths-target-{first}"));
+        let (_, mut sync) = joiner(&target, &genesis);
+        let other = whole.clone();
+        let shallow: Behaviour = Box::new(move |r, _| Some(other.answer(&r.to_bytes())));
+        let [sender, slices] = if first == 0 {
+            [shallow, honest()]
+        } else {
+            [honest(), shallow]
+        };
+        let mut sender = sender;
+        let manifest_only: Behaviour = Box::new(move |r, answer| match r {
+            SyncRequest::Slice { .. } => Some(SyncResponse::Unavailable.to_bytes()),
+            _ => sender(r, answer),
+        });
+        let mut peers = [manifest_only, slices];
+        drive(&mut sync, &node, &mut peers, 0, 3_000, &all(2));
+        let snapshot = sync.done().unwrap_or_else(|| panic!("{:?}", sync.failed()));
+        assert_eq!(snapshot.header.state_root, offer.state_root);
+        assert!(banned(&sync.take_events()).is_empty());
+    }
+}
+
+/// A slice holds no more entries than the snapshot: one whose entries, with
+/// those of the slices verified, outnumber the count its peer offered is bad
+/// data. Before, a peer could answer every page of a slice with fresh
+/// entries of the slice in path order and `more` true, and the joining node
+/// wrote them all until its disk filled and the sync failed, banning nobody.
+#[test]
+fn a_peer_that_never_ends_a_slice_is_banned_once_it_outgrows_the_snapshot() {
+    let source = scratch("endless-source");
+    let genesis = chain();
+    let node = server(&source, &genesis, SMALL);
+    let offer = node.snapshot_server().unwrap().offers()[0];
+    let target = scratch("endless-target");
+    let (_, mut sync) = joiner(&target, &genesis);
+    // Keys in path order, more than the slices of the snapshot hold.
+    let mut keys: Vec<(orange_trie::Hash, Vec<u8>)> = (0u32..100_000)
+        .map(|i| format!("endless/{i}").into_bytes())
+        .map(|key| (keccak256(&key), key))
+        .collect();
+    keys.sort();
+    let pages = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let asked = pages.clone();
+    let endless: Behaviour = Box::new(move |r, answer| {
+        let SyncRequest::Slice {
+            depth,
+            slice,
+            after,
+            ..
+        } = *r
+        else {
+            return Some(answer);
+        };
+        asked.set(asked.get() + 1);
+        let entries = keys
+            .iter()
+            .filter(|(path, _)| slice_of(path, depth) == slice && after.is_none_or(|a| *path > a))
+            .take(4)
+            .map(|(_, key)| Entry {
+                key: key.clone(),
+                value: vec![1],
+            })
+            .collect();
+        Some(
+            SyncResponse::Slice {
+                entries,
+                more: true,
+            }
+            .to_bytes(),
+        )
+    });
+    let mut peers = [endless, honest()];
+    drive(&mut sync, &node, &mut peers, 0, 3_000, &all(2));
+    let snapshot = sync.done().unwrap_or_else(|| panic!("{:?}", sync.failed()));
+    assert_eq!(snapshot.header.state_root, offer.state_root);
+    // Pages of four entries, until the slice outnumbers the snapshot.
+    assert!(pages.get() <= offer.entries / 4 + 1, "{}", pages.get());
+    assert_eq!(banned(&sync.take_events()), vec![(peer(0), OVERFULL)]);
+}
+
+/// A slice holds no more entries than the count most of the target's peers
+/// offer it with, the smaller of a tie, either: a peer that offers the
+/// snapshot with a count of its own as large as it likes, and answers a
+/// slice with entries without end, is asked for the target no more once the
+/// slice outnumbers that count, and its slice is fetched from another. Before,
+/// a slice was bounded by its own peer's count alone, so such a peer filled
+/// the joining node's disk all the same.
+#[test]
+fn a_peer_that_offers_a_snapshot_of_endless_entries_is_bounded_by_its_servers() {
+    let source = scratch("overcount-source");
+    let genesis = chain();
+    let node = server(&source, &genesis, SMALL);
+    let offer = node.snapshot_server().unwrap().offers()[0];
+    let target = scratch("overcount-target");
+    let (_, mut sync) = joiner(&target, &genesis);
+    let mut keys: Vec<(orange_trie::Hash, Vec<u8>)> = (0u32..100_000)
+        .map(|i| format!("overcount/{i}").into_bytes())
+        .map(|key| (keccak256(&key), key))
+        .collect();
+    keys.sort();
+    let pages = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let asked = pages.clone();
+    let overcount: Behaviour = Box::new(move |r, answer| {
+        Some(match (r, SyncResponse::from_bytes(&answer).unwrap()) {
+            (
+                &SyncRequest::Slice {
+                    depth,
+                    slice,
+                    after,
+                    ..
+                },
+                _,
+            ) => {
+                asked.set(asked.get() + 1);
+                let entries = keys
+                    .iter()
+                    .filter(|(path, _)| {
+                        slice_of(path, depth) == slice && after.is_none_or(|a| *path > a)
+                    })
+                    .take(4)
+                    .map(|(_, key)| Entry {
+                        key: key.clone(),
+                        value: vec![1],
+                    })
+                    .collect();
+                SyncResponse::Slice {
+                    entries,
+                    more: true,
+                }
+                .to_bytes()
+            }
+            (_, SyncResponse::Offers(mut offers)) => {
+                for o in &mut offers {
+                    o.entries = u64::MAX;
+                    o.bytes = u64::MAX;
+                }
+                SyncResponse::Offers(offers).to_bytes()
+            }
+            _ => answer,
+        })
+    });
+    let mut peers = [overcount, honest()];
+    drive(&mut sync, &node, &mut peers, 0, 3_000, &all(2));
+    let snapshot = sync.done().unwrap_or_else(|| panic!("{:?}", sync.failed()));
+    assert_eq!(snapshot.header.state_root, offer.state_root);
+    assert_eq!(snapshot.header.entries, offer.entries);
+    // Pages of four entries, until the slice outnumbers the honest count.
+    assert!(pages.get() > 0);
+    assert!(pages.get() <= offer.entries / 4 + 1, "{}", pages.get());
+    // It contradicts no count of its own, so it is not banned.
+    assert_eq!(banned(&sync.take_events()), vec![]);
+}
+
+/// A slice holds no more bytes than the snapshot either, as the peer that
+/// sends it and most of the target's peers offer it with: a peer that answers
+/// a slice with entries of the longest value the state holds, as many as the
+/// snapshot's count, is banned when it offered the snapshot's own bytes and
+/// asked for the target no more when it offered bytes without end, both on its
+/// first page. Before, a slice was bounded by entries alone, so such a peer
+/// filled the disk with 64 KiB for every entry the snapshot holds, in every
+/// slice in flight, and the full disk failed the sync.
+#[test]
+fn a_peer_that_answers_a_slice_with_the_longest_values_is_bounded_by_the_snapshots_bytes() {
+    let source = scratch("longest-source");
+    let genesis = chain();
+    let node = server(&source, &genesis, SMALL);
+    let offer = node.snapshot_server().unwrap().offers()[0];
+    assert!(offer.entries > 2 && offer.bytes < MAX_VALUE_LEN as u64);
+    let mut keys: Vec<(orange_trie::Hash, Vec<u8>)> = (0u32..10_000)
+        .map(|i| format!("longest/{i}").into_bytes())
+        .map(|key| (keccak256(&key), key))
+        .collect();
+    keys.sort();
+    let keys = std::rc::Rc::new(keys);
+    for (inflate, bans) in [(false, vec![(peer(0), OVERFULL)]), (true, vec![])] {
+        let target = scratch(&format!("longest-target-{inflate}"));
+        let (_, mut sync) = joiner(&target, &genesis);
+        let pages = std::rc::Rc::new(std::cell::Cell::new(0u64));
+        let (asked, keys) = (pages.clone(), keys.clone());
+        let longest: Behaviour = Box::new(move |r, answer| {
+            Some(match (r, SyncResponse::from_bytes(&answer).unwrap()) {
+                (
+                    &SyncRequest::Slice {
+                        depth,
+                        slice,
+                        after,
+                        ..
+                    },
+                    _,
+                ) => {
+                    asked.set(asked.get() + 1);
+                    let entries = keys
+                        .iter()
+                        .filter(|(path, _)| {
+                            slice_of(path, depth) == slice && after.is_none_or(|a| *path > a)
+                        })
+                        .take(1)
+                        .map(|(_, key)| Entry {
+                            key: key.clone(),
+                            value: vec![7; MAX_VALUE_LEN],
+                        })
+                        .collect();
+                    SyncResponse::Slice {
+                        entries,
+                        more: true,
+                    }
+                    .to_bytes()
+                }
+                (_, SyncResponse::Offers(mut offers)) if inflate => {
+                    for o in &mut offers {
+                        o.bytes = u64::MAX;
+                    }
+                    SyncResponse::Offers(offers).to_bytes()
+                }
+                _ => answer,
+            })
+        });
+        let mut peers = [longest, honest()];
+        drive(&mut sync, &node, &mut peers, 0, 3_000, &all(2));
+        let snapshot = sync.done().unwrap_or_else(|| panic!("{:?}", sync.failed()));
+        assert_eq!(snapshot.header.state_root, offer.state_root);
+        // No page of it is written: the first is past the snapshot's bytes.
+        assert!((1..=2).contains(&pages.get()), "{}", pages.get());
+        assert_eq!(banned(&sync.take_events()), bans);
+    }
+}
+
+/// A snapshot is the same whatever entry count a peer offers it with, as no
+/// certificate covers the count: its slices are asked of every peer that
+/// offers it. Before, the first peer's offer, count and all, was the target,
+/// so a peer that offered the snapshot with another count than its servers
+/// was its only source, and by answering its slices `Unavailable` sent the
+/// sync back to discovery, and to itself, without end.
+#[test]
+fn a_peer_that_miscounts_the_snapshot_does_not_keep_it_from_its_servers() {
+    let source = scratch("miscount-source");
+    let genesis = chain();
+    let node = server(&source, &genesis, SMALL);
+    let offer = node.snapshot_server().unwrap().offers()[0];
+    let target = scratch("miscount-target");
+    let (_, mut sync) = joiner(&target, &genesis);
+    let miscount: Behaviour = Box::new(|r, answer| {
+        Some(match (r, SyncResponse::from_bytes(&answer).unwrap()) {
+            (SyncRequest::Slice { .. }, _) => SyncResponse::Unavailable.to_bytes(),
+            (_, SyncResponse::Offers(mut offers)) => {
+                for o in &mut offers {
+                    o.entries += 1;
+                }
+                SyncResponse::Offers(offers).to_bytes()
+            }
+            _ => answer,
+        })
+    });
+    let mut peers = [miscount, honest()];
+    drive(&mut sync, &node, &mut peers, 0, 3_000, &all(2));
+    let snapshot = sync.done().unwrap_or_else(|| panic!("{:?}", sync.failed()));
+    assert_eq!(snapshot.header.state_root, offer.state_root);
+    assert_eq!(snapshot.header.entries, offer.entries);
+    assert_eq!(banned(&sync.take_events()), vec![]);
+}
+
 #[test]
 fn a_restarted_sync_keeps_the_slices_it_verified() {
     let source = scratch("resume-source");
@@ -807,7 +1117,7 @@ fn a_snapshot_of_another_genesis_stops_the_sync_after_one_slice() {
     other.params = params.to_bytes();
     let node = server(&source, &other, SMALL);
     let target = scratch("other-genesis-target");
-    let (_, mut sync) = joiner(&target, &chain());
+    let (mut fresh, mut sync) = joiner(&target, &chain());
     let mut peers = [honest()];
     let (_, sent) = drive(&mut sync, &node, &mut peers, 0, 2_000, &all(1));
     assert_eq!(
@@ -817,6 +1127,17 @@ fn a_snapshot_of_another_genesis_stops_the_sync_after_one_slice() {
     // Offers, the manifest and the genesis slice's pages only.
     assert!(sent < 10, "{sent}");
     assert!(sync.poll(0, &[peer(0)]).is_empty());
+    // Started again, it stops as soon: the slice and the manifest that
+    // failed went. Before, it resumed past the genesis slice it kept and
+    // fetched the whole state.
+    drop(sync);
+    let mut again = StateSync::new(fresh.sync_config(trust()).unwrap()).unwrap();
+    let (_, sent) = drive(&mut again, &node, &mut peers, 0, 2_000, &all(1));
+    assert_eq!(
+        again.failed(),
+        Some("the snapshot is of a chain with another genesis block")
+    );
+    assert!(sent < 10, "{sent}");
 }
 
 #[test]
@@ -928,22 +1249,29 @@ fn a_sync_directory_that_cannot_be_used_is_reported() {
     }
     drive(&mut sync, &node, &mut peers, 100_000, 2_000, &all(1));
     assert!(sync.failed().is_some());
-    // So does a slice whose part file vanishes between its pages.
+    // A slice whose part file vanishes between its pages, as a write the
+    // disk refuses, is fetched again: the sync goes on.
     config.dir = target.join("unlinked");
     let mut sync = StateSync::new(config.clone()).unwrap();
-    for round in 0..2_000u64 {
-        if sync.failed().is_some() {
-            break;
-        }
-        drive(&mut sync, &node, &mut peers, round * 10, 1, &all(1));
+    let mut unwritten = false;
+    let mut now = 0;
+    while !unwritten {
+        assert!(now < 20_000 && sync.failed().is_none());
+        drive(&mut sync, &node, &mut peers, now, 1, &all(1));
+        now += 10;
         for part in std::fs::read_dir(config.dir.join("parts")).unwrap() {
             let path = part.unwrap().path();
             if path.extension().is_some_and(|x| x == "tmp") {
                 std::fs::remove_file(path).unwrap();
             }
         }
+        unwritten = sync
+            .take_events()
+            .iter()
+            .any(|e| matches!(e, SyncEvent::Unwritten { .. }));
     }
-    assert!(sync.failed().is_some());
+    drive(&mut sync, &node, &mut peers, now, 3_000, &all(1));
+    assert!(sync.done().is_some(), "{:?}", sync.failed());
     // So does a directory where the manifest cannot be written.
     config.dir = target.join("blocked");
     let mut sync = StateSync::new(config.clone()).unwrap();

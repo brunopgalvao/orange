@@ -294,9 +294,16 @@ impl<S: Storage> Executor<S> {
         &mut self.state
     }
 
-    /// Log lines emitted so far, as `(level, bytes)`.
+    /// Log lines emitted since the last [`Executor::take_logs`], as
+    /// `(level, bytes)`.
     pub fn logs(&self) -> &[(u32, Vec<u8>)] {
         &self.logs
+    }
+
+    /// The emitted log lines, drained, so a long-running host does not keep
+    /// them.
+    pub fn take_logs(&mut self) -> Vec<(u32, Vec<u8>)> {
+        std::mem::take(&mut self.logs)
     }
 
     /// Metrics emitted since the last [`Executor::take_metrics`], as

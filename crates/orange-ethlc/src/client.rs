@@ -405,8 +405,10 @@ pub fn admit(
     if *to != INBOX_ADDRESS {
         return Ok(());
     }
+    // `Delivery::decode` takes the first word whole, as `consume`'s
+    // `bytes32`; `deliver`'s is a `uint64 blockNumber`.
     let delivery = Delivery::decode(data)
-        .filter(|_| data[..4] == abi::DELIVER)
+        .filter(|_| data[..4] == abi::DELIVER && abi::u64_arg(data, 0).is_some())
         .ok_or(reason::BRIDGE_CALL)?;
     verifier::admit(messages, delivery.message.nonce)
 }

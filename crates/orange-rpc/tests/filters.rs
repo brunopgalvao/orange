@@ -9,6 +9,10 @@ mod common;
 use std::time::Duration;
 
 use common::{Fields, SLOT_MS, Wallet, calldata, counter_initcode, created_address, err, node, ok};
+use orange_abi::Encode;
+use orange_abi::chain::BlockHeader;
+use orange_abi::codec::Seq;
+use orange_abi::types::{Block, Effect};
 use orange_host::hash::keccak256;
 use orange_rpc::Rpc;
 use orange_rpc::filters::{FILTER_TIMEOUT, MAX_FILTERS};
@@ -353,4 +357,116 @@ fn log_answers_are_bounded() {
     assert_eq!(changes(&mut rpc, &filter), json!(logs[..2]));
     assert_eq!(changes(&mut rpc, &filter), json!(logs[2..]));
     assert_eq!(changes(&mut rpc, &filter), json!([]));
+}
+
+/// `eth_getLogs`, `eth_getFilterLogs` and a poll of a log filter are
+/// bounded in bytes of JSON as well as in logs: a query whose logs take more
+/// than `max_response_bytes` is refused with -32003, and a poll stops after
+/// the block that takes it past them (spec 20 §8.6). Before, only the count
+/// of logs was bounded, so logs of large data made answers of gigabytes.
+#[test]
+fn log_answers_are_bounded_in_bytes() {
+    let alice = Wallet::new(1);
+    let (mut rpc, counter) = deployed(&alice);
+    let c = data(&counter);
+    let filter = ok(
+        &mut rpc,
+        "eth_newFilter",
+        json!([{ "address": c, "fromBlock": "0x2" }]),
+    );
+    for block in 0..2 {
+        for i in 0..2 {
+            send(&mut rpc, &increment(&alice, counter, 1 + block * 2 + i, 1));
+        }
+        mine(&mut rpc);
+    }
+    let all = ok(&mut rpc, "eth_getLogs", json!([{ "fromBlock": "0x2" }]));
+    let logs = all.as_array().unwrap();
+    let length = all.to_string().len();
+    rpc.max_response_bytes = length - 3;
+    let too_large = (-32003, "response too large".to_owned());
+    assert_eq!(
+        err(&mut rpc, "eth_getLogs", json!([{ "fromBlock": "0x2" }])),
+        too_large
+    );
+    assert_eq!(
+        err(&mut rpc, "eth_getFilterLogs", json!([filter])),
+        too_large
+    );
+    rpc.max_response_bytes = length;
+    assert_eq!(
+        ok(&mut rpc, "eth_getLogs", json!([{ "fromBlock": "0x2" }])),
+        all
+    );
+    // The first block's first log passes the bound: the poll reports that
+    // block whole, and the next poll the block after.
+    rpc.max_response_bytes = 1;
+    assert_eq!(changes(&mut rpc, &filter), json!(logs[..2]));
+    assert_eq!(changes(&mut rpc, &filter), json!(logs[2..]));
+    assert_eq!(changes(&mut rpc, &filter), json!([]));
+}
+
+/// Executes a block of `txs` at `height` directly, as a driver's
+/// `ExecuteBlock` would.
+fn execute(rpc: &mut Rpc, height: u64, txs: Vec<Vec<u8>>) {
+    let header = BlockHeader {
+        height,
+        timestamp_ms: 1_000 + height * SLOT_MS,
+        ..BlockHeader::default()
+    };
+    rpc.node_mut()
+        .apply_effect(Effect::ExecuteBlock {
+            block: Block {
+                header: header.to_bytes(),
+                txs: Seq(txs),
+                participation: vec![],
+            },
+        })
+        .unwrap();
+}
+
+/// A transaction a block records that could not run, and that a later
+/// block ran, has its receipt replaced by the later block's (codex ADR
+/// 0022); the first block still shows it with the failed receipt it gave
+/// it, and its logs only under the block that ran it (spec 20 §3.2).
+/// Before, the first block was read with the later receipt, so its logs
+/// were answered twice and its receipts were the later block's.
+#[test]
+fn a_transaction_that_ran_later_shows_its_logs_once() {
+    let alice = Wallet::new(1);
+    let (mut rpc, counter) = deployed(&alice);
+    // Nonce 2 before nonce 1: it cannot run in block 2, and runs in block 3.
+    let late = increment(&alice, counter, 2, 1);
+    let late_hash = data(&keccak256(&late));
+    let first = increment(&alice, counter, 1, 1);
+    let first_hash = data(&keccak256(&first));
+    execute(&mut rpc, 2, vec![late.clone(), first]);
+    execute(&mut rpc, 3, vec![late]);
+    let receipt = ok(&mut rpc, "eth_getTransactionReceipt", json!([late_hash]));
+    assert_eq!(
+        (&receipt["blockNumber"], &receipt["status"]),
+        (&json!("0x3"), &json!("0x1"))
+    );
+    // The log after it in block 2 is the block's first.
+    let after = ok(&mut rpc, "eth_getTransactionReceipt", json!([first_hash]));
+    assert_eq!(after["logs"][0]["logIndex"], "0x0");
+    let logs = ok(
+        &mut rpc,
+        "eth_getLogs",
+        json!([{ "fromBlock": "0x2", "toBlock": "0x3" }]),
+    );
+    assert_eq!(logs, json!([after["logs"][0], receipt["logs"][0]]));
+    let receipts = ok(&mut rpc, "eth_getBlockReceipts", json!(["0x2"]));
+    let failed = &receipts[0];
+    assert_eq!(failed["transactionHash"], late_hash.as_str());
+    assert_eq!(
+        (
+            &failed["blockNumber"],
+            &failed["status"],
+            &failed["gasUsed"]
+        ),
+        (&json!("0x2"), &json!("0x0"), &json!("0x0"))
+    );
+    assert_eq!(failed["logs"], json!([]));
+    assert_eq!(failed["blockHash"], block_hash(&mut rpc, 2));
 }
