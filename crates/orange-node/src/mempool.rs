@@ -577,11 +577,10 @@ impl Mempool {
         // Every authority of a pool transaction is counted; only the counts
         // it held are touched, not the whole map.
         for authority in authorities {
-            if let Some(count) = self.authorities.get_mut(authority) {
-                *count -= 1;
-                if *count == 0 {
-                    self.authorities.remove(authority);
-                }
+            let count = self.authorities.entry(*authority).or_default();
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.authorities.remove(authority);
             }
         }
     }
