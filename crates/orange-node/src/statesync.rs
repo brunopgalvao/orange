@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use orange_abi::chain::keys;
 use orange_abi::codec::{Decode, DecodeError, Decoder, Encode, Encoder, Seq};
 use orange_abi::rotation::{Handoff, keys as rotation_keys};
+use orange_host::storage::{MAX_STORED_KEY_LEN, MAX_VALUE_LEN};
 use orange_store::keychain::MAX_HANDOFFS;
 use orange_store::snapshot::{NOT_REACHED, NOT_TRUSTED, OLDER_KEY_SET, PAST_HORIZON};
 use orange_store::{KeyChain, Snapshot, SnapshotError, SnapshotHeader, Trust};
@@ -79,9 +80,11 @@ pub enum SyncRequest {
     Offers,
     /// The header and manifest of one.
     Manifest { epoch: u64 },
-    /// A page of one slice: its entries above `after`.
+    /// A page of one slice of the snapshot split by `depth` path bits: its
+    /// entries above `after`.
     Slice {
         epoch: u64,
+        depth: u8,
         slice: u32,
         after: Option<Hash>,
     },
@@ -98,6 +101,17 @@ pub struct Offer {
     pub height: u64,
     pub state_root: Hash,
     pub entries: u64,
+    /// The bytes of its entries as the snapshot file holds them: a length
+    /// word for each key and value, and the key and value.
+    pub bytes: u64,
+}
+
+impl Offer {
+    /// Whether `other` offers the same snapshot: the entry count and the
+    /// bytes, which no certificate covers, are left out.
+    fn same(&self, other: &Offer) -> bool {
+        (self.epoch, self.height, self.state_root) == (other.epoch, other.height, other.state_root)
+    }
 }
 
 /// What a slice of a manifest holds: nothing, one entry, or a subtree.
@@ -156,11 +170,12 @@ impl Encode for SyncRequest {
             }
             SyncRequest::Slice {
                 epoch,
+                depth,
                 slice,
                 after,
             } => {
                 e.raw(&[2]);
-                e.put(epoch).put(slice).put(after);
+                e.put(epoch).put(depth).put(slice).put(after);
             }
             SyncRequest::Handoffs { from, to } => {
                 e.raw(&[3]);
@@ -177,6 +192,7 @@ impl Decode for SyncRequest {
             1 => SyncRequest::Manifest { epoch: d.get()? },
             2 => SyncRequest::Slice {
                 epoch: d.get()?,
+                depth: d.get()?,
                 slice: d.get()?,
                 after: d.get()?,
             },
@@ -194,7 +210,8 @@ impl Encode for Offer {
         e.put(&self.epoch)
             .put(&self.height)
             .put(&self.state_root)
-            .put(&self.entries);
+            .put(&self.entries)
+            .put(&self.bytes);
     }
 }
 
@@ -205,6 +222,7 @@ impl Decode for Offer {
             height: d.get()?,
             state_root: d.get()?,
             entries: d.get()?,
+            bytes: d.get()?,
         })
     }
 }
@@ -373,6 +391,11 @@ fn read_entry(file: &mut BufReader<File>) -> io::Result<(Vec<u8>, Vec<u8>)> {
     Ok((part()?, part()?))
 }
 
+/// The bytes an entry takes in the snapshot file.
+fn entry_bytes(key: &[u8], value: &[u8]) -> u64 {
+    8 + key.len() as u64 + value.len() as u64
+}
+
 /// Writes one entry in the snapshot file's encoding.
 fn write_entry(out: &mut BufWriter<Box<dyn Write>>, key: &[u8], value: &[u8]) -> io::Result<()> {
     for part in [key, value] {
@@ -396,6 +419,8 @@ struct Served {
     /// the file and how many of the slice's entries come before it.
     marks: Vec<Vec<(Hash, u64, u64)>>,
     chunk_bytes: usize,
+    /// The bytes of its entries in the file.
+    bytes: u64,
 }
 
 impl Served {
@@ -441,7 +466,7 @@ impl Served {
             root.push(path, value_hash, &mut |_, _| {})
                 .expect("paths ascend, checked above");
             starts[slice as usize].1 += 1;
-            offset += 8 + key.len() as u64 + value.len() as u64;
+            offset += entry_bytes(&key, &value);
             page_bytes += key.len() + value.len();
             if page_bytes >= limits.chunk_bytes {
                 page_bytes = 0;
@@ -455,6 +480,7 @@ impl Served {
                 depth,
                 slices,
             },
+            bytes: offset - snapshot.body_offset(),
             snapshot,
             starts,
             marks,
@@ -469,39 +495,59 @@ impl Served {
             height: h.height,
             state_root: h.state_root,
             entries: h.entries,
+            bytes: self.bytes,
         }
     }
 
-    /// A page of `slice`: its entries above `after`, as many as fit in
-    /// the limits' bytes, at least one. It reads from the last mark at or
-    /// below `after`, every entry before which is at or below it, so that a
-    /// request costs at most a page more than its answer, whatever `after`.
-    fn page(&self, slice: u32, after: Option<Hash>) -> io::Result<SyncResponse> {
-        let (start, count) = *self
-            .starts
-            .get(slice as usize)
-            .ok_or_else(|| io::Error::other("no such slice"))?;
-        let marks = &self.marks[slice as usize];
-        let below = after.map_or(0, |a| marks.partition_point(|(path, _, _)| *path <= a));
-        let (start, skipped) = below
-            .checked_sub(1)
-            .map_or((start, 0), |i| (marks[i].1, marks[i].2));
+    /// A page of slice `slice` at `depth`, whatever depth this server
+    /// splits by: its entries above `after`, as many as fit in the limits'
+    /// bytes, at least one. The slice is a run of path order: several of
+    /// this server's slices in a row when `depth` is shallower, part of one
+    /// when it is deeper. Each of this server's slices is read from the last
+    /// mark below both the asked slice and `after`, every entry before which
+    /// is outside the page, so that a request costs at most a page and an
+    /// entry more than its answer, whatever `after`.
+    fn page(&self, depth: u8, slice: u32, after: Option<Hash>) -> io::Result<SyncResponse> {
+        if depth > MAX_DEPTH || u64::from(slice) >> depth != 0 {
+            return Err(io::Error::other("no such slice"));
+        }
+        let own = self.manifest.depth;
+        let (first, end) = if depth <= own {
+            (slice << (own - depth), (slice + 1) << (own - depth))
+        } else {
+            (slice >> (depth - own), (slice >> (depth - own)) + 1)
+        };
+        let first = after.map_or(first, |a| first.max(slice_of(&a, own)));
+        let below =
+            |path: &Hash| slice_of(path, depth) < slice || after.is_some_and(|a| *path <= a);
         let mut file = BufReader::new(File::open(self.snapshot.path())?);
-        file.seek(SeekFrom::Start(start))?;
         let mut entries = Vec::new();
         let mut bytes = 0;
-        for left in (0..count - skipped).rev() {
-            let (key, value) = read_entry(&mut file)?;
-            if after.is_some_and(|a| keccak256(&key) <= a) {
-                continue;
-            }
-            bytes += key.len() + value.len();
-            entries.push(Entry { key, value });
-            if bytes >= self.chunk_bytes && left > 0 {
-                return Ok(SyncResponse::Slice {
-                    entries,
-                    more: true,
-                });
+        for own_slice in first..end {
+            let (start, count) = self.starts[own_slice as usize];
+            let marks = &self.marks[own_slice as usize];
+            let (start, skipped) = marks
+                .partition_point(|(path, _, _)| below(path))
+                .checked_sub(1)
+                .map_or((start, 0), |i| (marks[i].1, marks[i].2));
+            file.seek(SeekFrom::Start(start))?;
+            for _ in skipped..count {
+                let (key, value) = read_entry(&mut file)?;
+                let path = keccak256(&key);
+                if slice_of(&path, depth) > slice {
+                    break;
+                }
+                if below(&path) {
+                    continue;
+                }
+                if bytes >= self.chunk_bytes {
+                    return Ok(SyncResponse::Slice {
+                        entries,
+                        more: true,
+                    });
+                }
+                bytes += key.len() + value.len();
+                entries.push(Entry { key, value });
             }
         }
         Ok(SyncResponse::Slice {
@@ -543,10 +589,11 @@ fn answer(served: &[Served], payload: &[u8]) -> Vec<u8> {
         }),
         Ok(SyncRequest::Slice {
             epoch,
+            depth,
             slice,
             after,
         }) => find(epoch)
-            .and_then(|s| s.page(slice, after).ok())
+            .and_then(|s| s.page(depth, slice, after).ok())
             .unwrap_or(SyncResponse::Unavailable),
         Ok(SyncRequest::Handoffs { .. }) => SyncResponse::Handoffs(Vec::new()),
         Err(_) => SyncResponse::Unavailable,
@@ -691,6 +738,14 @@ pub enum SyncEvent {
         /// The key set they reached.
         key_set: u64,
     },
+    /// A slice whose part file it could not write, as on a full disk:
+    /// the file is deleted and the slice fetched again from another peer.
+    Unwritten {
+        /// The slice.
+        slice: u32,
+        /// The disk's error.
+        why: String,
+    },
     /// A peer it no longer asks, and why.
     Banned {
         /// The peer.
@@ -708,6 +763,10 @@ const VOTE_UNDER_KEY: &str =
 
 /// A manifest whose certificate the trusted key does not verify.
 const UNTRUSTED: &str = "a snapshot whose certificate the trusted key does not verify";
+
+/// A slice that, with the verified ones, holds more entries or bytes than
+/// its peer offered the snapshot with.
+pub const OVERFULL: &str = "a slice of more entries or bytes than its snapshot holds";
 
 /// A manifest whose certificate is of a key set the node has not reached
 /// yet: it asks for the handoffs into it (spec 22 §7.4, step 2).
@@ -765,6 +824,11 @@ struct Active {
     root: Option<SortedRoot>,
     last: Option<Hash>,
     count: u64,
+    /// The bytes of its entries in the part file.
+    bytes: u64,
+    /// Its peer's offer of the snapshot, with the entry count and bytes it
+    /// names.
+    offered: Offer,
     file: BufWriter<Box<dyn Write>>,
     /// Whether a page is asked for and not yet in.
     waiting: bool,
@@ -782,6 +846,8 @@ struct Fetch {
     active: BTreeMap<u32, Active>,
     /// Verified slices and their entry counts.
     done: BTreeMap<u32, u64>,
+    /// The bytes of the verified slices' part files.
+    done_bytes: u64,
     genesis_slice: u32,
 }
 
@@ -793,7 +859,7 @@ enum Phase {
     Failed(String),
 }
 
-/// Bad data from a peer, or a local failure that ends the sync.
+/// Bad data from a peer, or a part file the node could not write.
 enum Fault {
     Peer(&'static str),
     Local(String),
@@ -803,6 +869,11 @@ impl From<io::Error> for Fault {
     fn from(e: io::Error) -> Fault {
         Fault::Local(e.to_string())
     }
+}
+
+/// Whether `offers` holds `target`'s snapshot, of whatever entry count.
+fn offers(offers: &[Offer], target: &Offer) -> bool {
+    offers.iter().any(|o| o.same(target))
 }
 
 /// The key the genesis hash is stored under.
@@ -1029,7 +1100,7 @@ impl StateSync {
             !self
                 .peers
                 .values()
-                .any(|p| !p.banned && p.offers.as_ref().is_some_and(|o| o.contains(&t)))
+                .any(|p| !p.banned && p.offers.as_ref().is_some_and(|o| offers(o, &t)))
         });
         if stranded {
             self.rediscover();
@@ -1077,7 +1148,7 @@ impl StateSync {
             }
             (asked, Ok(SyncResponse::Unavailable)) => {
                 let offers = p.offers.get_or_insert_with(Vec::new);
-                offers.retain(|o| Some(*o) != target);
+                offers.retain(|o| !target.is_some_and(|t| o.same(&t)));
                 self.requeue(peer, asked);
             }
             (asked, Ok(_)) => self.ban(peer, asked, "an answer of another kind than asked"),
@@ -1126,7 +1197,7 @@ impl StateSync {
                 self.peers[*id]
                     .offers
                     .as_ref()
-                    .is_some_and(|o| o.contains(&target))
+                    .is_some_and(|o| offers(o, &target))
                     && !self.peers[*id].banned
             })
             .copied()
@@ -1151,14 +1222,18 @@ impl StateSync {
         if !(answered || waited) {
             return;
         }
-        let mut tally: BTreeMap<(u64, u64, Hash), (usize, Offer)> = BTreeMap::new();
+        // Peers naming each snapshot, by the entry count and by the bytes
+        // they name it with.
+        let mut tally: BTreeMap<(u64, u64, Hash), [BTreeMap<u64, usize>; 2]> = BTreeMap::new();
         let mut past = Vec::new();
         for offer in peers.iter().filter_map(|p| p.offers.as_ref()).flatten() {
             let key = (offer.epoch, offer.height, offer.state_root);
             if self.horizon().is_some_and(|h| offer.epoch > h) {
                 past.push(offer.epoch);
             } else if !self.set_aside.contains(&key) {
-                tally.entry(key).or_insert((0, *offer)).0 += 1;
+                let [entries, bytes] = tally.entry(key).or_default();
+                *entries.entry(offer.entries).or_default() += 1;
+                *bytes.entry(offer.bytes).or_default() += 1;
             }
         }
         if let Some(horizon) = self.horizon() {
@@ -1168,10 +1243,27 @@ impl StateSync {
                 }
             }
         }
-        let Some((_, offer)) = tally
+        // The count and the bytes are each the one the most of its peers
+        // name, the smaller of a tie, so that no peer alone names a larger
+        // one than its servers.
+        let Some(offer) = tally
             .into_iter()
-            .max_by_key(|((epoch, _, _), (count, _))| (*epoch, *count))
-            .map(|(_, v)| v)
+            .max_by_key(|((epoch, _, _), [counts, _])| (*epoch, counts.values().sum::<usize>()))
+            .map(|((epoch, height, state_root), named)| {
+                let [entries, bytes] = named.map(|n| {
+                    n.into_iter()
+                        .rev()
+                        .max_by_key(|(_, peers)| *peers)
+                        .map_or(0, |(n, _)| n)
+                });
+                Offer {
+                    epoch,
+                    height,
+                    state_root,
+                    entries,
+                    bytes,
+                }
+            })
         else {
             // Nobody serves anything yet: ask again a while after each
             // answer.
@@ -1383,6 +1475,12 @@ impl StateSync {
             todo.push_front(genesis_slice);
         }
         let empty_genesis = manifest.slices[genesis_slice as usize] == Summary::Empty;
+        let parts = self.config.dir.join("parts");
+        let done_bytes = done
+            .iter()
+            .filter_map(|(slice, count)| fs::metadata(parts.join(format!("{slice}-{count}"))).ok())
+            .map(|m| m.len())
+            .sum();
         self.phase = Phase::Fetch(Box::new(Fetch {
             offer,
             header,
@@ -1391,6 +1489,7 @@ impl StateSync {
             todo,
             active: BTreeMap::new(),
             done,
+            done_bytes,
             genesis_slice,
         }));
         if empty_genesis {
@@ -1400,9 +1499,12 @@ impl StateSync {
     }
 
     /// Fails the sync unless `found` is the genesis hash the local
-    /// `kernel_init` stored.
+    /// `kernel_init` stored. The manifest and the slices go with it, so that
+    /// a sync started again checks the genesis slice again.
     fn check_genesis(&mut self, found: Option<&Vec<u8>>) {
         if found != self.config.genesis_hash.as_ref() {
+            let _ = fs::remove_file(self.config.dir.join("manifest"));
+            let _ = fs::remove_dir_all(self.config.dir.join("parts"));
             self.phase =
                 Phase::Failed("the snapshot is of a chain with another genesis block".to_owned());
         }
@@ -1450,6 +1552,12 @@ impl StateSync {
                     break;
                 }
             };
+            let offered = *self.peers[&peer]
+                .offers
+                .iter()
+                .flatten()
+                .find(|o| o.same(&f.offer))
+                .expect("a source offers the target");
             f.todo.pop_front();
             f.active.insert(
                 slice,
@@ -1458,6 +1566,8 @@ impl StateSync {
                     root: Some(SortedRoot::new(keccak256)),
                     last: None,
                     count: 0,
+                    bytes: 0,
+                    offered,
                     file,
                     waiting: true,
                     genesis: None,
@@ -1465,7 +1575,7 @@ impl StateSync {
             );
             requests.push((peer, slice, None));
         }
-        let epoch = f.offer.epoch;
+        let (epoch, depth) = (f.offer.epoch, f.depth);
         if let Some(why) = failed {
             self.phase = Phase::Failed(why);
             return;
@@ -1473,6 +1583,7 @@ impl StateSync {
         for (peer, slice, after) in requests {
             let request = SyncRequest::Slice {
                 epoch,
+                depth,
                 slice,
                 after,
             };
@@ -1489,23 +1600,70 @@ impl StateSync {
             .expect("slices are answered while fetching");
         let summary = f.slices[slice as usize];
         let depth = f.depth;
+        let target = f.offer;
+        let verified: u64 = f.done.values().sum();
+        let verified_bytes = f.done_bytes;
         let active = f
             .active
             .get_mut(&slice)
             .expect("a slice asked for is active");
-        match Self::ingest(active, &parts, slice, depth, &summary, entries, more) {
+        // The entries and bytes the slice would hold with the verified
+        // slices': no more than its peer offered the snapshot with, nor than
+        // the target was chosen with.
+        let held = verified
+            .saturating_add(active.count)
+            .saturating_add(entries.len() as u64);
+        let held_bytes = entries.iter().map(|e| entry_bytes(&e.key, &e.value)).fold(
+            verified_bytes.saturating_add(active.bytes),
+            u64::saturating_add,
+        );
+        let over = |o: &Offer| held > o.entries || held_bytes > o.bytes;
+        let overfull = over(&active.offered);
+        let long = entries
+            .iter()
+            .any(|e| e.key.len() > MAX_STORED_KEY_LEN || e.value.len() > MAX_VALUE_LEN);
+        if !long && !overfull && over(&target) {
+            // Its peer may be honest and the count or bytes the target was
+            // chosen with not: the slice goes back to another peer.
+            self.hand_back(peer, slice);
+            return;
+        }
+        let ingested = if long {
+            Err(Fault::Peer("an entry longer than the state holds"))
+        } else if overfull {
+            Err(Fault::Peer(OVERFULL))
+        } else {
+            Self::ingest(active, &parts, slice, depth, &summary, entries, more)
+        };
+        match ingested {
             Ok(None) => active.waiting = false,
             Ok(Some(count)) => {
                 let active = f.active.remove(&slice).expect("active");
                 f.done.insert(slice, count);
+                f.done_bytes += active.bytes;
                 if slice == f.genesis_slice {
                     self.check_genesis(active.genesis.as_ref());
                 }
                 self.assemble_if_done();
             }
             Err(Fault::Peer(why)) => self.ban(peer, Asked::Slice(slice), why),
-            Err(Fault::Local(why)) => self.phase = Phase::Failed(why),
+            Err(Fault::Local(why)) => {
+                // The disk may be full of what a peer sent: the part file
+                // goes, and the slice to another peer.
+                self.events.push(SyncEvent::Unwritten { slice, why });
+                self.hand_back(peer, slice);
+            }
         }
+    }
+
+    /// Deletes `slice`'s part file and hands the slice to another peer:
+    /// `peer` serves the target no more until discovery chooses again.
+    fn hand_back(&mut self, peer: [u8; 32], slice: u32) {
+        let target = self.target().expect("slices are fetched for a target");
+        let p = self.peers.get_mut(&peer).expect("asked peers are known");
+        let offers = p.offers.get_or_insert_with(Vec::new);
+        offers.retain(|o| !o.same(&target));
+        self.requeue(peer, Asked::Slice(slice));
     }
 
     /// The snapshot being fetched, in the fetch phase.
@@ -1551,6 +1709,7 @@ impl StateSync {
             write_entry(&mut active.file, key, value)?;
             active.last = Some(path);
             active.count += 1;
+            active.bytes += entry_bytes(key, value);
         }
         if more {
             return Ok(None);
@@ -1741,6 +1900,7 @@ mod tests {
             height: 1,
             state_root: [0; 32],
             entries: 0,
+            bytes: 0,
         }
     }
 
@@ -1867,8 +2027,12 @@ mod tests {
         }
     }
 
+    /// A part file the disk refuses, as when what a peer sent filled it, is
+    /// deleted and its slice handed to another peer: the sync goes on. Before,
+    /// it failed, banning nobody, so that the peer that filled the disk
+    /// stopped the sync on every restart.
     #[test]
-    fn a_disk_that_refuses_a_page_ends_the_sync() {
+    fn a_disk_that_refuses_a_page_hands_the_slice_to_another_peer() {
         let dir = orange_scratch::Scratch::new("statesync-unit", "full-disk");
         let mut s = sync(&dir, None);
         let manifest = Manifest {
@@ -1876,12 +2040,12 @@ mod tests {
             depth: 0,
             slices: vec![Summary::Branch { hash: [1; 32] }],
         };
-        s.enter_fetch(
-            offer(),
-            SnapshotHeader::default(),
-            manifest,
-            BTreeMap::new(),
-        );
+        let offer = Offer {
+            entries: 2,
+            bytes: 20,
+            ..offer()
+        };
+        s.enter_fetch(offer, SnapshotHeader::default(), manifest, BTreeMap::new());
         let f = s.fetch_mut().unwrap();
         f.todo.clear();
         f.active.insert(
@@ -1891,6 +2055,8 @@ mod tests {
                 root: Some(SortedRoot::new(keccak256)),
                 last: None,
                 count: 0,
+                bytes: 0,
+                offered: offer,
                 file: BufWriter::with_capacity(1, Box::new(Full)),
                 waiting: true,
                 genesis: None,
@@ -1903,6 +2069,7 @@ mod tests {
         // Another slice is still asked of the same peer when the disk fails.
         let peer = Peer {
             busy: 1,
+            offers: Some(vec![offer]),
             ..Peer::default()
         };
         s.peers.insert([1; 32], peer);
@@ -1915,16 +2082,27 @@ mod tests {
             },
         );
         s.on_slice([1; 32], 0, &[entry], true);
-        assert_eq!(s.failed(), Some("the disk is full"));
+        assert_eq!(s.failed(), None);
+        assert_eq!(
+            s.take_events(),
+            vec![SyncEvent::Unwritten {
+                slice: 0,
+                why: "the disk is full".to_owned()
+            }]
+        );
+        assert_eq!(s.peers[&[1; 32]].offers, Some(Vec::new()));
+        let f = s.fetch_mut().unwrap();
+        assert!(f.active.is_empty() && f.todo == [0]);
         assert!(Full.flush().is_ok());
-        // Its answer, arriving after the sync stopped, is dropped: the sync
+        // An answer arriving after the sync stopped is dropped: the sync
         // stays stopped for the reason it stopped for.
+        s.phase = Phase::Failed("stopped".to_owned());
         let late = SyncResponse::Slice {
             entries: Vec::new(),
             more: false,
         };
         s.on_response([1; 32], 9, &late.to_bytes(), 1);
-        assert_eq!(s.failed(), Some("the disk is full"));
+        assert_eq!(s.failed(), Some("stopped"));
     }
 
     /// A page after a mark is read from the mark (spec 22 §7.4): before, every
@@ -1953,7 +2131,7 @@ mod tests {
         let served = Served::index(snapshot, limits).unwrap();
         // Pages of five entries of 24 bytes.
         let after = keccak256(&entries[20].0);
-        let page = served.page(0, Some(after)).unwrap();
+        let page = served.page(0, 0, Some(after)).unwrap();
         assert!(
             matches!(&page, SyncResponse::Slice { entries: got, more: true }
                 if got.len() == 5 && got[0].key == entries[21].0),
@@ -1961,7 +2139,7 @@ mod tests {
         );
         let last = keccak256(&entries[39].0);
         assert_eq!(
-            served.page(0, Some(last)).unwrap(),
+            served.page(0, 0, Some(last)).unwrap(),
             SyncResponse::Slice {
                 entries: Vec::new(),
                 more: false
@@ -1977,6 +2155,6 @@ mod tests {
             bytes[key] = entries[0].0[0] ^ flip;
         }
         fs::write(&path, &bytes).unwrap();
-        assert_eq!(served.page(0, Some(after)).unwrap(), page);
+        assert_eq!(served.page(0, 0, Some(after)).unwrap(), page);
     }
 }

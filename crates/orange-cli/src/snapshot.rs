@@ -193,8 +193,8 @@ pub fn describe_event(event: &orange_node::statesync::SyncEvent) -> String {
     use orange_node::statesync::SyncEvent;
     match event {
         SyncEvent::Target(offer) => format!(
-            "fetching epoch {} (block {}, {} entries)",
-            offer.epoch, offer.height, offer.entries
+            "fetching epoch {} (block {}, {} entries, {} bytes)",
+            offer.epoch, offer.height, offer.entries, offer.bytes
         ),
         SyncEvent::Resumed { slices } => {
             format!("{slices} slices verified by an earlier run kept")
@@ -208,6 +208,9 @@ pub fn describe_event(event: &orange_node::statesync::SyncEvent) -> String {
         ),
         SyncEvent::Followed { handoffs, key_set } => {
             format!("{handoffs} handoffs verified, reaching key set {key_set}")
+        }
+        SyncEvent::Unwritten { slice, why } => {
+            format!("slice {slice} not written ({why}): fetching it again from another peer")
         }
         SyncEvent::Banned { peer, why } => format!(
             "peer {} no longer asked: {why}",

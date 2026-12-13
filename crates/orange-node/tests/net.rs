@@ -1549,6 +1549,49 @@ fn a_peer_that_does_not_read_is_not_served_more() {
     assert!(writer.join().unwrap() < sent, "the node read everything");
 }
 
+/// The driver's answers to a peer's requests count toward `output_high` as
+/// soon as the driver gives them, before they are sealed after the poll's
+/// reads (spec 09 §5b): a peer that sends a burst of catch-up requests has
+/// them handled only until the answers owed to it reach the mark, rather
+/// than all in one poll, each answer up to `SYNC_BYTES`, past `max_output`.
+#[test]
+fn answers_owed_to_a_peer_count_toward_its_mark() {
+    let limits = Limits {
+        output_high: 1,
+        ..Limits::default()
+    };
+    let (mut node, mut transport, mut w) = limited(limits);
+    for request_id in 1..=MAX_SERVING as u64 {
+        w.send(&Frame::Request {
+            request_id,
+            payload: orange_abi::chain::SyncRequest { from_height: 1 }.to_bytes(),
+        });
+    }
+    std::thread::sleep(Duration::from_millis(200));
+    let mut polls = 0;
+    while frames_in(&node, "request") < MAX_SERVING {
+        let seen = frames_in(&node, "request");
+        transport.poll(&mut node, 0).unwrap();
+        // One request a poll: its answer alone reaches the mark.
+        assert!(frames_in(&node, "request") - seen <= 1);
+        polls += 1;
+        assert!(polls < 1_000, "the requests were not handled");
+    }
+    // Every request was answered by the driver, none by the host with nothing.
+    let answered = |frames: &[Frame]| {
+        frames
+            .iter()
+            .filter(|f| matches!(f, Frame::Response { payload, .. } if !payload.is_empty()))
+            .count()
+    };
+    let mut poll = || transport.poll(&mut node, 0).unwrap();
+    let (got, closed) = w.read_until(&mut poll, |f| answered(f) == MAX_SERVING);
+    assert_eq!(answered(&got), MAX_SERVING, "{got:?}");
+    assert!(!closed);
+    assert!(polls >= MAX_SERVING, "{polls}");
+    assert_eq!(transport.connected().len(), 1);
+}
+
 /// A connection whose queue a frame would put past `max_output` is closed
 /// instead of queueing it (spec 09 §5b).
 #[test]

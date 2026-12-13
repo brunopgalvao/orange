@@ -513,6 +513,9 @@ struct Conn {
     /// The handshake completed since the last poll: the peer is owed the
     /// pending transactions the pool holds (spec 09 §4).
     owed_pool: bool,
+    /// Bytes of the driver's answers to the peer's requests given this poll
+    /// and not yet sealed, which count toward the mark (spec 09 §5b).
+    owed: usize,
 }
 
 impl Conn {
@@ -551,6 +554,7 @@ impl Conn {
             last_get_ms: None,
             last_peers_ms: None,
             owed_pool: false,
+            owed: 0,
         }
     }
 
@@ -794,6 +798,9 @@ pub struct Transport {
     last_dial_ms: Option<u64>,
     /// Requests this node is serving, by local id.
     serving: BTreeMap<u64, Serving>,
+    /// How many of the node's queued messages this poll counted toward
+    /// their connections' marks.
+    counted: usize,
     /// What one connection may cost (spec 09 §5b).
     limits: Limits,
     next_local_id: u64,
@@ -873,6 +880,7 @@ impl Transport {
             next_token: 0,
             last_dial_ms: None,
             serving: BTreeMap::new(),
+            counted: 0,
             limits: Limits::default(),
             next_local_id: 0,
             traffic: Traffic::default(),
@@ -1630,10 +1638,27 @@ impl Transport {
         self.flush_all(now_ms);
     }
 
-    /// Whether connection `i` has at least `output_high` bytes queued, and
-    /// so is neither read nor has its frames handled (spec 09 §5b).
+    /// Whether connection `i` has at least `output_high` bytes queued, or
+    /// owed by the driver's answers, and so is neither read nor has its
+    /// frames handled (spec 09 §5b).
     fn backlogged(&self, i: usize) -> bool {
-        self.conns[i].outbuf.len() >= self.limits.output_high
+        let conn = &self.conns[i];
+        conn.outbuf.len() + conn.owed >= self.limits.output_high
+    }
+
+    /// Counts the driver's answers given since the last count against the
+    /// connections they go to, which are sealed only after every
+    /// connection's frames are handled (spec 09 §5b).
+    fn owe(&mut self, node: &Node) {
+        let (counted, answers) = node.answers_since(self.counted);
+        self.counted = counted;
+        for (request_id, bytes) in answers {
+            if let Some(s) = self.serving.get(&request_id)
+                && let Some(conn) = self.conns.iter_mut().find(|c| c.peer == Some(s.peer))
+            {
+                conn.owed += bytes;
+            }
+        }
     }
 
     /// Reads what connection `i` has, up to `read_bytes`; nothing while it
@@ -1747,12 +1772,17 @@ impl Transport {
                     break;
                 };
                 self.handle(i, frame, node, now_ms)?;
+                self.owe(node);
             }
         }
         self.ask_peers(now_ms);
         // What the driver did is on disk before any peer hears of it (spec
         // 08 §7): a node whose store refuses sends nothing until it accepts.
         node.sync_store()?;
+        self.counted = 0;
+        for conn in &mut self.conns {
+            conn.owed = 0;
+        }
         for message in node.take_outbound() {
             match message {
                 Outbound::Broadcast { topic, payload } => {

@@ -864,6 +864,26 @@ impl Node {
         std::mem::take(&mut self.services.borrow_mut().outbound)
     }
 
+    /// The driver's answers among the messages waiting for the transport
+    /// from the `from`th on, as `(request id, payload length)`, and how many
+    /// messages wait: what the transport counts against each connection's
+    /// mark before it seals them (spec 09 §5b).
+    pub(crate) fn answers_since(&self, from: usize) -> (usize, Vec<(u64, usize)>) {
+        let services = self.services.borrow();
+        let outbound = &services.outbound;
+        let answers = outbound[from.min(outbound.len())..]
+            .iter()
+            .filter_map(|o| match o {
+                Outbound::Respond {
+                    request_id,
+                    payload,
+                } => Some((*request_id, payload.len())),
+                _ => None,
+            })
+            .collect();
+        (outbound.len(), answers)
+    }
+
     /// Raw transactions that became pending since the last call, for peers;
     /// queued ones stay local until they are executable (spec 14 §6).
     pub fn take_tx_gossip(&mut self) -> Vec<Vec<u8>> {
