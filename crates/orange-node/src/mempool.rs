@@ -740,9 +740,13 @@ impl Mempool {
     /// transaction does not fit, whose balance would not cover it after
     /// the ones before it, or whose fee cap is below `base_fee`, the next
     /// block's base fee (spec 23 §3), contributes nothing more. A
-    /// transaction in `skip` counts as already taken: it is left out and
-    /// uses none of the budget, but its cost counts against its sender's
-    /// balance and the sender's later transactions may follow it. A sender
+    /// transaction in `skip`, the raw transactions of the blocks the driver
+    /// builds on but has not executed, counts as already taken: it is left
+    /// out and uses none of the budget, but its cost counts against its
+    /// sender's balance and the sender's later transactions may follow it.
+    /// It takes its nonce whether or not the pool holds it, so a pool
+    /// transaction of the same sender and nonce, which could not run after
+    /// it, is left out too. A sender
     /// that an authorization of a transaction ahead of it names, one in
     /// `skip` or one taken before, contributes nothing more: the
     /// authorization can move its nonce when it runs. The pool keeps what
@@ -752,28 +756,44 @@ impl Mempool {
         &self,
         max_bytes: usize,
         max_gas: u64,
-        skip: &[[u8; 32]],
+        skip: &[Vec<u8>],
         base_fee: u128,
     ) -> Vec<Vec<u8>> {
         // What `skip` carries runs before anything taken now, whatever its
-        // priority.
-        let mut named: HashSet<&Address> = skip
-            .iter()
-            .filter_map(|hash| self.get(hash))
-            .flat_map(|tx| &tx.authorities)
+        // priority. One the pool does not hold (it never arrived here, or
+        // another of the same sender and nonce replaced it) is read from its
+        // bytes.
+        let (mut held, mut read) = (Vec::new(), Vec::new());
+        for raw in skip {
+            match self.get(&keccak256(raw)) {
+                Some(tx) => held.push(tx),
+                None => read.extend(PoolTx::parse(raw)),
+            }
+        }
+        let carried: HashMap<(Address, u64), &PoolTx> = held
+            .into_iter()
+            .chain(&read)
+            .map(|tx| ((tx.sender, tx.nonce), tx))
             .collect();
-        let skip: HashSet<&[u8; 32]> = skip.iter().collect();
-        let runs: Vec<(Vec<&PoolTx>, u128)> = self
+        let mut named: HashSet<&Address> =
+            carried.values().flat_map(|tx| &tx.authorities).collect();
+        // Each sender's run from its account nonce, a carried transaction
+        // in place of the pool's at its nonce; `true` marks the carried.
+        let runs: Vec<(Vec<(&PoolTx, bool)>, u128)> = self
             .queues
-            .values()
-            .map(|q| {
-                let run = q.txs.range(q.account.nonce..q.pending_end());
-                (run.map(|(_, tx)| tx).collect(), q.account.balance)
+            .iter()
+            .map(|(sender, q)| {
+                let run =
+                    (q.account.nonce..).map_while(|nonce| match carried.get(&(*sender, nonce)) {
+                        Some(tx) => Some((*tx, true)),
+                        None => q.txs.get(&nonce).map(|tx| (tx, false)),
+                    });
+                (run.collect(), q.account.balance)
             })
             .collect();
         let mut heap = BinaryHeap::new();
         let push = |heap: &mut BinaryHeap<_>, run: usize, at: usize| {
-            if let Some(tx) = runs[run].0.get(at) {
+            if let Some((tx, _)) = runs[run].0.get(at) {
                 heap.push((tx.tip_at(base_fee), Reverse(tx.arrival), run, at));
             }
         };
@@ -784,12 +804,11 @@ impl Mempool {
         let (mut bytes, mut gas) = (0usize, 0u64);
         let mut taken = Vec::new();
         while let Some((_, _, run, at)) = heap.pop() {
-            let tx = runs[run].0[at];
+            let (tx, skipped) = runs[run].0[at];
             if named.contains(&tx.sender) {
                 continue;
             }
             let cost = spent[run].saturating_add(tx.cost);
-            let skipped = skip.contains(&tx.hash);
             let (len, used) = if skipped {
                 (0, 0)
             } else {

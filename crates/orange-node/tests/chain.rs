@@ -603,7 +603,7 @@ fn effects_injected_by_hand() {
         .apply_effect(Effect::MempoolTake {
             max_bytes: u32::try_from(t2.len()).unwrap(),
             max_gas: 21_000,
-            skip: Seq(vec![h1]),
+            skip: Seq(vec![t1.clone()]),
         })
         .unwrap();
     assert_eq!(

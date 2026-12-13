@@ -749,12 +749,13 @@ impl Ctx {
         self.handle_proposal(proposal, hash);
     }
 
-    /// The hashes of the transactions that the unexecuted ancestors of the tip
-    /// carry. A leader can extend a block it has not executed yet (it executes
-    /// on finalization, a message delay after notarization), and until then
-    /// its mempool still holds that block's transactions; the take skips them
-    /// so that they do not use up the next block's budget.
-    fn carried(&self) -> Vec<[u8; 32]> {
+    /// The transactions that the unexecuted ancestors of the tip carry. A
+    /// leader can extend a block it has not executed yet (it executes on
+    /// finalization, a message delay after notarization), and until then its
+    /// mempool still holds that block's transactions; the take skips them so
+    /// that they do not use up the next block's budget, and leaves out what
+    /// its pool holds in their place, of the same sender and nonce.
+    fn carried(&self) -> Vec<Vec<u8>> {
         let executed = state::height().unwrap_or(0);
         let mut carried = Vec::new();
         let mut cursor = (self.s.tip_height > executed).then_some(self.s.tip_hash);
@@ -762,7 +763,7 @@ impl Ctx {
             let Some(p) = Self::proposal(&hash) else {
                 break;
             };
-            carried.extend(p.txs.0.iter().map(|raw| state::keccak256(raw)));
+            carried.extend(p.txs.0);
             cursor = (p.height > executed + 1).then_some(p.parent);
         }
         carried
@@ -772,7 +773,11 @@ impl Ctx {
     /// that an unexecuted ancestor of the tip carries (should the host have
     /// handed them out anyway) or that has already run.
     fn select(&self, txs: &[Vec<u8>]) -> Vec<Vec<u8>> {
-        let carried = self.carried();
+        let carried: Vec<[u8; 32]> = self
+            .carried()
+            .iter()
+            .map(|raw| state::keccak256(raw))
+            .collect();
         let mut selected = Vec::new();
         for raw in txs {
             if selected.len() >= self.params.max_txs as usize {

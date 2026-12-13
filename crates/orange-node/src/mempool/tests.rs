@@ -448,13 +448,16 @@ fn take_skips_what_an_unexecuted_block_carries() {
     // One transaction's budget: without the skip it goes to a0 again.
     assert_eq!(nonces(&pool, &pool.take(usize::MAX, GAS, &[], 0)), [(1, 0)]);
     assert_eq!(
-        nonces(&pool, &pool.take(usize::MAX, GAS, &[a0.hash], 0)),
+        nonces(
+            &pool,
+            &pool.take(usize::MAX, GAS, std::slice::from_ref(&a0.raw), 0)
+        ),
         [(1, 1)]
     );
     assert_eq!(
         nonces(
             &pool,
-            &pool.take(usize::MAX, 2 * GAS, &[a0.hash, a1.hash], 0)
+            &pool.take(usize::MAX, 2 * GAS, &[a0.raw.clone(), a1.raw.clone()], 0)
         ),
         [(2, 0)]
     );
@@ -463,7 +466,10 @@ fn take_skips_what_an_unexecuted_block_carries() {
     pool.insert(a0.clone(), funded(0, a0.cost + a1.cost - 1), 0)
         .unwrap();
     pool.insert(a1.clone(), rich(0), 0).unwrap();
-    assert!(pool.take(usize::MAX, u64::MAX, &[a0.hash], 0).is_empty());
+    assert!(
+        pool.take(usize::MAX, u64::MAX, std::slice::from_ref(&a0.raw), 0)
+            .is_empty()
+    );
 }
 
 #[test]
@@ -494,7 +500,10 @@ fn take_leaves_out_senders_priced_below_the_base_fee() {
     // taken (in its sender's turn, which the skipped one's tip sets: none
     // under a base fee of 10, tied with sender 2's and ahead by arrival).
     assert_eq!(
-        nonces(&pool, &pool.take(usize::MAX, u64::MAX, &[a0.hash], 10)),
+        nonces(
+            &pool,
+            &pool.take(usize::MAX, u64::MAX, std::slice::from_ref(&a0.raw), 10)
+        ),
         [(3, 0), (1, 1), (2, 0)]
     );
 }
@@ -678,7 +687,7 @@ fn delegated_senders_and_authorities_are_limited_as_geth_limits_them() {
 #[test]
 fn a_take_leaves_out_senders_that_an_authorization_ahead_names() {
     let everything =
-        |pool: &Mempool, skip: &[[u8; 32]]| nonces(pool, &pool.take(usize::MAX, u64::MAX, skip, 0));
+        |pool: &Mempool, skip: &[Vec<u8>]| nonces(pool, &pool.take(usize::MAX, u64::MAX, skip, 0));
     // Sender 3's set-code transaction names sender 2 and comes first in the
     // order (same priority, earlier arrival): its authorization can move
     // 2's nonce, so 2's transaction is left out. Sender 1 is not named.
@@ -698,32 +707,66 @@ fn a_take_leaves_out_senders_that_an_authorization_ahead_names() {
     add(&mut pool, &tx(2, 0, 20)).unwrap();
     assert_eq!(everything(&pool, &[]), [(2, 0), (3, 0)]);
     // A set-code transaction in `skip` runs before anything taken, whatever
-    // its priority: 2 is left out. A skipped hash the pool does not hold
-    // names nobody.
-    assert!(everything(&pool, &[set_code.hash]).is_empty());
-    assert_eq!(everything(&pool, &[[9; 32]]), [(2, 0), (3, 0)]);
+    // its priority: 2 is left out. A skipped transaction the pool neither
+    // holds nor can read names nobody.
+    assert!(everything(&pool, std::slice::from_ref(&set_code.raw)).is_empty());
+    assert_eq!(everything(&pool, &[vec![9]]), [(2, 0), (3, 0)]);
+}
+
+/// A legacy transaction with `nonce` and `gas_price`, signed with the key
+/// of bytes `[1; 32]`.
+fn legacy(nonce: u64, gas_price: u128) -> Vec<u8> {
+    use k256::ecdsa::SigningKey;
+    use orange_rlp::{encode_bytes, encode_list, encode_uint};
+    let key = SigningKey::from_slice(&[1; 32]).unwrap();
+    let fields = orange_eth::legacy_unsigned(nonce, gas_price, GAS, Some([2; 20]), 5, &[]);
+    let mut payload = Vec::new();
+    encode_list(&fields, &mut payload);
+    let (sig, id) = key.sign_prehash_recoverable(&keccak256(&payload)).unwrap();
+    let mut signed = fields.clone();
+    encode_uint(27 + u128::from(id.to_byte()), &mut signed);
+    encode_bytes(&sig.r().to_bytes(), &mut signed);
+    encode_bytes(&sig.s().to_bytes(), &mut signed);
+    let mut raw = Vec::new();
+    encode_list(&signed, &mut raw);
+    raw
+}
+
+#[test]
+fn take_leaves_out_what_takes_the_nonce_of_a_carried_transaction() {
+    // The block the driver builds on carries `t`, which the pool does not
+    // hold: another transaction of the same sender and nonce replaced it,
+    // or arrived first. That one cannot run after `t`, so it is left out,
+    // and the sender's next transaction follows `t`.
+    let (t, replacement, next) = (legacy(0, 3), legacy(0, 4), legacy(1, 3));
+    let mut pool = Mempool::default();
+    for raw in [&t, &replacement, &next] {
+        pool.insert(PoolTx::parse(raw).unwrap(), rich(0), 0)
+            .unwrap();
+    }
+    assert!(pool.get(&keccak256(&t)).is_none());
+    let everything = |pool: &Mempool, skip: &[Vec<u8>]| pool.take(usize::MAX, u64::MAX, skip, 0);
+    assert_eq!(everything(&pool, &[]), [replacement.clone(), next.clone()]);
+    assert_eq!(
+        everything(&pool, std::slice::from_ref(&t)),
+        std::slice::from_ref(&next)
+    );
+    // A carried transaction fills its nonce's gap: what the pool queues
+    // behind it follows it.
+    let mut pool = Mempool::default();
+    pool.insert(PoolTx::parse(&next).unwrap(), rich(0), 0)
+        .unwrap();
+    assert!(everything(&pool, &[]).is_empty());
+    assert_eq!(everything(&pool, &[t]), [next]);
 }
 
 #[test]
 fn parse_reads_a_signed_transaction() {
     use k256::ecdsa::SigningKey;
-    use orange_rlp::{encode_bytes, encode_list, encode_uint};
     let key = SigningKey::from_slice(&[1; 32]).unwrap();
     let point = key.verifying_key().to_encoded_point(false);
     let address: Address = keccak256(&point.as_bytes()[1..])[12..].try_into().unwrap();
-    let sign = |gas_price: u128| {
-        let fields = orange_eth::legacy_unsigned(7, gas_price, GAS, Some([2; 20]), 5, &[]);
-        let mut payload = Vec::new();
-        encode_list(&fields, &mut payload);
-        let (sig, id) = key.sign_prehash_recoverable(&keccak256(&payload)).unwrap();
-        let mut signed = fields.clone();
-        encode_uint(27 + u128::from(id.to_byte()), &mut signed);
-        encode_bytes(&sig.r().to_bytes(), &mut signed);
-        encode_bytes(&sig.s().to_bytes(), &mut signed);
-        let mut raw = Vec::new();
-        encode_list(&signed, &mut raw);
-        raw
-    };
+    let sign = |gas_price: u128| legacy(7, gas_price);
     let raw = sign(3);
     let tx = PoolTx::parse(&raw).unwrap();
     assert_eq!(
