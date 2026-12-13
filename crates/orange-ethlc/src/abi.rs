@@ -147,6 +147,13 @@ fn read_u64(w: &[u8]) -> Option<u64> {
         .then(|| u64::from_be_bytes(w[24..32].try_into().expect("8 bytes")))
 }
 
+/// The `uint64` argument word at `index` after the selector, if its high
+/// bytes are zero.
+#[must_use]
+pub fn u64_arg(data: &[u8], index: usize) -> Option<u64> {
+    read_u64(data.get(4 + 32 * index..36 + 32 * index)?)
+}
+
 /// The `address` argument word at `index` after the selector, if its high
 /// bytes are zero.
 #[must_use]

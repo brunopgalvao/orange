@@ -51,9 +51,13 @@ const WEAK_SYNC_KEY: &[u8] = b"simplex/weak_sync";
 /// The height a restarted node re-executes its own finalized blocks up to
 /// (spec 08 §7), while it does; 0 or absent otherwise.
 const REPLAY_KEY: &[u8] = b"simplex/replay";
-/// The highest view this node asked a leader for its tip in (spec 08 §5a),
-/// so that it asks at most once per view.
-const FETCHED_KEY: &[u8] = b"simplex/fetched";
+/// The views at or above the current one that this node asked a leader for
+/// its tip in (spec 08 §5a), so that it asks at most once per view. A list
+/// rather than the highest view asked in, which one proposal of a view far
+/// ahead could raise past every view this node would still ask in.
+const FETCHED_KEY: &[u8] = b"simplex/fetched2";
+/// How many views past its current one a node asks a leader for its tip in.
+const FETCH_AHEAD: u64 = 1;
 /// The block log (spec 22 §5): per finalized height, under `local/` in chain
 /// state so that it reaches the disk with the block it names, the proposal,
 /// its finalize certificate and its threshold certificate. A node whose
@@ -462,17 +466,25 @@ impl Ctx {
         persist::get(&key(prefix, &[&view.to_le_bytes(), hash])).unwrap_or_default()
     }
 
-    /// Keeps a threshold partial signature for `(view, hash)`, one per key
+    /// Keeps threshold partial signatures for `(view, hash)`, one per key
     /// set and shareholder.
-    fn add_partial(view: u64, hash: &Hash, partial: PartialShare) {
+    fn add_partials(view: u64, hash: &Hash, new: Vec<PartialShare>) {
+        if new.is_empty() {
+            return;
+        }
         let k = key(b"part/", &[&view.to_le_bytes(), hash]);
         let mut partials: Seq<PartialShare> = persist::get(&k).unwrap_or_default();
-        if !partials
-            .0
-            .iter()
-            .any(|p| (p.key_set, p.index) == (partial.key_set, partial.index))
-        {
-            partials.0.push(partial);
+        let before = partials.0.len();
+        for partial in new {
+            if !partials
+                .0
+                .iter()
+                .any(|p| (p.key_set, p.index) == (partial.key_set, partial.index))
+            {
+                partials.0.push(partial);
+            }
+        }
+        if partials.0.len() != before {
             persist::set(&k, &partials);
         }
     }
@@ -747,6 +759,14 @@ impl Ctx {
             signature,
         });
         self.handle_proposal(proposal, hash);
+        // Signed, the proposal is this view's whether or not this node could
+        // vote for it: a late notarization may have moved its tip, since it
+        // armed the view, to a timestamp its own clock finds untimely. Its
+        // persisted `voted` keeps it from signing another here after a
+        // restart, an equivocation (spec 08 §5).
+        if self.s.view == view {
+            self.s.voted = true;
+        }
     }
 
     /// The hashes of the transactions that the unexecuted ancestors of the tip
@@ -932,7 +952,7 @@ impl Ctx {
     }
 
     /// Asks the leader that made `proposal`, a valid proposal of the
-    /// current view or a later one whose parent is not this node's tip,
+    /// current view or the next one whose parent is not this node's tip,
     /// for the certificates of that parent (spec 08 §5a). The leader built
     /// the proposal on its own tip, so it holds them; without them this
     /// node could vote only after its view timeout made its messages
@@ -947,19 +967,23 @@ impl Ctx {
         let behind = proposal.parent == ZERO
             || Self::proposal(&proposal.parent).is_some_and(|p| p.view <= self.s.tip_view);
         let done = view == self.s.view && (self.s.voted || self.s.timed_out);
+        let mut asked: Seq<u64> = persist::get(FETCHED_KEY).unwrap_or_default();
+        asked.0.retain(|v| *v >= self.s.view);
         if proposal.parent == self.s.tip_hash
             || behind
             || done
+            || view > self.s.view + FETCH_AHEAD
             || self.s.me.is_none_or(|me| me as usize == proposer)
             || self.view_epoch(view) != self.epoch
-            || persist::get::<u64>(FETCHED_KEY).is_some_and(|last| view <= last)
+            || asked.0.contains(&view)
         {
             return;
         }
         let Some(signature) = self.sign(KIND_FETCH, view, &ZERO) else {
             return;
         };
-        persist::set(FETCHED_KEY, &view);
+        asked.0.push(view);
+        persist::set(FETCHED_KEY, &asked);
         self.effects.push(Effect::Send {
             peer: self.set[proposer].0,
             topic: TOPIC,
@@ -999,9 +1023,17 @@ impl Ctx {
             dkg::VoteKeys::now()
         };
         let proposal = keys.as_ref().and_then(|_| Self::proposal(&hash));
-        for partial in partials.into_iter().filter(|p| {
-            keys.as_ref().is_some_and(|k| k.inspected(p.key_set)) && dkg::belongs(p, &voter)
-        }) {
+        // The vote's signature does not cover its partials, so only the
+        // voter's own delivery of them is kept: a peer relaying the vote could
+        // have put garbage in their place, which, kept first, would keep out
+        // the voter's own partials and with them the certificate (spec 08 §6a).
+        let direct = self.peer == Some(voter);
+        let mut kept = Vec::new();
+        for partial in keys
+            .as_ref()
+            .map(|k| dkg::own_partials(partials, &voter, k))
+            .unwrap_or_default()
+        {
             // A partial no honest shareholder signs is evidence (spec 15
             // §5.1); one piece per vote is enough.
             if !reported && let Some(p) = &proposal {
@@ -1010,10 +1042,11 @@ impl Ctx {
                     self.broadcast(&ConsensusMessage::Dkg { envelope });
                 }
             }
-            if keys.as_ref().is_some_and(|k| k.kept(partial.key_set)) {
-                Self::add_partial(view, &hash, partial);
+            if direct && keys.as_ref().is_some_and(|k| k.kept(partial.key_set)) {
+                kept.push(partial);
             }
         }
+        Self::add_partials(view, &hash, kept);
         Self::add_vote(
             b"fin/",
             view,
@@ -1366,9 +1399,7 @@ impl Ctx {
                 signature,
             });
         } else {
-            for partial in &partials {
-                Self::add_partial(view, &hash, partial.clone());
-            }
+            Self::add_partials(view, &hash, partials.clone());
             self.broadcast(&ConsensusMessage::FinalizeShare {
                 view,
                 hash,

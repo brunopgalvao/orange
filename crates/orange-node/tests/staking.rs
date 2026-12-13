@@ -855,9 +855,12 @@ fn an_equivocator_is_slashed_once_and_excluded() {
     );
     let byzantine = validator_id(&keys[4]);
     // Validator 1's account delegates behind the offender-to-be (spec 15
-    // §10.1): a delegation's stake is slashed with the validator's own.
+    // §10.1): a delegation's stake is slashed with the validator's own. The
+    // offender-to-be bonds 5 gwei more, so that both are an odd number of
+    // gwei, whose tenth is not a whole gwei.
     let delegator = keys[1].clone();
-    let delegated = 1_000 * GWEI;
+    let delegated = 1_005 * GWEI;
+    let own = (u128::from(STAKE) + 5) * GWEI;
     let delegation = action(
         &delegator,
         0,
@@ -867,14 +870,17 @@ fn an_equivocator_is_slashed_once_and_excluded() {
         },
     );
     let hash = sim.submit(0, &delegation).unwrap();
+    let bond = sim
+        .submit(0, &action(&keys[4], 0, 5 * GWEI, &StakingAction::Bond))
+        .unwrap();
     assert!(
-        sim.run_until(40 * SLOT_MS, |s| s.nodes[0]
-            .receipt(&hash)
-            .unwrap()
-            .is_some())
+        sim.run_until(40 * SLOT_MS, |s| [hash, bond]
+            .iter()
+            .all(|h| s.nodes[0].receipt(h).unwrap().is_some()))
             .unwrap()
     );
     assert_eq!(record_of(&mut sim.nodes[0], &keys[4]).delegated, delegated);
+    assert_eq!(record_of(&mut sim.nodes[0], &keys[4]).stake, own);
     let ahead = sim.nodes[0].simplex_state().unwrap().view + 40;
     // Three offences: two block votes in each of two views, and two finalize votes.
     let offend = |sim: &mut Sim, (kind, view, hashes): (u8, u64, [[u8; 32]; 2])| {
@@ -926,7 +932,7 @@ fn an_equivocator_is_slashed_once_and_excluded() {
     // it, and the validator jailed.
     let r = record_of(&mut sim.nodes[1], &keys[4]);
     assert!(r.jailed);
-    assert_eq!(r.stake, u128::from(STAKE) * GWEI * 9 / 10);
+    assert_eq!(r.stake, own * 9 / 10);
     assert_eq!(r.delegated, delegated * 9 / 10);
     let delegations = {
         let r = sim.nodes[1]
@@ -943,12 +949,9 @@ fn an_equivocator_is_slashed_once_and_excluded() {
     let pool = status(&mut sim.nodes[1]).pool;
     assert_eq!(
         balance(&mut sim.nodes[1], STAKING_ADDRESS),
-        u128::from(STAKE) * GWEI * 49 / 10 + delegated * 9 / 10 + pool
+        u128::from(STAKE) * GWEI * 4 + own * 9 / 10 + delegated * 9 / 10 + pool
     );
-    assert!(
-        balance(&mut sim.nodes[1], [0; 20])
-            >= zero_before + u128::from(STAKE) * GWEI / 10 + delegated / 10
-    );
+    assert!(balance(&mut sim.nodes[1], [0; 20]) >= zero_before + own / 10 + delegated / 10);
     // Still in epoch 0, whose end pays the pool out: everyone's balance now.
     assert!(sim.nodes[1].block_number().unwrap() < 16);
     assert!(pool > 0);
@@ -957,14 +960,14 @@ fn an_equivocator_is_slashed_once_and_excluded() {
         .map(|k| balance(&mut sim.nodes[1], address(k)))
         .collect();
     // A jailed validator can no longer bond or re-register, and the next set leaves it out.
-    let rebond = action(&keys[4], 0, GWEI, &StakingAction::Bond);
+    let rebond = action(&keys[4], 1, GWEI, &StakingAction::Bond);
     assert_eq!(
         sim.submit(0, &rebond),
         Err(SubmitError::Rejected(reason::STAKING_ACTION))
     );
     let reregister = action(
         &keys[4],
-        0,
+        1,
         0,
         &StakingAction::Register {
             dkg_key: encryption_key(&keys[4]).to_vec(),
@@ -1016,6 +1019,42 @@ fn an_equivocator_is_slashed_once_and_excluded() {
             .unwrap()
     );
     assert_eq!(sim.nodes[0].evidence(0).unwrap().len(), 1);
+    // A tenth rounded down left 904.5 gwei of each, which unbond and
+    // undelegate take whole although it is not a whole gwei (spec 15 §5):
+    // nothing stays bonded, and the delegation leaves the lists once its
+    // stake is withdrawn.
+    assert_eq!(r.stake % GWEI, GWEI / 2);
+    let unbond = action(&keys[4], 1, 0, &StakingAction::Unbond { amount: r.stake });
+    let undelegate = action(
+        &delegator,
+        1,
+        0,
+        &StakingAction::Undelegate {
+            validator: address(&keys[4]),
+            amount: delegated * 9 / 10,
+        },
+    );
+    let hashes = [
+        sim.submit(0, &unbond).unwrap(),
+        sim.submit(0, &undelegate).unwrap(),
+    ];
+    assert!(
+        sim.run_until(40 * SLOT_MS, |s| hashes
+            .iter()
+            .all(|h| s.nodes[0].receipt(h).unwrap().is_some()))
+            .unwrap()
+    );
+    let after = record_of(&mut sim.nodes[0], &keys[4]);
+    assert_eq!((after.stake, after.unbonding), (0, r.stake));
+    assert_eq!(after.delegated, 0);
+    let r = sim.nodes[0]
+        .query(query::DELEGATIONS, &address(&delegator))
+        .unwrap();
+    let d = &Seq::<orange_abi::staking::DelegationEntry>::from_bytes(&r.body)
+        .unwrap()
+        .0[0]
+        .delegation;
+    assert_eq!((d.stake, d.unbonding), (0, delegated * 9 / 10));
 }
 
 /// Waits until every live node in `nodes` has adopted a key set with id `id`.
@@ -2380,6 +2419,134 @@ fn a_repeated_invalid_partial_costs_its_pairing_once() {
     // §4.3); a copy after it pays none of them.
     let (first, second, third) = (cost(), cost(), cost());
     assert!(first >= second + 4 * 100_000, "{first} {second}");
+    assert_eq!(second, third);
+    assert_eq!(evidence_count(&mut sim.nodes[0]), 0);
+}
+
+#[test]
+fn a_finalize_vote_padded_with_partials_costs_no_state_reads_for_them() {
+    // Four validators with key set 0 active. Validator 1 sends a finalize vote with its
+    // four partials, then the same vote with thousands more partials repeating its own
+    // shares: they are dropped before any state is read for them (spec 08 §6a).
+    let keys = keys(4);
+    let kernel = kernel_module();
+    let genesis = genesis(&keys, &[0, 1, 2, 3], &[STAKE; 4], &staking(24, 4));
+    let mut sim = Sim::new(kernel, &genesis, &keys, 0, &at(10_000), 20).unwrap();
+    let done = sim
+        .run_until(80 * SLOT_MS, |s| adopted(s, &[0, 1, 2, 3], 0))
+        .unwrap();
+    assert!(done, "{:?}", sim.finalized_heights().unwrap());
+    let node = &mut sim.nodes[0];
+    let state = node.simplex_state().unwrap();
+    let view = state.view + 1_000_000;
+    assert_eq!(view_epoch(view), view_epoch(state.view));
+    let hash = [0x55; 32];
+    let message = certificate_message_v2(CHAIN_ID, 0, state.tip_height + 1, &hash);
+    let partials = partials_of(node, &keys[1], 0, &message);
+    assert_eq!(partials.len(), 4);
+    let vote = |partials: Vec<PartialShare>| ConsensusMessage::FinalizeShare {
+        view,
+        hash,
+        signature: signed(&keys[1], KIND_FINALIZE, view, hash),
+        partials: Seq(partials),
+    };
+    let honest = vote(partials.clone());
+    let padded = vote(partials.iter().cycle().take(4_000).cloned().collect());
+    let mut cost = |m: &ConsensusMessage| {
+        let before = driver_gas(node);
+        node.deliver(validator_id(&keys[1]), TOPIC, m.to_bytes())
+            .unwrap();
+        driver_gas(node) - before
+    };
+    cost(&honest);
+    let (honest, padded) = (cost(&honest), cost(&padded));
+    // What the padding adds is its decoding, about 1 250 gas a partial, not a key set's
+    // record read and decoded per partial, which made it about 45 000.
+    assert!(padded < honest + 4_000 * 2_500, "{honest} {padded}");
+}
+
+#[test]
+fn partials_relayed_by_another_peer_do_not_keep_out_the_voters_own() {
+    // Four validators with key set 0 active. Validator 2 relays validator 1's finalize
+    // vote ahead of it, with partials that do not verify in place of validator 1's; the
+    // vote's signature does not cover them (spec 08 §6a).
+    let keys = keys(4);
+    let kernel = kernel_module();
+    let genesis = genesis(&keys, &[0, 1, 2, 3], &[STAKE; 4], &staking(24, 4));
+    let mut sim = Sim::new(kernel, &genesis, &keys, 0, &at(10_000), 20).unwrap();
+    let done = sim
+        .run_until(80 * SLOT_MS, |s| adopted(s, &[0, 1, 2, 3], 0))
+        .unwrap();
+    assert!(done, "{:?}", sim.finalized_heights().unwrap());
+    let node = &mut sim.nodes[0];
+    let state = node.simplex_state().unwrap();
+    let view = state.view + 1_000_000;
+    assert_eq!(view_epoch(view), view_epoch(state.view));
+    let hash = [0x55; 32];
+    let height = state.tip_height + 1;
+    let genuine = partials_of(
+        node,
+        &keys[1],
+        0,
+        &certificate_message_v2(CHAIN_ID, 0, height, &hash),
+    );
+    let garbage = partials_of(
+        node,
+        &keys[1],
+        0,
+        &certificate_message_v2(CHAIN_ID, 0, height, &[0x77; 32]),
+    );
+    assert_eq!(genuine.len(), 4);
+    let vote = |partials: &[PartialShare]| ConsensusMessage::FinalizeShare {
+        view,
+        hash,
+        signature: signed(&keys[1], KIND_FINALIZE, view, hash),
+        partials: Seq(partials.to_vec()),
+    };
+    node.deliver(validator_id(&keys[2]), TOPIC, vote(&garbage).to_bytes())
+        .unwrap();
+    node.deliver(validator_id(&keys[1]), TOPIC, vote(&genuine).to_bytes())
+        .unwrap();
+    // The partials kept for the vote are validator 1's own.
+    let key = [b"part/".as_slice(), &view.to_le_bytes(), &hash].concat();
+    let kept = Seq::<PartialShare>::from_bytes(&node.persisted()[&key]).unwrap();
+    assert_eq!(kept.0, genuine);
+}
+
+#[test]
+fn a_repeated_rotation_share_with_many_invalid_partials_costs_one_pairing() {
+    // Four validators with key set 0 active. Validator 1 sends a rotation share to a key
+    // the chain did not adopt, so its partials look like evidence (spec 15 §6.6), with
+    // many partials of its own shares that do not verify.
+    let keys = keys(4);
+    let kernel = kernel_module();
+    let genesis = genesis(&keys, &[0, 1, 2, 3], &[STAKE; 4], &staking(24, 4));
+    let mut sim = Sim::new(kernel, &genesis, &keys, 0, &at(10_000), 20).unwrap();
+    let done = sim
+        .run_until(80 * SLOT_MS, |s| adopted(s, &[0, 1, 2, 3], 0))
+        .unwrap();
+    assert!(done, "{:?}", sim.finalized_heights().unwrap());
+    let node = &mut sim.nodes[0];
+    let wrong = key_set(node, 0).unwrap().public_shares.0[0].clone();
+    let elsewhere = certificate_message_v2(CHAIN_ID, 0, 1, &[0x77; 32]);
+    let partials = partials_of(node, &keys[1], 0, &elsewhere);
+    let share = orange_abi::rotation::RotationShare {
+        to: 0,
+        key: wrong,
+        partials: Seq(partials.iter().cycle().take(16).cloned().collect()),
+    };
+    let m = envelope_of(&keys[1], 0, envelope::ROTATION_SHARE, share.to_bytes());
+    let mut cost = || {
+        let before = driver_gas(node);
+        node.deliver(validator_id(&keys[1]), TOPIC, m.to_bytes())
+            .unwrap();
+        driver_gas(node) - before
+    };
+    // The first copy pays one pairing (100 000 gas, spec 05 §4.3), for its first
+    // partial; a copy after it pays none.
+    let (first, second, third) = (cost(), cost(), cost());
+    assert!(first >= second + 100_000, "{first} {second}");
+    assert!(first < second + 2 * 100_000, "{first} {second}");
     assert_eq!(second, third);
     assert_eq!(evidence_count(&mut sim.nodes[0]), 0);
 }
