@@ -1825,12 +1825,6 @@ impl Node {
             .map(|trie| trie.prove(key))
     }
 
-    /// Log lines emitted by the kernel.
-    #[must_use]
-    pub fn logs(&self) -> &[(u32, Vec<u8>)] {
-        self.exec.logs()
-    }
-
     /// A raw value of the kernel's storage, by the key the kernel uses, for
     /// tooling and tests that check the kernel's state layout.
     #[must_use]

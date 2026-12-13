@@ -159,7 +159,6 @@ fn genesis_state_and_queries() {
     );
     assert!(node.persisted_driver_state.is_some());
     assert!(node.mempool().is_empty());
-    assert!(node.logs().is_empty());
     assert!(node.take_outbound().is_empty());
     assert_eq!(
         node.validator_id(),
