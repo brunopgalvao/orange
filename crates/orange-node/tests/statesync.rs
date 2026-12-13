@@ -889,6 +889,40 @@ fn a_peer_that_never_ends_a_slice_is_banned_once_it_outgrows_the_snapshot() {
     assert_eq!(banned(&sync.take_events()), vec![(peer(0), OVERFULL)]);
 }
 
+/// A snapshot is the same whatever entry count a peer offers it with, as no
+/// certificate covers the count: its slices are asked of every peer that
+/// offers it. Before, the first peer's offer, count and all, was the target,
+/// so a peer that offered the snapshot with another count than its servers
+/// was its only source, and by answering its slices `Unavailable` sent the
+/// sync back to discovery, and to itself, without end.
+#[test]
+fn a_peer_that_miscounts_the_snapshot_does_not_keep_it_from_its_servers() {
+    let source = scratch("miscount-source");
+    let genesis = chain();
+    let node = server(&source, &genesis, SMALL);
+    let offer = node.snapshot_server().unwrap().offers()[0];
+    let target = scratch("miscount-target");
+    let (_, mut sync) = joiner(&target, &genesis);
+    let miscount: Behaviour = Box::new(|r, answer| {
+        Some(match (r, SyncResponse::from_bytes(&answer).unwrap()) {
+            (SyncRequest::Slice { .. }, _) => SyncResponse::Unavailable.to_bytes(),
+            (_, SyncResponse::Offers(mut offers)) => {
+                for o in &mut offers {
+                    o.entries += 1;
+                }
+                SyncResponse::Offers(offers).to_bytes()
+            }
+            _ => answer,
+        })
+    });
+    let mut peers = [miscount, honest()];
+    drive(&mut sync, &node, &mut peers, 0, 3_000, &all(2));
+    let snapshot = sync.done().unwrap_or_else(|| panic!("{:?}", sync.failed()));
+    assert_eq!(snapshot.header.state_root, offer.state_root);
+    assert_eq!(snapshot.header.entries, offer.entries);
+    assert_eq!(banned(&sync.take_events()), vec![]);
+}
+
 #[test]
 fn a_restarted_sync_keeps_the_slices_it_verified() {
     let source = scratch("resume-source");

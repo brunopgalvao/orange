@@ -103,6 +103,14 @@ pub struct Offer {
     pub entries: u64,
 }
 
+impl Offer {
+    /// Whether `other` offers the same snapshot: the entry count, which no
+    /// certificate covers, is left out.
+    fn same(&self, other: &Offer) -> bool {
+        (self.epoch, self.height, self.state_root) == (other.epoch, other.height, other.state_root)
+    }
+}
+
 /// What a slice of a manifest holds: nothing, one entry, or a subtree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(missing_docs)]
@@ -794,6 +802,8 @@ struct Active {
     root: Option<SortedRoot>,
     last: Option<Hash>,
     count: u64,
+    /// The entry count its peer offered the snapshot with.
+    offered: u64,
     file: BufWriter<Box<dyn Write>>,
     /// Whether a page is asked for and not yet in.
     waiting: bool,
@@ -832,6 +842,11 @@ impl From<io::Error> for Fault {
     fn from(e: io::Error) -> Fault {
         Fault::Local(e.to_string())
     }
+}
+
+/// Whether `offers` holds `target`'s snapshot, of whatever entry count.
+fn offers(offers: &[Offer], target: &Offer) -> bool {
+    offers.iter().any(|o| o.same(target))
 }
 
 /// The key the genesis hash is stored under.
@@ -1058,7 +1073,7 @@ impl StateSync {
             !self
                 .peers
                 .values()
-                .any(|p| !p.banned && p.offers.as_ref().is_some_and(|o| o.contains(&t)))
+                .any(|p| !p.banned && p.offers.as_ref().is_some_and(|o| offers(o, &t)))
         });
         if stranded {
             self.rediscover();
@@ -1106,7 +1121,7 @@ impl StateSync {
             }
             (asked, Ok(SyncResponse::Unavailable)) => {
                 let offers = p.offers.get_or_insert_with(Vec::new);
-                offers.retain(|o| Some(*o) != target);
+                offers.retain(|o| !target.is_some_and(|t| o.same(&t)));
                 self.requeue(peer, asked);
             }
             (asked, Ok(_)) => self.ban(peer, asked, "an answer of another kind than asked"),
@@ -1155,7 +1170,7 @@ impl StateSync {
                 self.peers[*id]
                     .offers
                     .as_ref()
-                    .is_some_and(|o| o.contains(&target))
+                    .is_some_and(|o| offers(o, &target))
                     && !self.peers[*id].banned
             })
             .copied()
@@ -1479,6 +1494,13 @@ impl StateSync {
                     break;
                 }
             };
+            let offered = self.peers[&peer]
+                .offers
+                .iter()
+                .flatten()
+                .find(|o| o.same(&f.offer))
+                .expect("a source offers the target")
+                .entries;
             f.todo.pop_front();
             f.active.insert(
                 slice,
@@ -1487,6 +1509,7 @@ impl StateSync {
                     root: Some(SortedRoot::new(keccak256)),
                     last: None,
                     count: 0,
+                    offered,
                     file,
                     waiting: true,
                     genesis: None,
@@ -1519,13 +1542,14 @@ impl StateSync {
             .expect("slices are answered while fetching");
         let summary = f.slices[slice as usize];
         let depth = f.depth;
-        // The entries the slice may hold: what the verified slices leave of
-        // the count its peer offered the snapshot with.
-        let room = f.offer.entries.saturating_sub(f.done.values().sum());
+        let verified: u64 = f.done.values().sum();
         let active = f
             .active
             .get_mut(&slice)
             .expect("a slice asked for is active");
+        // The entries the slice may hold: what the verified slices leave of
+        // the count its peer offered the snapshot with.
+        let room = active.offered.saturating_sub(verified);
         let ingested = if active.count + entries.len() as u64 > room {
             Err(Fault::Peer(OVERFULL))
         } else {
@@ -1917,11 +1941,12 @@ mod tests {
             depth: 0,
             slices: vec![Summary::Branch { hash: [1; 32] }],
         };
-        let offer = Offer {
-            entries: 2,
-            ..offer()
-        };
-        s.enter_fetch(offer, SnapshotHeader::default(), manifest, BTreeMap::new());
+        s.enter_fetch(
+            offer(),
+            SnapshotHeader::default(),
+            manifest,
+            BTreeMap::new(),
+        );
         let f = s.fetch_mut().unwrap();
         f.todo.clear();
         f.active.insert(
@@ -1931,6 +1956,7 @@ mod tests {
                 root: Some(SortedRoot::new(keccak256)),
                 last: None,
                 count: 0,
+                offered: 2,
                 file: BufWriter::with_capacity(1, Box::new(Full)),
                 waiting: true,
                 genesis: None,
