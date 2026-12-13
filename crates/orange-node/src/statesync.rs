@@ -1444,9 +1444,12 @@ impl StateSync {
     }
 
     /// Fails the sync unless `found` is the genesis hash the local
-    /// `kernel_init` stored.
+    /// `kernel_init` stored. The manifest and the slices go with it, so that
+    /// a sync started again checks the genesis slice again.
     fn check_genesis(&mut self, found: Option<&Vec<u8>>) {
         if found != self.config.genesis_hash.as_ref() {
+            let _ = fs::remove_file(self.config.dir.join("manifest"));
+            let _ = fs::remove_dir_all(self.config.dir.join("parts"));
             self.phase =
                 Phase::Failed("the snapshot is of a chain with another genesis block".to_owned());
         }

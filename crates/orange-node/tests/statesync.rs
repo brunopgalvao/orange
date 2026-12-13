@@ -969,7 +969,7 @@ fn a_snapshot_of_another_genesis_stops_the_sync_after_one_slice() {
     other.params = params.to_bytes();
     let node = server(&source, &other, SMALL);
     let target = scratch("other-genesis-target");
-    let (_, mut sync) = joiner(&target, &chain());
+    let (mut fresh, mut sync) = joiner(&target, &chain());
     let mut peers = [honest()];
     let (_, sent) = drive(&mut sync, &node, &mut peers, 0, 2_000, &all(1));
     assert_eq!(
@@ -979,6 +979,17 @@ fn a_snapshot_of_another_genesis_stops_the_sync_after_one_slice() {
     // Offers, the manifest and the genesis slice's pages only.
     assert!(sent < 10, "{sent}");
     assert!(sync.poll(0, &[peer(0)]).is_empty());
+    // Started again, it stops as soon: the slice and the manifest that
+    // failed went. Before, it resumed past the genesis slice it kept and
+    // fetched the whole state.
+    drop(sync);
+    let mut again = StateSync::new(fresh.sync_config(trust()).unwrap()).unwrap();
+    let (_, sent) = drive(&mut again, &node, &mut peers, 0, 2_000, &all(1));
+    assert_eq!(
+        again.failed(),
+        Some("the snapshot is of a chain with another genesis block")
+    );
+    assert!(sent < 10, "{sent}");
 }
 
 #[test]
