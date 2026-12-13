@@ -485,7 +485,6 @@ pub struct NodeMetrics {
     head_changed: Instant,
     head: u64,
     finalized: u64,
-    logs_seen: usize,
     chain_id: Option<u64>,
     /// Series of each emitted family (by name) per origin, for the
     /// per-origin cardinality limit.
@@ -569,7 +568,6 @@ impl NodeMetrics {
             head_changed: now,
             head: 0,
             finalized: 0,
-            logs_seen: 0,
             chain_id: None,
             emitted_series: BTreeMap::new(),
             store_write_bytes: 0,
@@ -601,14 +599,13 @@ impl NodeMetrics {
         }
     }
 
-    /// Counts the `(level, line)` entries of `logs` past those already
-    /// counted; the node passes the executor's whole log every time.
+    /// Counts the `(level, line)` entries of `logs`; the node passes the
+    /// lines of each call once, drained from the executor.
     pub fn kernel_logs(&mut self, logs: &[(u32, Vec<u8>)]) {
-        for (level, _) in logs.get(self.logs_seen..).unwrap_or_default() {
+        for (level, _) in logs {
             let label = LOG_LEVELS.get(*level as usize).copied().unwrap_or("other");
             self.registry.inc(&KERNEL_LOGS, &[label], 1.0);
         }
-        self.logs_seen = logs.len();
     }
 
     fn drop_emitted(&mut self, reason: &str) {
@@ -905,7 +902,7 @@ mod tests {
         );
         let line = |level: u32| (level, b"line".to_vec());
         m.kernel_logs(&[line(0), line(2)]);
-        m.kernel_logs(&[line(0), line(2), line(9), line(4)]);
+        m.kernel_logs(&[line(9), line(4)]);
         m.kernel_logs(&[]);
         assert_eq!(r(&m, &KERNEL_LOGS, &["error"]), Some(1.0));
         assert_eq!(r(&m, &KERNEL_LOGS, &["info"]), Some(1.0));

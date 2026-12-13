@@ -47,7 +47,7 @@ pub(crate) fn record_call(
         };
         telemetry.emitted(origin, name.as_bytes(), value, kind);
     }
-    telemetry.kernel_logs(exec.logs());
+    telemetry.kernel_logs(&exec.take_logs());
 }
 
 impl Frame {
@@ -221,6 +221,7 @@ mod tests {
         );
         assert_eq!(reg.histogram(&KERNEL_CALL_SECONDS, &["main"]).unwrap().0, 3);
         assert!(exec.metrics().is_empty());
+        assert!(exec.logs().is_empty());
     }
 
     #[test]

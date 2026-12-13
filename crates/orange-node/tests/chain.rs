@@ -159,7 +159,6 @@ fn genesis_state_and_queries() {
     );
     assert!(node.persisted_driver_state.is_some());
     assert!(node.mempool().is_empty());
-    assert!(node.logs().is_empty());
     assert!(node.take_outbound().is_empty());
     assert_eq!(
         node.validator_id(),
@@ -603,7 +602,7 @@ fn effects_injected_by_hand() {
         .apply_effect(Effect::MempoolTake {
             max_bytes: u32::try_from(t2.len()).unwrap(),
             max_gas: 21_000,
-            skip: Seq(vec![h1]),
+            skip: Seq(vec![t1.clone()]),
         })
         .unwrap();
     assert_eq!(
@@ -828,6 +827,50 @@ fn a_small_query_cap_does_not_blind_the_host() {
     assert!(node.block_number().unwrap_err().is_out_of_gas());
     assert!(node.evidence(0).unwrap_err().is_out_of_gas());
     assert_eq!(node.query_gas, 1_000);
+}
+
+/// A step that fails part way sends nothing it queued: the driver's state
+/// and tables for it, which come last, never reached the host, so a
+/// restart could sign otherwise in a view whose vote a peer already held.
+#[test]
+fn a_step_that_fails_sends_nothing_it_queued() {
+    use orange_abi::types::Effect;
+    let alice = Wallet::new(1);
+    let bob = Wallet::new(2);
+    let mut node = node(&alice);
+    node.take_outbound();
+    // What earlier steps queued stays.
+    node.apply_effect(Effect::Broadcast {
+        topic: 99,
+        payload: vec![1],
+    })
+    .unwrap();
+    node.submit(&alice.transfer(0, bob.address, ETHER, 1, 21_000, Some(CHAIN_ID), &[]))
+        .unwrap();
+    // Enough gas for the driver to vote and ask for the block's execution,
+    // not for the execution itself.
+    node.kernel_gas = 450_000;
+    let err = node.tick(1_000 + SLOT_MS).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            NodeError::Kernel {
+                export: "kernel_stf_execute_block",
+                ..
+            }
+        ),
+        "{err}"
+    );
+    let out = node.take_outbound();
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert!(matches!(
+        &out[0],
+        orange_node::Outbound::Broadcast { topic: 99, .. }
+    ));
+    // With the gas back, the node goes on.
+    node.kernel_gas = orange_node::node::KERNEL_GAS;
+    node.tick(1_000 + 2 * SLOT_MS).unwrap();
+    assert!(node.block_number().unwrap() >= 1);
 }
 
 /// A node keeps the latest of its executed blocks, finalized heights and

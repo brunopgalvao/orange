@@ -489,9 +489,9 @@ pub enum Effect {
     MempoolTake {
         max_bytes: u32,
         max_gas: u64,
-        /// Transactions to treat as already taken: carried by a block the
-        /// kernel builds on but has not executed (spec 14 §3).
-        skip: Seq<Hash>,
+        /// Raw transactions to treat as already taken: carried by a block
+        /// the kernel builds on but has not executed (spec 14 §3).
+        skip: Seq<Vec<u8>>,
     },
     MempoolAdmit {
         tx_hash: Hash,
@@ -900,7 +900,7 @@ mod tests {
             Effect::MempoolTake {
                 max_bytes: 1,
                 max_gas: 2,
-                skip: Seq(vec![[3; 32]]),
+                skip: Seq(vec![vec![3]]),
             },
             Effect::MempoolAdmit { tx_hash: [1; 32] },
             Effect::MempoolReject {
