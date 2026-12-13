@@ -574,15 +574,16 @@ impl Mempool {
 
     /// Forgets that a transaction leaving the pool named `authorities`.
     fn unname(&mut self, authorities: &[Address]) {
-        if authorities.is_empty() {
-            return;
-        }
-        // Every authority of a pool transaction is counted.
+        // Every authority of a pool transaction is counted; only the counts
+        // it held are touched, not the whole map.
         for authority in authorities {
-            let count = self.authorities.entry(*authority).or_default();
-            *count = count.saturating_sub(1);
+            if let Some(count) = self.authorities.get_mut(authority) {
+                *count -= 1;
+                if *count == 0 {
+                    self.authorities.remove(authority);
+                }
+            }
         }
-        self.authorities.retain(|_, count| *count > 0);
     }
 
     /// Removes the transaction of `sender` with `nonce`, and the sender's
