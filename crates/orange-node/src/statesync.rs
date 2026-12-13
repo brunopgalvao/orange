@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use orange_abi::chain::keys;
 use orange_abi::codec::{Decode, DecodeError, Decoder, Encode, Encoder, Seq};
 use orange_abi::rotation::{Handoff, keys as rotation_keys};
+use orange_host::storage::{MAX_STORED_KEY_LEN, MAX_VALUE_LEN};
 use orange_store::keychain::MAX_HANDOFFS;
 use orange_store::snapshot::{NOT_REACHED, NOT_TRUSTED, OLDER_KEY_SET, PAST_HORIZON};
 use orange_store::{KeyChain, Snapshot, SnapshotError, SnapshotHeader, Trust};
@@ -732,6 +733,10 @@ const VOTE_UNDER_KEY: &str =
 
 /// A manifest whose certificate the trusted key does not verify.
 const UNTRUSTED: &str = "a snapshot whose certificate the trusted key does not verify";
+
+/// A slice that, with the verified ones, holds more entries than its peer
+/// offered the snapshot with.
+pub const OVERFULL: &str = "a slice of more entries than its snapshot holds";
 
 /// A manifest whose certificate is of a key set the node has not reached
 /// yet: it asks for the handoffs into it (spec 22 §7.4, step 2).
@@ -1514,11 +1519,19 @@ impl StateSync {
             .expect("slices are answered while fetching");
         let summary = f.slices[slice as usize];
         let depth = f.depth;
+        // The entries the slice may hold: what the verified slices leave of
+        // the count its peer offered the snapshot with.
+        let room = f.offer.entries.saturating_sub(f.done.values().sum());
         let active = f
             .active
             .get_mut(&slice)
             .expect("a slice asked for is active");
-        match Self::ingest(active, &parts, slice, depth, &summary, entries, more) {
+        let ingested = if active.count + entries.len() as u64 > room {
+            Err(Fault::Peer(OVERFULL))
+        } else {
+            Self::ingest(active, &parts, slice, depth, &summary, entries, more)
+        };
+        match ingested {
             Ok(None) => active.waiting = false,
             Ok(Some(count)) => {
                 let active = f.active.remove(&slice).expect("active");
@@ -1563,6 +1576,9 @@ impl StateSync {
         for Entry { key, value } in entries {
             if !orange_host::storage::committed(key) {
                 return Err(Fault::Peer("a node-local entry"));
+            }
+            if key.len() > MAX_STORED_KEY_LEN || value.len() > MAX_VALUE_LEN {
+                return Err(Fault::Peer("an entry longer than the state holds"));
             }
             let path = keccak256(key);
             if slice_of(&path, depth) != slice {
@@ -1901,12 +1917,11 @@ mod tests {
             depth: 0,
             slices: vec![Summary::Branch { hash: [1; 32] }],
         };
-        s.enter_fetch(
-            offer(),
-            SnapshotHeader::default(),
-            manifest,
-            BTreeMap::new(),
-        );
+        let offer = Offer {
+            entries: 2,
+            ..offer()
+        };
+        s.enter_fetch(offer, SnapshotHeader::default(), manifest, BTreeMap::new());
         let f = s.fetch_mut().unwrap();
         f.todo.clear();
         f.active.insert(

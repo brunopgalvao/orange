@@ -13,9 +13,10 @@ use orange_abi::chain::{UpgradeParams, keys as ckeys};
 use orange_abi::types::Genesis;
 use orange_abi::{Decode, Encode};
 use orange_host::hash::keccak256;
+use orange_host::storage::MAX_VALUE_LEN;
 use orange_node::statesync::{
-    Entry, MAX_DEPTH, Manifest, Offer, ServeLimits, SnapshotServer, StateSync, Summary, SyncEvent,
-    SyncRequest, SyncResponse, answer_unserved, combine, depth_for, finish, slice_of,
+    Entry, MAX_DEPTH, Manifest, OVERFULL, Offer, ServeLimits, SnapshotServer, StateSync, Summary,
+    SyncEvent, SyncRequest, SyncResponse, answer_unserved, combine, depth_for, finish, slice_of,
 };
 use orange_node::{Node, NodeConfig, NodeError, Sim, StoreConfig};
 use orange_scratch::Scratch;
@@ -655,6 +656,11 @@ fn lying_peers_are_banned_and_the_sync_completes_from_honest_ones() {
             page_lie(|entries, _| entries[0].value.push(1)),
             "a slice that does not hash to its summary",
         ),
+        (
+            "a value longer than a value can be",
+            page_lie(|entries, _| entries[0].value = vec![0; MAX_VALUE_LEN + 1]),
+            "an entry longer than the state holds",
+        ),
     ];
     for (name, liar, reason) in cases {
         let target = scratch(&format!("liars-{}", name.replace(' ', "-")));
@@ -823,6 +829,64 @@ fn servers_that_split_a_snapshot_differently_serve_each_others_manifests() {
         assert_eq!(snapshot.header.state_root, offer.state_root);
         assert!(banned(&sync.take_events()).is_empty());
     }
+}
+
+/// A slice holds no more entries than the snapshot: one whose entries, with
+/// those of the slices verified, outnumber the count its peer offered is bad
+/// data. Before, a peer could answer every page of a slice with fresh
+/// entries of the slice in path order and `more` true, and the joining node
+/// wrote them all until its disk filled and the sync failed, banning nobody.
+#[test]
+fn a_peer_that_never_ends_a_slice_is_banned_once_it_outgrows_the_snapshot() {
+    let source = scratch("endless-source");
+    let genesis = chain();
+    let node = server(&source, &genesis, SMALL);
+    let offer = node.snapshot_server().unwrap().offers()[0];
+    let target = scratch("endless-target");
+    let (_, mut sync) = joiner(&target, &genesis);
+    // Keys in path order, more than the slices of the snapshot hold.
+    let mut keys: Vec<(orange_trie::Hash, Vec<u8>)> = (0u32..100_000)
+        .map(|i| format!("endless/{i}").into_bytes())
+        .map(|key| (keccak256(&key), key))
+        .collect();
+    keys.sort();
+    let pages = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let asked = pages.clone();
+    let endless: Behaviour = Box::new(move |r, answer| {
+        let SyncRequest::Slice {
+            depth,
+            slice,
+            after,
+            ..
+        } = *r
+        else {
+            return Some(answer);
+        };
+        asked.set(asked.get() + 1);
+        let entries = keys
+            .iter()
+            .filter(|(path, _)| slice_of(path, depth) == slice && after.is_none_or(|a| *path > a))
+            .take(4)
+            .map(|(_, key)| Entry {
+                key: key.clone(),
+                value: vec![1],
+            })
+            .collect();
+        Some(
+            SyncResponse::Slice {
+                entries,
+                more: true,
+            }
+            .to_bytes(),
+        )
+    });
+    let mut peers = [endless, honest()];
+    drive(&mut sync, &node, &mut peers, 0, 3_000, &all(2));
+    let snapshot = sync.done().unwrap_or_else(|| panic!("{:?}", sync.failed()));
+    assert_eq!(snapshot.header.state_root, offer.state_root);
+    // Pages of four entries, until the slice outnumbers the snapshot.
+    assert!(pages.get() <= offer.entries / 4 + 1, "{}", pages.get());
+    assert_eq!(banned(&sync.take_events()), vec![(peer(0), OVERFULL)]);
 }
 
 #[test]
