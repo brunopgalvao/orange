@@ -6,7 +6,9 @@
 #   ORANGE_IMAGE=orange:<release> docker compose -f compose.node.yml up -d
 #
 # /etc/orange (node.env, genesis.json, kernel.elf, keys/) is mounted read-only
-# and /var/lib/orange is the data directory, owned by ORANGE_UID. Host
+# and /var/lib/orange is the data directory. Set ORANGE_UID and ORANGE_GID to
+# the host's orange user (`id -u orange`, `id -g orange`), who owns the key
+# and the data directory: no other user can read the key. Host
 # networking: the node binds the addresses node.env names (p2p public, RPC
 # private) exactly as on bare metal, and the firewall notes of README.md
 # apply unchanged.

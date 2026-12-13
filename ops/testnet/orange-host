@@ -8,8 +8,8 @@
 #
 #   env                     the configuration it resolved
 #   args                    the `orange node` command line `run` would exec
-#   check-config            files present, key modes, the genesis hash the
-#                           kernel computes is ORANGE_GENESIS_HASH
+#   check-config            files present, key modes and owner, the genesis
+#                           hash the kernel computes is ORANGE_GENESIS_HASH
 #   run                     exec the node in the foreground (systemd, container)
 #   start | stop | restart  through systemd, or as a background process
 #   status                  running or not, and the node's /status
@@ -58,7 +58,9 @@
 #
 # Environment: ORANGE_ROOT (default empty), ORANGE_SERVICE (systemd | process;
 # default systemd when systemctl exists), ORANGE_BIN (default
-# $ORANGE_ROOT/opt/orange/bin/orange), ORANGE_ENV (default /etc/orange/node.env).
+# $ORANGE_ROOT/opt/orange/bin/orange), ORANGE_ENV (default /etc/orange/node.env),
+# ORANGE_USER (the user the node runs as, who must own the key: default orange
+# under systemd, as orange-node.service runs it, else the user running this).
 set -euo pipefail
 
 ROOT=${ORANGE_ROOT:-}
@@ -255,6 +257,13 @@ check_config() {
         local mode
         mode=$(stat -c %a "$key" 2>/dev/null || stat -f %Lp "$key")
         [ "$mode" = 600 ] || [ "$mode" = 400 ] || die "$key: mode $mode, must be 600 or 400"
+        # With mode 600 only the owner reads it, and the node reads it as its
+        # service user, while check-config may run as root.
+        local user=${ORANGE_USER:-} uid owner
+        [ -n "$user" ] || [ "$ORANGE_SERVICE" != systemd ] || user=orange
+        uid=$(id -u ${user:+"$user"}) || die "no user $user to run the node as"
+        owner=$(stat -c %u "$key" 2>/dev/null || stat -f %u "$key")
+        [ "$owner" = "$uid" ] || die "$key: owned by uid $owner, not by ${user:-uid $uid}, the user the node runs as"
     fi
     local hash
     hash=$("$ORANGE_BIN" genesis hash --genesis "$ETC/genesis.json" --kernel "$ETC/kernel.elf")

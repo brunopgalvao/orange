@@ -91,7 +91,7 @@ Disk grows with state and with the snapshots a serving node keeps (two epochs' w
 /opt/orange/bin/orange-host                       the host script
 /etc/orange/node.env                            the node's configuration (orange-ops renders it)
 /etc/orange/genesis.json, kernel.elf            the published genesis and genesis kernel
-/etc/orange/keys/validator.key | node.key       mode 0600, owner root, group orange
+/etc/orange/keys/validator.key | node.key       mode 0600, owner orange, which the node runs as
 /var/lib/orange/                                the data directory (orange user, 0700):
     driver.state, persist.log                 the driver's state: never two copies of it alive
     chain.redb                                the chain store (spec 22)
@@ -136,9 +136,9 @@ cd ops/testnet
 ./orange-ops --inventory inv wait-healthy 600
 ```
 
-`install` creates the `orange` user and directories, installs `orange-node.service`, `orange-host` and the binary (as `orange-<hash>`, the previous one kept). `configure` pushes the genesis, the kernel, the rendered `node.env` and each host's key from `key=`, then runs `orange-host check-config` there: files present, key mode 0600, and the genesis hash the kernel computes on that host equal to the published one. The systemd unit runs `check-config` before every start as well.
+`install` creates the `orange` user and directories, installs `orange-node.service`, `orange-host` and the binary (as `orange-<hash>`, the previous one kept). `configure` pushes the genesis, the kernel, the rendered `node.env` and each host's key from `key=`, then runs `orange-host check-config` there: files present, key mode 0600 and owned by the user the node runs as, and the genesis hash the kernel computes on that host equal to the published one. The systemd unit runs `check-config` before every start as well.
 
-The container instead of systemd: build or load the image (`docker build -f ops/Dockerfile -t orange:<release> .`), install `orange-host` and `/etc/orange` as above, and run `ORANGE_IMAGE=orange:<release> docker compose -f compose.node.yml up -d` on the host. It runs the same `orange-host run` with host networking, `/etc/orange` read-only and `/var/lib/orange` as the data directory.
+The container instead of systemd: build or load the image (`docker build -f ops/Dockerfile -t orange:<release> .`), install `orange-host` and `/etc/orange` as above, and run `ORANGE_IMAGE=orange:<release> docker compose -f compose.node.yml up -d` on the host. It runs the same `orange-host run` with host networking, `/etc/orange` read-only and `/var/lib/orange` as the data directory, as the host's `orange` user: set `ORANGE_UID=$(id -u orange) ORANGE_GID=$(id -g orange)`, since only that user can read the key.
 
 `orange-ops` is plain shell over ssh (`ORANGE_OPS_SSH`, `ORANGE_OPS_SCP`, `ORANGE_OPS_SUDO` change how). All host-side logic is in `orange-host`, so an Ansible playbook only has to copy the same files and call `orange-host`; `orange-ops ansible-inventory` prints the inventory in Ansible's format.
 
