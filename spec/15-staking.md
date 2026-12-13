@@ -69,11 +69,11 @@ A transaction to the staking address *can run* in the block at height `h` (for a
 |---|---|
 | `register(key)` | the key is valid; the sender is not jailed; a registered sender sends no value; a sender not yet registered sends a value of at least `max(min_stake, 1 gwei)` that is a multiple of 1 gwei, and needs fewer than 256 registered validators |
 | `bond()` | the sender is registered and not jailed; the value is non-zero and a multiple of 1 gwei |
-| `unbond(amount)` | no value; the sender is registered; `amount` is non-zero, a multiple of 1 gwei and at most its stake |
+| `unbond(amount)` | no value; the sender is registered; `amount` is non-zero, at most its stake, and a multiple of 1 gwei unless it is the whole stake, which after a slash need not be one (§5) |
 | `withdraw()` | no value; the sender is registered with unbonding stake and `epoch(h) ≥ release_epoch`, or holds a delegation (§10.1) with unbonding stake and `epoch(h) ≥` its release epoch |
 | `report(evidence)` | no value; the gas limit is at least the transaction's intrinsic gas (with the EIP-7623 floor) plus `REPORT_GAS = 150 000`; `evidence` decodes as `ThresholdEvidence`, its offence is not on record, and it shows an offence in the block at `h` (§5.1). Any sender may report, registered or not |
 | `delegate(validator)` | `validator` is the account of a registered validator that is not jailed and is not the sender; the value is non-zero and a multiple of 1 gwei; for the sender's first delegation behind it, the validator has fewer than `MAX_DELEGATORS = 64` delegators and the sender fewer than `MAX_DELEGATIONS = 16` delegations (§10.1) |
-| `undelegate(validator, amount)` | no value; `validator` is the account of a registered validator the sender has a delegation behind; `amount` is non-zero, a multiple of 1 gwei and at most the delegation's stake |
+| `undelegate(validator, amount)` | no value; `validator` is the account of a registered validator the sender has a delegation behind; `amount` is non-zero, at most the delegation's stake, and a multiple of 1 gwei unless it is the whole stake, which after a slash need not be one (§5) |
 
 Admission (`kernel_stf_validate_tx`, and selection in `kernel_stf_build_block`) rejects one that cannot run with reason 13 (`STAKING_ACTION`), after the checks every transaction gets and before the checks against the sender's account. Execution of one that cannot run changes nothing, like any transaction that should not have been included.
 
@@ -114,7 +114,7 @@ The set is stored as the set of epoch `e + 1` and becomes `meta/validators`, the
 Recording a new equivocation offence (08 §9) is the slashing hook. In the same state transition, the offender, the validator its record's index names in the set of the epoch of its view, is slashed unless it is already jailed:
 
 - `SLASH_BPS = 1000`: a tenth of its bonded stake and a tenth of its unbonding stake, and a tenth of the bonded and of the unbonding stake of every delegation behind it (§10.1), each rounded down, are burned: they move from the staking address's balance to the zero address, where nobody can spend them, and the validator's `delegated` shrinks by what its delegations lost;
-- it is jailed: it is never selected again (§4), cannot bond or register, and is never slashed again. It can still unbond and withdraw what remains.
+- it is jailed: it is never selected again (§4), cannot bond or register, and is never slashed again. It can still unbond and withdraw what remains, and its delegators undelegate and withdraw theirs: a tenth rounded down leaves stake that need not be a whole gwei, so unbonding and undelegating take the whole stake whatever it is (§3.3), and nothing stays bonded, nor any delegation's place in the lists, for good.
 
 An offender whose record was pruned (§3.5) holds nothing to burn; its record is created again, jailed, empty and outside the registration order, with its address entry, so it can never register again.
 

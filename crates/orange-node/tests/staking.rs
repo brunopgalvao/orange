@@ -855,9 +855,12 @@ fn an_equivocator_is_slashed_once_and_excluded() {
     );
     let byzantine = validator_id(&keys[4]);
     // Validator 1's account delegates behind the offender-to-be (spec 15
-    // §10.1): a delegation's stake is slashed with the validator's own.
+    // §10.1): a delegation's stake is slashed with the validator's own. The
+    // offender-to-be bonds 5 gwei more, so that both are an odd number of
+    // gwei, whose tenth is not a whole gwei.
     let delegator = keys[1].clone();
-    let delegated = 1_000 * GWEI;
+    let delegated = 1_005 * GWEI;
+    let own = (u128::from(STAKE) + 5) * GWEI;
     let delegation = action(
         &delegator,
         0,
@@ -867,14 +870,17 @@ fn an_equivocator_is_slashed_once_and_excluded() {
         },
     );
     let hash = sim.submit(0, &delegation).unwrap();
+    let bond = sim
+        .submit(0, &action(&keys[4], 0, 5 * GWEI, &StakingAction::Bond))
+        .unwrap();
     assert!(
-        sim.run_until(40 * SLOT_MS, |s| s.nodes[0]
-            .receipt(&hash)
-            .unwrap()
-            .is_some())
+        sim.run_until(40 * SLOT_MS, |s| [hash, bond]
+            .iter()
+            .all(|h| s.nodes[0].receipt(h).unwrap().is_some()))
             .unwrap()
     );
     assert_eq!(record_of(&mut sim.nodes[0], &keys[4]).delegated, delegated);
+    assert_eq!(record_of(&mut sim.nodes[0], &keys[4]).stake, own);
     let ahead = sim.nodes[0].simplex_state().unwrap().view + 40;
     // Three offences: two block votes in each of two views, and two finalize votes.
     let offend = |sim: &mut Sim, (kind, view, hashes): (u8, u64, [[u8; 32]; 2])| {
@@ -926,7 +932,7 @@ fn an_equivocator_is_slashed_once_and_excluded() {
     // it, and the validator jailed.
     let r = record_of(&mut sim.nodes[1], &keys[4]);
     assert!(r.jailed);
-    assert_eq!(r.stake, u128::from(STAKE) * GWEI * 9 / 10);
+    assert_eq!(r.stake, own * 9 / 10);
     assert_eq!(r.delegated, delegated * 9 / 10);
     let delegations = {
         let r = sim.nodes[1]
@@ -943,12 +949,9 @@ fn an_equivocator_is_slashed_once_and_excluded() {
     let pool = status(&mut sim.nodes[1]).pool;
     assert_eq!(
         balance(&mut sim.nodes[1], STAKING_ADDRESS),
-        u128::from(STAKE) * GWEI * 49 / 10 + delegated * 9 / 10 + pool
+        u128::from(STAKE) * GWEI * 4 + own * 9 / 10 + delegated * 9 / 10 + pool
     );
-    assert!(
-        balance(&mut sim.nodes[1], [0; 20])
-            >= zero_before + u128::from(STAKE) * GWEI / 10 + delegated / 10
-    );
+    assert!(balance(&mut sim.nodes[1], [0; 20]) >= zero_before + own / 10 + delegated / 10);
     // Still in epoch 0, whose end pays the pool out: everyone's balance now.
     assert!(sim.nodes[1].block_number().unwrap() < 16);
     assert!(pool > 0);
@@ -957,14 +960,14 @@ fn an_equivocator_is_slashed_once_and_excluded() {
         .map(|k| balance(&mut sim.nodes[1], address(k)))
         .collect();
     // A jailed validator can no longer bond or re-register, and the next set leaves it out.
-    let rebond = action(&keys[4], 0, GWEI, &StakingAction::Bond);
+    let rebond = action(&keys[4], 1, GWEI, &StakingAction::Bond);
     assert_eq!(
         sim.submit(0, &rebond),
         Err(SubmitError::Rejected(reason::STAKING_ACTION))
     );
     let reregister = action(
         &keys[4],
-        0,
+        1,
         0,
         &StakingAction::Register {
             dkg_key: encryption_key(&keys[4]).to_vec(),
@@ -1016,6 +1019,42 @@ fn an_equivocator_is_slashed_once_and_excluded() {
             .unwrap()
     );
     assert_eq!(sim.nodes[0].evidence(0).unwrap().len(), 1);
+    // A tenth rounded down left 904.5 gwei of each, which unbond and
+    // undelegate take whole although it is not a whole gwei (spec 15 §5):
+    // nothing stays bonded, and the delegation leaves the lists once its
+    // stake is withdrawn.
+    assert_eq!(r.stake % GWEI, GWEI / 2);
+    let unbond = action(&keys[4], 1, 0, &StakingAction::Unbond { amount: r.stake });
+    let undelegate = action(
+        &delegator,
+        1,
+        0,
+        &StakingAction::Undelegate {
+            validator: address(&keys[4]),
+            amount: delegated * 9 / 10,
+        },
+    );
+    let hashes = [
+        sim.submit(0, &unbond).unwrap(),
+        sim.submit(0, &undelegate).unwrap(),
+    ];
+    assert!(
+        sim.run_until(40 * SLOT_MS, |s| hashes
+            .iter()
+            .all(|h| s.nodes[0].receipt(h).unwrap().is_some()))
+            .unwrap()
+    );
+    let after = record_of(&mut sim.nodes[0], &keys[4]);
+    assert_eq!((after.stake, after.unbonding), (0, r.stake));
+    assert_eq!(after.delegated, 0);
+    let r = sim.nodes[0]
+        .query(query::DELEGATIONS, &address(&delegator))
+        .unwrap();
+    let d = &Seq::<orange_abi::staking::DelegationEntry>::from_bytes(&r.body)
+        .unwrap()
+        .0[0]
+        .delegation;
+    assert_eq!((d.stake, d.unbonding), (0, delegated * 9 / 10));
 }
 
 /// Waits until every live node in `nodes` has adopted a key set with id `id`.

@@ -489,8 +489,14 @@ fn action_of(s: &Signed, height: u64, charge: bool) -> Option<(StakingAction, Ha
             (!r.jailed && value > 0 && value % GWEI == 0).then_some(id)?
         }
         StakingAction::Unbond { amount } => {
+            // Whole gwei, or the whole stake, which a slash can leave short of
+            // one (spec 15 §5).
             let (id, r) = registered?;
-            (value == 0 && *amount > 0 && amount % GWEI == 0 && *amount <= r.stake).then_some(id)?
+            (value == 0
+                && *amount > 0
+                && (amount % GWEI == 0 || *amount == r.stake)
+                && *amount <= r.stake)
+                .then_some(id)?
         }
         StakingAction::Withdraw => {
             // Released stake of its own, or behind any validator it delegates to.
@@ -527,7 +533,11 @@ fn action_of(s: &Signed, height: u64, charge: bool) -> Option<(StakingAction, Ha
         StakingAction::Undelegate { validator, amount } => {
             let id = id_of(validator)?;
             let d = delegation(&id, &s.from)?;
-            (value == 0 && *amount > 0 && amount % GWEI == 0 && *amount <= d.stake).then_some(id)?
+            (value == 0
+                && *amount > 0
+                && (amount % GWEI == 0 || *amount == d.stake)
+                && *amount <= d.stake)
+                .then_some(id)?
         }
         StakingAction::Report { evidence } => {
             if value != 0 || s.tx.gas_limit < s.tx.min_gas_limit().saturating_add(REPORT_GAS) {
