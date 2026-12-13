@@ -201,8 +201,22 @@ fn replacement_needs_a_ten_percent_bump_on_both_fees() {
     // geth rounds the threshold down: 15 needs 16, not 16.5.
     assert!(tx(1, 0, 16).bumps(&tx(1, 0, 15)));
     assert!(!tx(1, 0, 15).bumps(&tx(1, 0, 15)));
-    // At the top of the range the threshold saturates.
-    assert!(tx(1, 0, u128::MAX).bumps(&tx(1, 0, u128::MAX)));
+    // At the top of the range the threshold saturates, and the fee must
+    // still rise.
+    assert!(tx(1, 0, u128::MAX).bumps(&tx(1, 0, u128::MAX - 1)));
+    assert!(!tx(1, 0, u128::MAX).bumps(&tx(1, 0, u128::MAX)));
+    // Below 10 wei the threshold is the fee itself: equal fees do not
+    // replace, any rise does, on each field.
+    for fee in 0..10 {
+        assert!(!tx(1, 0, fee).bumps(&tx(1, 0, fee)), "{fee}");
+        assert!(tx(1, 0, fee + 1).bumps(&tx(1, 0, fee)), "{fee}");
+        let mut tip_only = tx(1, 0, fee);
+        tip_only.tip_cap += 1;
+        assert!(!tip_only.bumps(&tx(1, 0, fee)), "{fee}");
+        let mut fee_only = tx(1, 0, fee + 1);
+        fee_only.tip_cap = fee;
+        assert!(!fee_only.bumps(&tx(1, 0, fee)), "{fee}");
+    }
 }
 
 #[test]

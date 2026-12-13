@@ -88,7 +88,7 @@ impl Default for PoolLimits {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolError {
     /// The pool holds a transaction with the same sender and nonce, and this
-    /// one does not raise both fee fields by [`PRICE_BUMP`] percent.
+    /// one does not raise both fee fields, by [`PRICE_BUMP`] percent.
     Underpriced,
     /// The pool is at a limit and no transaction the newcomer may evict
     /// can make room, or its sender is at a per-sender limit.
@@ -195,11 +195,16 @@ impl PoolTx {
         self.tip_cap.min(self.fee_cap.saturating_sub(base_fee))
     }
 
-    /// Whether `self` may replace `old`: both fee fields at least
-    /// [`PRICE_BUMP`] percent higher, rounding the threshold down as geth does.
+    /// Whether `self` may replace `old`: both fee fields higher, and at
+    /// least [`PRICE_BUMP`] percent higher, rounding the threshold down as
+    /// geth does. Below 10 wei the threshold rounds down to the fee itself,
+    /// so without the first condition equal fees would replace each other.
     #[must_use]
     pub fn bumps(&self, old: &PoolTx) -> bool {
-        self.fee_cap >= bumped(old.fee_cap) && self.tip_cap >= bumped(old.tip_cap)
+        self.fee_cap > old.fee_cap
+            && self.tip_cap > old.tip_cap
+            && self.fee_cap >= bumped(old.fee_cap)
+            && self.tip_cap >= bumped(old.tip_cap)
     }
 
     /// Whether `self` may evict `old` from a full pool (spec 14 §4): its
