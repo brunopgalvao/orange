@@ -29,7 +29,7 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 BUILD=/tmp/orange-guest-build
 LOCK=$BUILD.lock
 until mkdir -m 0700 "$LOCK" 2>/dev/null; do
-    if [ -e "$LOCK" ] && { [ -L "$LOCK" ] || [ ! -O "$LOCK" ]; }; then
+    if [ -L "$LOCK" ] || { [ -e "$LOCK" ] && [ ! -O "$LOCK" ]; }; then
         echo "$LOCK: not a directory of this user's; remove it" >&2
         exit 1
     fi
