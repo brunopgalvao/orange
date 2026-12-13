@@ -1945,7 +1945,17 @@ fn tip_fetching_messages_are_checked_and_bounded() {
     while leader_of(v) != 0 {
         v += 1;
     }
+    assert_eq!(v, st1.view);
     let leader_id = validator_id(&keys[0]);
+    // A proposal of a view far ahead asks for nothing, so that a leader cannot use one
+    // up to suppress the node's fetches in every view up to it.
+    node.deliver(
+        leader_id,
+        TOPIC,
+        propose(&keys[0], lacking(v + 4_000, [0xAD; 32], st1.tip_height + 2)),
+    )
+    .unwrap();
+    assert!(sends(node, &leader_id).is_empty());
     node.deliver(
         leader_id,
         TOPIC,
