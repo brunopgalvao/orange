@@ -2466,6 +2466,54 @@ fn a_finalize_vote_padded_with_partials_costs_no_state_reads_for_them() {
 }
 
 #[test]
+fn partials_relayed_by_another_peer_do_not_keep_out_the_voters_own() {
+    // Four validators with key set 0 active. Validator 2 relays validator 1's finalize
+    // vote ahead of it, with partials that do not verify in place of validator 1's; the
+    // vote's signature does not cover them (spec 08 §6a).
+    let keys = keys(4);
+    let kernel = kernel_module();
+    let genesis = genesis(&keys, &[0, 1, 2, 3], &[STAKE; 4], &staking(24, 4));
+    let mut sim = Sim::new(kernel, &genesis, &keys, 0, &at(10_000), 20).unwrap();
+    let done = sim
+        .run_until(80 * SLOT_MS, |s| adopted(s, &[0, 1, 2, 3], 0))
+        .unwrap();
+    assert!(done, "{:?}", sim.finalized_heights().unwrap());
+    let node = &mut sim.nodes[0];
+    let state = node.simplex_state().unwrap();
+    let view = state.view + 1_000_000;
+    assert_eq!(view_epoch(view), view_epoch(state.view));
+    let hash = [0x55; 32];
+    let height = state.tip_height + 1;
+    let genuine = partials_of(
+        node,
+        &keys[1],
+        0,
+        &certificate_message_v2(CHAIN_ID, 0, height, &hash),
+    );
+    let garbage = partials_of(
+        node,
+        &keys[1],
+        0,
+        &certificate_message_v2(CHAIN_ID, 0, height, &[0x77; 32]),
+    );
+    assert_eq!(genuine.len(), 4);
+    let vote = |partials: &[PartialShare]| ConsensusMessage::FinalizeShare {
+        view,
+        hash,
+        signature: signed(&keys[1], KIND_FINALIZE, view, hash),
+        partials: Seq(partials.to_vec()),
+    };
+    node.deliver(validator_id(&keys[2]), TOPIC, vote(&garbage).to_bytes())
+        .unwrap();
+    node.deliver(validator_id(&keys[1]), TOPIC, vote(&genuine).to_bytes())
+        .unwrap();
+    // The partials kept for the vote are validator 1's own.
+    let key = [b"part/".as_slice(), &view.to_le_bytes(), &hash].concat();
+    let kept = Seq::<PartialShare>::from_bytes(&node.persisted()[&key]).unwrap();
+    assert_eq!(kept.0, genuine);
+}
+
+#[test]
 fn a_repeated_rotation_share_with_many_invalid_partials_costs_one_pairing() {
     // Four validators with key set 0 active. Validator 1 sends a rotation share to a key
     // the chain did not adopt, so its partials look like evidence (spec 15 §6.6), with

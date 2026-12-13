@@ -1015,6 +1015,11 @@ impl Ctx {
             dkg::VoteKeys::now()
         };
         let proposal = keys.as_ref().and_then(|_| Self::proposal(&hash));
+        // The vote's signature does not cover its partials, so only the
+        // voter's own delivery of them is kept: a peer relaying the vote could
+        // have put garbage in their place, which, kept first, would keep out
+        // the voter's own partials and with them the certificate (spec 08 §6a).
+        let direct = self.peer == Some(voter);
         let mut kept = Vec::new();
         for partial in keys
             .as_ref()
@@ -1029,7 +1034,7 @@ impl Ctx {
                     self.broadcast(&ConsensusMessage::Dkg { envelope });
                 }
             }
-            if keys.as_ref().is_some_and(|k| k.kept(partial.key_set)) {
+            if direct && keys.as_ref().is_some_and(|k| k.kept(partial.key_set)) {
                 kept.push(partial);
             }
         }
