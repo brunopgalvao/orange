@@ -877,6 +877,10 @@ fn nodes_dial_the_genesis_bootnodes() {
     validator_thread.join().unwrap().unwrap();
     observer_thread.join().unwrap();
     assert!(connected, "the validator and the observer never connected");
+    // `orange-host` tells a node that has its state from one whose first
+    // start failed by the driver state, which every running node writes and
+    // a state sync that stops does not.
+    assert!(dir.join("obs/driver.state").exists());
     // The node key options.
     let with = |extra: &[&str]| {
         let mut list = base("127.0.0.1:0", "127.0.0.1:0");

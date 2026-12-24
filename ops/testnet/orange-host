@@ -48,8 +48,10 @@
 #   ORANGE_GENESIS_HASH=0x...           the published hash check-config checks
 #   ORANGE_PUBLIC_RPC=1                 the RPC faces the public: no orange_stop
 #                                       (without it the node gets --rpc-stop)
-#   ORANGE_JOIN=sync                    an empty data directory joins from the
-#                                     peers' snapshots (spec 22 §7.4) ...
+#   ORANGE_JOIN=sync                    a data directory without a chain joins
+#                                     from the peers' snapshots (spec 22
+#                                     §7.4), asking at every start until
+#                                     it has one ...
 #   ORANGE_TRUST_FROM=<rpc,...>         ... trusting the group key these nodes
 #                                     agree on, or ORANGE_TRUST_KEY=0x...
 #   ORANGE_SERVE_SNAPSHOTS=1            serve snapshots to joining nodes (default 1)
@@ -118,7 +120,10 @@ rpc() {
 # The value of "field":"0x..." in JSON on stdin.
 field() { sed -n "s/.*\"$1\":\"\\(0x[0-9a-fA-F]*\\)\".*/\\1/p" | head -n 1; }
 
-chain_exists() { [ -f "$DATA/chain.redb" ]; }
+# Whether a node has run here with its state loaded: its driver state, which
+# it first writes then. A node lays chain.redb out before it asks its peers
+# for a snapshot, so that file is there after a first start that failed too.
+state_loaded() { [ -f "$DATA/driver.state" ]; }
 
 # The `orange node` command line, one word per line.
 node_args() {
@@ -146,8 +151,9 @@ node_args() {
     elif [ -n "${ORANGE_STATE_HISTORY:-}" ]; then
         printf '%s\n' --state-history "$ORANGE_STATE_HISTORY"
     fi
-    # A node with nothing on disk yet joins from its peers' snapshots.
-    if [ "${ORANGE_JOIN:-}" = sync ] && ! chain_exists; then
+    # A node joins from its peers' snapshots, at every start until one of them
+    # loaded a state (the node ignores the flag over a chain it holds).
+    if [ "${ORANGE_JOIN:-}" = sync ] && ! state_loaded; then
         printf '%s\n' --sync-from-peers
         local trust=${ORANGE_TRUST_KEY:-}
         if [ -z "$trust" ] && [ -n "${ORANGE_TRUST_FROM:-}" ]; then

@@ -1,0 +1,141 @@
+//! `ops/testnet/orange-ops` and `orange-host` on hosts that are directories
+//! of this machine, with a stand-in for the `orange` binary: what they do
+//! when a step fails, is run again or finds something it did not leave.
+//! `tools/rehearse-testnet.sh` runs the same scripts over real nodes.
+
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+use orange_scratch::Scratch;
+
+const ORANGE_OPS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ops/testnet/orange-ops");
+
+/// The genesis hash the stand-in binary computes for any genesis.
+const HASH: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
+
+/// A stand-in for `orange`: a node that waits for a signal (a minute at
+/// most, should a test fail to send one), and one answer per command.
+fn stand_in(version: &str) -> String {
+    format!(
+        "#!/bin/sh\n\
+         # {version}\n\
+         case \"$1\" in\n\
+         node) i=0; while [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done ;;\n\
+         genesis) echo {HASH} ;;\n\
+         snapshot) echo 1:0xaa ;;\n\
+         esac\n"
+    )
+}
+
+/// The hosts of an inventory, each a directory under `dir/hosts`.
+struct Hosts {
+    dir: Scratch,
+}
+
+impl Hosts {
+    /// Hosts of `inventory` with the stand-in binary `v1` installed and
+    /// configured.
+    fn new(name: &str, inventory: &str) -> Hosts {
+        let hosts = Hosts {
+            dir: Scratch::dir("testnet-ops", name),
+        };
+        std::fs::write(hosts.dir.join("inventory"), inventory).unwrap();
+        for (file, text) in [("genesis.json", "{}"), ("kernel.elf", "kernel")] {
+            std::fs::create_dir_all(hosts.dir.join("network")).unwrap();
+            std::fs::write(hosts.dir.join("network").join(file), text).unwrap();
+        }
+        hosts.publish(HASH);
+        hosts.install("v1");
+        let (ok, said) = hosts.configure();
+        assert!(ok, "{said}");
+        hosts
+    }
+
+    /// Writes the published genesis hash.
+    fn publish(&self, hash: &str) {
+        std::fs::write(self.dir.join("network/genesis.hash"), hash).unwrap();
+    }
+
+    fn configure(&self) -> (bool, String) {
+        self.ops(&["configure", "--network", &self.path("network")])
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.dir.join(name).to_str().unwrap().to_owned()
+    }
+
+    /// Installs a stand-in binary of its own content for `version`.
+    fn install(&self, version: &str) {
+        let binary = self.path(version);
+        std::fs::write(&binary, stand_in(version)).unwrap();
+        let (ok, said) = self.ops(&["install", "--binary", &binary]);
+        assert!(ok, "{said}");
+    }
+
+    fn host(&self, host: &str) -> PathBuf {
+        self.dir.join("hosts").join(host)
+    }
+
+    /// `orange-ops` over the inventory: whether it succeeded, and what it
+    /// said on stdout and stderr.
+    fn ops(&self, args: &[&str]) -> (bool, String) {
+        let mut command = Command::new(ORANGE_OPS);
+        command
+            .args(["--inventory", &self.path("inventory")])
+            .args(args)
+            .env("ORANGE_OPS_LOCAL", self.dir.join("hosts"))
+            .env("ORANGE_OPS_TIMEOUT", "30");
+        said(&mut command)
+    }
+
+    /// `orange-host` as `orange-ops` runs it on the local host `host`.
+    fn on(&self, host: &str, args: &[&str]) -> (bool, String) {
+        let root = self.host(host);
+        let mut command = Command::new("bash");
+        command
+            .arg(root.join("opt/orange/bin/orange-host"))
+            .args(args)
+            .env("ORANGE_ROOT", &root)
+            .env("ORANGE_SERVICE", "process");
+        said(&mut command)
+    }
+
+    /// The binary `orange` names on `host`, by what it holds.
+    fn runs(&self, host: &str, version: &str) -> bool {
+        std::fs::read_to_string(self.host(host).join("opt/orange/bin/orange")).unwrap()
+            == stand_in(version)
+    }
+}
+
+fn said(command: &mut Command) -> (bool, String) {
+    let out = command.stdin(Stdio::null()).output().unwrap();
+    let text = [out.stdout, out.stderr].concat();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&text).into_owned(),
+    )
+}
+
+/// Until a first start has loaded its state, every start asks the peers for
+/// a snapshot: the chain store alone, which the node lays out before it
+/// asks, does not say that it got one.
+#[test]
+fn a_late_joiner_syncs_until_its_state_is_loaded() {
+    let hosts = Hosts::new(
+        "join",
+        "late rpc local 127.0.0.1:1 127.0.0.1:2 join=sync trust=127.0.0.1:3\n",
+    );
+    let data = hosts.host("late").join("var/lib/orange");
+    let args = || {
+        let (ok, args) = hosts.on("late", &["args"]);
+        assert!(ok, "{args}");
+        args.contains("--sync-from-peers\n--trust-key\n1:0xaa\n")
+    };
+    assert!(args(), "the first start does not sync");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("chain.redb"), "").unwrap();
+    std::fs::write(data.join("persist.log"), "").unwrap();
+    assert!(args(), "a start after a failed sync does not sync again");
+    std::fs::write(data.join("driver.state"), "x").unwrap();
+    assert!(!args(), "a node that holds a chain asks for a snapshot");
+}
