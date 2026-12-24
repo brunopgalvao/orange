@@ -622,3 +622,20 @@ fn a_refusal_drops_everything_its_peer_sent() {
         );
     }
 }
+
+/// An answer the driver took whole, and asked past in the same step, was not
+/// refused, though the host has yet to see its blocks finalized, as while it
+/// holds them for a new kernel (spec 06 §7): what else its peer sent stays.
+#[test]
+fn an_answer_taken_before_the_host_finalizes_it_is_no_refusal() {
+    let mut c = CatchUp::default();
+    let mut out = Vec::new();
+    c.on_request(A, 1, ask(1), 0, &mut out);
+    c.on_response(A, HOST_IDS, answer(1, 2, 6), 1, &mut out);
+    c.on_response(A, HOST_IDS + 2, answer(5, 6, 6), 2, &mut out);
+    let depth = c.depth();
+    handed(c.on_request(A, 2, ask(1), 3, &mut out));
+    assert_eq!(c.on_request(A, 3, ask(3), 3, &mut out), None);
+    c.settle(0);
+    assert_eq!((c.parked(), c.depth()), (1, depth));
+}
