@@ -470,3 +470,36 @@ fn a_transaction_that_ran_later_shows_its_logs_once() {
     assert_eq!(failed["logs"], json!([]));
     assert_eq!(failed["blockHash"], block_hash(&mut rpc, 2));
 }
+
+/// A poll that cannot read a block fails and moves nothing: once the block
+/// can be read, the next poll reports every block since the last one that
+/// succeeded (spec 20 §8.1). The query budget here answers the head's number
+/// and no header.
+#[test]
+fn a_poll_that_fails_moves_nothing() {
+    let alice = Wallet::new(1);
+    let (mut rpc, counter) = deployed(&alice);
+    let logs = ok(&mut rpc, "eth_newFilter", json!([{}]));
+    let blocks = ok(&mut rpc, "eth_newBlockFilter", json!([]));
+    let pending = ok(&mut rpc, "eth_newPendingTransactionFilter", json!([]));
+    let first = send(&mut rpc, &increment(&alice, counter, 1, 2));
+    mine(&mut rpc);
+    let second = send(&mut rpc, &increment(&alice, counter, 2, 2));
+    mine(&mut rpc);
+    let budget = std::mem::replace(&mut rpc.node_mut().query_gas, 15_000);
+    assert_eq!(ok(&mut rpc, "eth_blockNumber", json!([])), "0x3");
+    for id in [&logs, &blocks, &pending] {
+        let (code, message) = err(&mut rpc, "eth_getFilterChanges", json!([id]));
+        assert_eq!(code, -32603, "{message}");
+    }
+    rpc.node_mut().query_gas = budget;
+    let all = ok(&mut rpc, "eth_getLogs", json!([{ "fromBlock": "0x2" }]));
+    assert_eq!(all.as_array().unwrap().len(), 2);
+    assert_eq!(changes(&mut rpc, &logs), all);
+    let hashes = json!([block_hash(&mut rpc, 2), block_hash(&mut rpc, 3)]);
+    assert_eq!(changes(&mut rpc, &blocks), hashes);
+    assert_eq!(changes(&mut rpc, &pending), json!([first, second]));
+    for id in [&logs, &blocks, &pending] {
+        assert_eq!(changes(&mut rpc, id), json!([]));
+    }
+}

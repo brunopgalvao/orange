@@ -14,9 +14,9 @@ The chain store holds, for one chain:
 |---|---|---|
 | the flat state | the stored key (10 §2) | its value, keys under `local/` included |
 | trie nodes | node hash | the 65-byte preimage of spec 10 §4 and a reference count: how many live parents and roots name the node |
-| history | `(key, version)` | what the key held before the span of `version` first wrote it: absent, or the value |
-| writes | `(version, key)` | the keys each version's span wrote, to prune by |
-| versions | version | the header root the version's trie is kept for (for version 0 the genesis header's, 20 §3.4, or the state's own root under a kernel that stores no genesis block; none when the kernel asked for no root in that block, and none for a version loaded from a snapshot), the number of keys its span wrote, and the number of committed entries it holds |
+| history | `(key, version)` | what the key held before the span of `version` first wrote it: absent, or the value; no row for version 0, before which nothing is read |
+| writes | `(version, key)` | the keys each version's span wrote, to prune by; no row for version 0 |
+| versions | version | the header root the version's trie is kept for (for version 0 the genesis header's, 20 §3.4, or the state's own root under a kernel that stores no genesis block; none when the kernel asked for no root in that block, and none for a version loaded from a snapshot), the number of keys its span wrote (0 for version 0, whose span keeps no history), and the number of committed entries it holds |
 | metadata | name | the latest and oldest versions kept, the root of the current trie, the code hash of the kernel that wrote last, the genesis root, the format |
 
 A *version* is a sealed block height: the genesis state is version 0, and each executed block seals its height. The *span* of version `v` is everything written since version `v − 1` was sealed: the block's execution, the finalization and kernel-switch writes before it, and nothing after it. History and tries keep the semantics of spec 20 §5.1: reading as version `v` yields the committed entries as they were when `v` was sealed, and the trie of `v` is the one behind the root of block `v`'s header, which the kernel asked for before its bookkeeping writes (06 §5).

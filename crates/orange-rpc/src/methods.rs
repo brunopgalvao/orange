@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::call::{call_error, call_request, min_gas};
 use crate::filter::{Blocks, Filter};
+use crate::filters::bound;
 pub use crate::hex::{
     data, parse_address, parse_big, parse_hash, parse_hex, parse_quantity, parse_word, quantity,
     quantity_be,
@@ -311,7 +312,8 @@ impl Rpc {
         }
     }
 
-    /// Handles a request body: a single request or a batch. A batch longer
+    /// Handles a request body: a single request or a batch. An empty batch
+    /// gets one error, not in an array (JSON-RPC 2.0 §6). A batch longer
     /// than [`Rpc::max_batch`] gets one error, under the id of its first
     /// request, as geth answers it; once a batch's answers pass
     /// [`Rpc::max_response_bytes`], the requests after are answered
@@ -324,6 +326,10 @@ impl Rpc {
     /// [`Rpc::handle_with`] handles it.
     pub fn handle_body_with(&mut self, body: &str, intercept: Intercept<'_>) -> Value {
         match serde_json::from_str::<Value>(body) {
+            Ok(Value::Array(batch)) if batch.is_empty() => error_response(
+                &Value::Null,
+                &RpcError::with_code(-32600, "empty batch".into()),
+            ),
             Ok(Value::Array(batch)) if batch.len() > self.max_batch => {
                 let id = batch.iter().find_map(|r| r.get("id")).cloned();
                 let error = RpcError::with_code(-32600, "batch too large".into());
@@ -788,14 +794,19 @@ impl Rpc {
     fn narrow(
         &mut self,
         request: &mut CallRequest,
-        at: Option<u64>,
+        at: u64,
         gas: u64,
         bounds: (&mut u64, &mut u64),
     ) -> Result<(), RpcError> {
         let (lo, hi) = bounds;
         self.run_background();
+        // The background work can execute blocks and prune the height.
+        if at < self.node.oldest_state() {
+            let (header, _) = self.header_at(at)?.unwrap_or_default();
+            return Err(self.unavailable(&header.state_root, at));
+        }
         request.gas = gas;
-        if self.execute(request, at)?.status == call_status::SUCCESS {
+        if self.execute(request, Some(at))?.status == call_status::SUCCESS {
             *hi = gas;
         } else {
             *lo = gas;
@@ -805,7 +816,9 @@ impl Rpc {
 
     /// geth's gas estimation: run at the cap (or the requested gas), then
     /// search between what the message used and the cap for the least gas it
-    /// succeeds with, stopping within 1.5% above the answer.
+    /// succeeds with, stopping within 1.5% above the answer. Every run
+    /// reads the state the first one does, whatever the node executes
+    /// between them.
     fn estimate_gas(&mut self, mut request: CallRequest, at: Option<u64>) -> Result<u64, RpcError> {
         let mut hi = match request.gas {
             0 => MAX_TX_GAS,
@@ -813,6 +826,11 @@ impl Rpc {
         };
         request.gas = hi;
         let first = self.run(&request, at)?;
+        // The head can move from here on: name the one that was read.
+        let at = match at {
+            Some(height) => height,
+            None => self.block_number()?,
+        };
         if first.status == call_status::HALT {
             return Err(RpcError::server(format!(
                 "gas required exceeds allowance ({hi})"
@@ -1005,8 +1023,9 @@ impl Rpc {
         Ok(views::block(header, hash, &transactions, size))
     }
 
-    /// The heights a filter covers, within the chain and the range limit.
-    fn filter_heights(&mut self, blocks: &Blocks) -> Result<(u64, u64), RpcError> {
+    /// The heights a filter names: those of a block hash the node knows, or
+    /// of a range that is not reversed.
+    fn check_blocks(&mut self, blocks: &Blocks) -> Result<(u64, u64), RpcError> {
         match blocks {
             Blocks::Hash(hash) => match self.header_by_hash(hash)? {
                 Some(header) => Ok((header.height, header.height)),
@@ -1018,6 +1037,29 @@ impl Rpc {
                 if from > to {
                     return Err(RpcError::invalid_params("invalid block range"));
                 }
+                Ok((from, to))
+            }
+        }
+    }
+
+    /// Checks the blocks a filter for new logs names, as `eth_getLogs`
+    /// does, except that a range ending at a tag that moves with the head
+    /// has no end: it may start above the head.
+    pub(crate) fn check_new_blocks(&mut self, blocks: &Blocks) -> Result<(), RpcError> {
+        if let Blocks::Range(from, to) = blocks
+            && bound(to.as_deref())?.is_none()
+        {
+            return bound(from.as_deref()).map(|_| ());
+        }
+        self.check_blocks(blocks).map(|_| ())
+    }
+
+    /// The heights a filter covers, within the chain and the range limit.
+    fn filter_heights(&mut self, blocks: &Blocks) -> Result<(u64, u64), RpcError> {
+        let (from, to) = self.check_blocks(blocks)?;
+        match blocks {
+            Blocks::Hash(_) => Ok((from, to)),
+            Blocks::Range(..) => {
                 let to = to.min(self.block_number()?);
                 if to.saturating_sub(from) >= self.max_log_range {
                     return Err(RpcError::with_code(

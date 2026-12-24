@@ -71,6 +71,9 @@ pub mod status {
     pub const INVALID: u16 = 1007;
     /// A frame or message past [`super::MAX_MESSAGE`].
     pub const TOO_BIG: u16 = 1009;
+    /// The server cannot go on: a block the socket's subscriptions wait for
+    /// cannot be read.
+    pub const INTERNAL: u16 = 1011;
 }
 
 /// One frame, unmasked.
