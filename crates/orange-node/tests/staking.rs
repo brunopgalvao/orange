@@ -3439,3 +3439,68 @@ fn evidence_takes_a_part_of_the_pool() {
     }
     assert_eq!(pooled_evidence(&node), 16);
 }
+
+/// A finalized block longer than one storage value is in the block log like
+/// any other (spec 22 §5): a node whose tables miss it, all of it or its
+/// finalized head alone, takes it from there, and the log drops all its
+/// pieces with it.
+#[test]
+fn a_long_block_is_logged_in_pieces() {
+    let keys = keys(1);
+    let dir = Scratch::new("node-staking", "long-block");
+    let genesis = genesis(&keys, &[0], &[STAKE], &staking(0, 0));
+    let config = || NodeConfig {
+        key: Some(keys[0].clone()),
+        store: StoreConfig::Disk(dir.to_path_buf()),
+        ..at(10_000)
+    };
+    let past = |node: &mut Node, height: u64| {
+        while node.finalized_height().unwrap() < height {
+            let now = node.now_ms() + SLOT_MS;
+            node.tick(now).unwrap();
+        }
+    };
+    let mut node = Node::open(kernel_module(), &genesis, config()).unwrap();
+    node.start(None).unwrap();
+    past(&mut node, 3);
+    let (state, tables) = (node.persisted_driver_state.clone(), node.persisted());
+    let long = tx_with_gas(&keys[0], 0, [5; 20], 0, &vec![0; 100_000], 4_000_000);
+    node.submit(&long).unwrap();
+    while node.receipt(&keccak256(&long)).unwrap().is_none() {
+        let now = node.now_ms() + SLOT_MS;
+        node.tick(now).unwrap();
+    }
+    let height = node.block_number().unwrap();
+    let logged = |node: &Node| node.state_scan(b"local/log/prop/").len() as u64;
+    assert_eq!(logged(&node), height + 1);
+    let at = |prefix: &[u8]| [prefix, &height.to_le_bytes()[..]].concat();
+    let head = node.persisted()[&at(b"final/")].clone();
+    let proposal = [b"prop/".as_slice(), &head].concat();
+    let long_block = node.persisted()[&proposal].clone();
+    assert!(long_block.len() > 65_536);
+    // Its driver store lost the head the state names, or everything since
+    // before the block.
+    let mut headless = node.persisted();
+    for key in [&proposal, &at(b"final/"), &at(b"cert/")] {
+        assert!(headless.remove(key).is_some());
+    }
+    let lost = [
+        (node.persisted_driver_state.clone(), headless),
+        (state, tables),
+    ];
+    drop(node);
+    for (state, persisted) in lost {
+        let config = NodeConfig {
+            persisted,
+            ..config()
+        };
+        let mut node = Node::open(kernel_module(), &genesis, config).unwrap();
+        node.start(state).unwrap();
+        assert_eq!(node.persisted().get(&proposal), Some(&long_block));
+        assert_eq!(node.persisted().get(&at(b"final/")), Some(&head));
+    }
+    let mut node = Node::open(kernel_module(), &genesis, config()).unwrap();
+    node.start(None).unwrap();
+    past(&mut node, height + 70);
+    assert_eq!(logged(&node), 64);
+}

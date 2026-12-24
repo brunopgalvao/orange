@@ -75,8 +75,10 @@ mod tests {
 
     #[test]
     fn a_value_stored_whole_reads_as_it_is() {
-        // What a kernel that knew no pieces stored, the longest value included.
-        for len in [3, MAX_VALUE_LEN] {
+        // What a kernel that knew no pieces stored, the longest value included,
+        // and what a host stored at once, which no length bounds (the head an
+        // imported snapshot logs).
+        for len in [3, MAX_VALUE_LEN, 3 * MAX_VALUE_LEN + 1] {
             let whole = vec![7; len];
             let get = |k: &[u8]| (k == b"k").then(|| whole.clone());
             assert_eq!(read(b"k", get), Some(whole.clone()));

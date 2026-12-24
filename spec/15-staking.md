@@ -349,7 +349,7 @@ All of it is committed (10 §2).
 
 A storage value holds at most 65 536 bytes (05 §4.2), and the host stores nothing of a longer one. The DKG messages and the `KeySetRecord`s can be longer, so they are stored in *pieces*: the first 65 536 bytes under the record's key, and each further piece, all of 65 536 bytes but the last, under the record's key ‖ its index (big-endian u32, from 1). A reader takes the value under the record's key and, for as long as the last piece it read is exactly 65 536 bytes long and the next index has a value, appends that. A record of at most 65 536 bytes is therefore one value under its own key, exactly as kernels before pieces stored it: a kernel upgrade changes no record, and every record written before it reads as it did. These records are written once and never changed, so no piece of an earlier value is ever left behind a shorter one.
 
-Whoever reads such a record from chain state directly, as the bridge relayer reads a `KeySetRecord` (spec 17), follows its pieces (`orange_abi::pieces::read`); a `dkg/msg/` or `dkg/keyset/` prefix scan sees pieces as entries of their own.
+Whoever reads such a record from chain state directly, as the bridge relayer reads a `KeySetRecord` (spec 17) and a restarting host a logged proposal (22 §5), follows its pieces (`orange_abi::pieces::read`); a `dkg/msg/` or `dkg/keyset/` prefix scan sees pieces as entries of their own.
 
 ## 8. Queries
 

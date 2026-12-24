@@ -57,8 +57,13 @@ pub fn set_raw(key: &[u8], value: &[u8]) {
 
 /// Deletes a value.
 pub fn delete(key: &[u8]) {
+    remove(key);
+}
+
+/// Deletes a value; whether there was one.
+fn remove(key: &[u8]) -> bool {
     // SAFETY: a valid pointer into our own buffer.
-    unsafe { host::__orange_import_storage_delete(key.as_ptr(), key.len() as u32) };
+    unsafe { host::__orange_import_storage_delete(key.as_ptr(), key.len() as u32) == 0 }
 }
 
 /// Reads a decoded value, trapping on a corrupt encoding.
@@ -83,6 +88,14 @@ pub fn set_long(key: &[u8], value: &[u8]) {
 /// Reads a raw record that [`set_long`] wrote, or that was stored whole.
 pub fn get_long(key: &[u8]) -> Option<Vec<u8>> {
     pieces::read(key, get_raw)
+}
+
+/// Deletes a record that [`set_long`] wrote, with all its pieces.
+pub fn delete_long(key: &[u8]) {
+    let mut index = 0;
+    while remove(&pieces::piece_key(key, index)) {
+        index += 1;
+    }
 }
 
 fn concat(prefix: &[u8], suffix: &[u8]) -> Vec<u8> {
