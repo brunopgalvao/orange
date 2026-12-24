@@ -23,6 +23,7 @@ fn rpc(alice: &Wallet) -> Rpc {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn encodings() {
     // The README's example genesis funds the account of the all-ones private key.
     assert_eq!(
