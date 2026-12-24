@@ -3,7 +3,9 @@
 use alloc::vec::Vec;
 
 use orange_abi::chain::consensus::EVIDENCE_PAGE;
-use orange_abi::chain::{Account, BlockHeader, Evidence, GenesisParams, Receipt, keys};
+use orange_abi::chain::{
+    Account, BlockHeader, Evidence, GenesisParams, Receipt, ValidatorSet, keys,
+};
 use orange_abi::types::{Address, Genesis, Hash};
 use orange_abi::{Decode, Encode, pieces};
 use orange_guest::host;
@@ -256,13 +258,19 @@ pub fn slot_key(address: &Address, slot: &Hash) -> Vec<u8> {
     k
 }
 
+/// Whether any id is in `ids` more than once.
+pub fn repeats(mut ids: Vec<Hash>) -> bool {
+    ids.sort_unstable();
+    ids.windows(2).any(|w| w[0] == w[1])
+}
+
 /// Applies genesis: chain id, parameters, and the allocated accounts with
 /// their code and storage. The stored parameters leave the allocations and
 /// the bridge out: the driver reads them on every step, the accounts already
 /// hold the allocations, and the bridge's namespace its state (spec 18 §4.1).
 ///
-/// Traps on a name that is not a chain name (spec 20 §3.4), and on an
-/// account with storage but neither code nor nonce. revm leaves
+/// Traps on a name that is not a chain name (spec 20 §3.4), on a validator
+/// set that lists an id twice (spec 15 §2), and on an account with storage but neither code nor nonce. revm leaves
 /// out EIP-7610, so a CREATE could land on such an account and its slots would
 /// show through the new contract; refusing it here keeps every account with
 /// storage out of a creation's reach (see `evm::commit`).
@@ -277,6 +285,12 @@ pub fn init(genesis: &Genesis) {
     let allocations = core::mem::take(&mut params.allocations.0);
     params.bridge_in = orange_abi::bridge_in::BridgeInParams::default();
     set(b"meta/params", &params);
+    // A validator listed twice would weigh and vote twice (spec 15 §2).
+    if let Ok(set) = ValidatorSet::from_bytes(&genesis.validators)
+        && repeats(set.validators.0.iter().map(|v| v.id).collect())
+    {
+        orange_guest::trap();
+    }
     set_raw(b"meta/validators", &genesis.validators);
     for allocation in &allocations {
         let has_storage = allocation

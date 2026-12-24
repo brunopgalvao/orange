@@ -31,9 +31,10 @@ use orange_abi::types::{Block, Effect, Genesis, Input};
 use orange_abi::{Decode, Encode, pieces};
 use orange_host::hash::keccak256;
 use orange_node::keystore::{Keystore, encryption_key};
-use orange_node::{Node, NodeConfig, Sim, StoreConfig, SubmitError, validator_id};
+use orange_node::{Node, NodeConfig, NodeError, Sim, StoreConfig, SubmitError, validator_id};
 use orange_rlp::{encode_bytes, encode_list, encode_uint};
 use orange_scratch::Scratch;
+use orange_vm::status::Termination;
 
 const KERNEL: &[u8] = include_bytes!("fixtures/kernel.elf");
 const CHAIN_ID: u64 = 1337;
@@ -1739,6 +1740,44 @@ fn a_genesis_listing_an_invalid_encryption_key_does_not_start() {
         ..good
     };
     assert!(Node::new(kernel_module(), &bad, 0).is_err());
+}
+
+#[test]
+fn a_genesis_listing_an_id_twice_does_not_start() {
+    let keys = keys(3);
+    // A validator listed twice would weigh twice, with staking or without,
+    // whether its entries sit side by side or agree on the weight.
+    for epoch_blocks in [0, 16] {
+        let params = staking(epoch_blocks, 0);
+        let good = genesis(&keys, &[0, 1, 2], &[STAKE; 3], &params);
+        assert!(Node::new(kernel_module(), &good, 0).is_ok());
+        for weights in [[STAKE; 3], [STAKE, 1, 2 * STAKE]] {
+            let bad = genesis(&keys, &[0, 1, 0], &weights, &params);
+            assert_eq!(
+                Node::new(kernel_module(), &bad, 0).err(),
+                Some(NodeError::Kernel {
+                    export: "kernel_init",
+                    status: Termination::Trap
+                }),
+                "{epoch_blocks} {weights:?}"
+            );
+        }
+    }
+    // An id with two encryption keys, each of them valid.
+    let good = genesis(&keys, &[0, 1, 2], &[STAKE; 3], &staking(16, 0));
+    let mut params = GenesisParams::from_bytes(&good.params).unwrap();
+    params.staking.keys.0[2].id = validator_id(&keys[0]);
+    let bad = Genesis {
+        params: params.to_bytes(),
+        ..good
+    };
+    assert_eq!(
+        Node::new(kernel_module(), &bad, 0).err(),
+        Some(NodeError::Kernel {
+            export: "kernel_init",
+            status: Termination::Trap
+        })
+    );
 }
 
 /// The validator ids of `keys`.

@@ -24,9 +24,11 @@ struct StakingParams {
 }
 ```
 
+Whatever `epoch_blocks` is, `kernel_init` traps, so the chain never starts, when `Genesis.validators` lists an id twice: that validator would weigh twice in every quorum, and with staking be registered twice over one record. The `orange` command refuses such a genesis by the id's name, wherever it reads one.
+
 With `epoch_blocks = 0` the genesis validator set is the only set, its weights are the ones `Genesis.validators` gives, transactions to the staking address cannot run, and no threshold key exists. Quorums are still weighed (08 §1).
 
-With `epoch_blocks = L > 0`, `kernel_init` registers every member of `Genesis.validators` as a validator (§3.4) with stake `weight × 10^9` wei, its account the last 20 bytes of its id, and its encryption key the `dkg_key` that `keys` lists for its id (none if absent). It credits the total genesis stake to the staking address's balance, stores the genesis set as the set of epoch 0, and, if `P > 0`, schedules epoch 0's DKG run (§6.1). `kernel_init` traps, so the chain never starts, when `4·P > L`, when the genesis set has more than 256 members, when any `dkg_key` that `keys` lists, for a member of the genesis set or not, is not a valid encryption key (§3.2), or, with `P > 0`, when `K = 0` or `unbonding_epochs ≤ K + HANDOFF_EPOCHS`, `HANDOFF_EPOCHS = 1` (§6.7).
+With `epoch_blocks = L > 0`, `kernel_init` registers every member of `Genesis.validators` as a validator (§3.4) with stake `weight × 10^9` wei, its account the last 20 bytes of its id, and its encryption key the `dkg_key` that `keys` lists for its id (none if absent). It credits the total genesis stake to the staking address's balance, stores the genesis set as the set of epoch 0, and, if `P > 0`, schedules epoch 0's DKG run (§6.1). `kernel_init` traps, so the chain never starts, when `4·P > L`, when the genesis set has more than 256 members, when any `dkg_key` that `keys` lists, for a member of the genesis set or not, is not a valid encryption key (§3.2), when `keys` lists an id twice, or, with `P > 0`, when `K = 0` or `unbonding_epochs ≤ K + HANDOFF_EPOCHS`, `HANDOFF_EPOCHS = 1` (§6.7).
 
 ## 3. The staking address
 
