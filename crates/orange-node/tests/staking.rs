@@ -13,7 +13,7 @@ use orange_abi::chain::consensus::{
 };
 use orange_abi::chain::{
     Allocation, BlockHeader, Certificate, ConsensusMessage, Evidence, GenesisParams, Participation,
-    Proposal, Signature, SyncResponse, Validator, ValidatorSet, reason,
+    Proposal, Signature, SyncResponse, Validator, ValidatorSet, proposal_hash, reason,
 };
 use orange_abi::codec::Seq;
 use orange_abi::rotation::{
@@ -1554,7 +1554,7 @@ fn threshold_keys_rotate_across_epochs() {
             .state_root,
         ..Proposal::default()
     };
-    let subject = early.to_bytes();
+    let subject = early.hash_preimage(&keccak256).to_vec();
     let message = certificate_message_v2(CHAIN_ID, 0, early.height, &keccak256(&subject));
     let p = partial_of(&sim.nodes[0], &keys[1], 0, &message);
     assert!(share_verifies(
@@ -1593,7 +1593,7 @@ fn threshold_keys_rotate_across_epochs() {
             .state_root,
         ..Proposal::default()
     };
-    let subject = fake.to_bytes();
+    let subject = fake.hash_preimage(&keccak256).to_vec();
     let message = certificate_message_v2(CHAIN_ID, 0, fake.height, &keccak256(&subject));
     let p = partial_of(&sim.nodes[0], &keys[1], 0, &message);
     let evidence = ThresholdEvidence {
@@ -1932,7 +1932,7 @@ fn messages_for_the_next_epoch_are_kept_within_bytes_per_signer() {
             txs: Seq(vec![vec![0xAA; len]]),
             ..Proposal::default()
         };
-        let hash = keccak256(&proposal.to_bytes());
+        let hash = proposal_hash(&keccak256, &proposal);
         let propose = ConsensusMessage::Propose {
             signature: signed(&keys[by], KIND_PROPOSE, proposal.view, hash),
             proposal,
@@ -2148,7 +2148,7 @@ fn seats_without_two_thirds_of_the_stake_cannot_certify_and_sync_wants_votes() {
         evidence: Seq(vec![]),
         dkg: Seq(vec![]),
     };
-    let hash = keccak256(&fake.to_bytes());
+    let hash = proposal_hash(&keccak256, &fake);
     // The three small ones replay the run from chain state in their own keystores and
     // sign the fake block: three partials, which combine into nothing.
     let message = certificate_message_v2(CHAIN_ID, 0, fake.height, &hash);
@@ -2189,7 +2189,7 @@ fn seats_without_two_thirds_of_the_stake_cannot_certify_and_sync_wants_votes() {
         proposer_key,
         KIND_PROPOSE,
         st.view,
-        keccak256(&trigger.to_bytes()),
+        proposal_hash(&keccak256, &trigger),
     );
     let m = ConsensusMessage::Propose {
         proposal: trigger,
@@ -2449,7 +2449,7 @@ fn threshold_misbehaviour_is_slashed_once() {
         anchor_root: [0x66; 32],
         ..Proposal::default()
     };
-    let subject = fake.to_bytes();
+    let subject = fake.hash_preimage(&keccak256).to_vec();
     let message = certificate_message_v2(CHAIN_ID, 0, fake.height, &keccak256(&subject));
     let p = partial_of(&sim.nodes[0], &keys[3], 0, &message);
     let evidence = ThresholdEvidence {
@@ -2471,11 +2471,20 @@ fn threshold_misbehaviour_is_slashed_once() {
             },
         )
     };
+    // The proposal itself, as subjects were before the hash took a preimage, is none.
+    let whole = ThresholdEvidence {
+        subject: fake.to_bytes(),
+        ..evidence.clone()
+    };
+    assert_eq!(
+        sim.submit(0, &report(0, &whole)),
+        Err(SubmitError::Rejected(reason::STAKING_ACTION))
+    );
     // Evidence that shows nothing cannot run: validator 3's partial, valid under its
     // share, over the same proposal with the root the chain executed.
     let mut proposal = fake.clone();
     proposal.anchor_root = sim.nodes[0].block_by_number(2).unwrap().unwrap().state_root;
-    let subject = proposal.to_bytes();
+    let subject = proposal.hash_preimage(&keccak256).to_vec();
     let message = certificate_message_v2(CHAIN_ID, 0, proposal.height, &keccak256(&subject));
     let valid = partial_of(&sim.nodes[0], &keys[3], 0, &message);
     let share = &key_set(&sim.nodes[0], 0).unwrap().public_shares.0[valid.index as usize - 1];
@@ -2628,7 +2637,7 @@ fn a_repeated_invalid_partial_costs_its_pairing_once() {
         anchor_root: [0x66; 32],
         ..Proposal::default()
     };
-    let hash = keccak256(&proposal.to_bytes());
+    let hash = proposal_hash(&keccak256, &proposal);
     let proposer = leader(view, 4);
     let propose = ConsensusMessage::Propose {
         signature: signed(&keys[proposer], KIND_PROPOSE, view, hash),
@@ -2888,7 +2897,7 @@ fn a_guarded_node_sends_no_handoff_or_evidence() {
         anchor_root: [0x66; 32],
         ..Proposal::default()
     };
-    let hash = keccak256(&proposal.to_bytes());
+    let hash = proposal_hash(&keccak256, &proposal);
     let set = set_of(node, epoch).unwrap();
     let proposer = keys
         .iter()
@@ -3722,7 +3731,7 @@ fn evidence_against(
     epoch: u64,
     fake: &Proposal,
 ) -> Vec<ConsensusMessage> {
-    let subject = fake.to_bytes();
+    let subject = fake.hash_preimage(&keccak256).to_vec();
     let message = certificate_message_v2(CHAIN_ID, 0, fake.height, &keccak256(&subject));
     partials_of(node, key, 0, &message)
         .into_iter()
@@ -3747,14 +3756,17 @@ fn pooled_evidence(node: &Node) -> usize {
         .count()
 }
 
-/// Evidence, which holds the whole proposal its offender signed, takes only
-/// what the run's messages leave of a proposal (spec 15 §6.2): a shareholder
-/// that makes a piece as long as a proposal with each of its shares holds up
-/// no run.
+/// Evidence holds the hash preimage of the proposal its offender signed
+/// (spec 15 §5.1), 192 bytes however long the proposal. A shareholder that
+/// signs one of the longest with each of its shares holds up no run (§6.2),
+/// though its pieces are as many as a proposal has places for: they take
+/// those the run's messages leave.
 #[test]
-fn evidence_leaves_the_run_its_room() {
-    let keys = keys(1);
-    let genesis = genesis(&keys, &[0], &[STAKE], &staking(16, 4));
+fn evidence_against_a_long_proposal_is_short_and_goes_last() {
+    // Validator 0 is a quorum alone and holds every share.
+    let keys = keys(5);
+    let weights = [STAKE, 1, 1, 1, 1];
+    let genesis = genesis(&keys, &[0, 1, 2, 3, 4], &weights, &staking(16, 4));
     let config = NodeConfig {
         key: Some(keys[0].clone()),
         ..at(10_000)
@@ -3769,49 +3781,35 @@ fn evidence_leaves_the_run_its_room() {
     };
     past(&mut node, 16);
     assert!(key_set(&node, 0).is_some());
-    // So long that its evidence leaves an empty proposal room for nothing else.
+    // As long as a proposal gets votes at.
     let mut fake = Proposal {
         height: 90,
         anchor_height: 2,
         anchor_root: [0x66; 32],
-        txs: Seq(vec![vec![7; 2_000_000]]),
         ..Proposal::default()
     };
-    let room = |m: &ConsensusMessage| {
-        let ConsensusMessage::Dkg { envelope } = m else {
-            panic!("not an envelope")
-        };
-        let empty = Proposal::default().to_bytes().len();
-        orange_abi::chain::consensus::MAX_PROPOSAL_BYTES - empty - 3 - envelope.len()
-    };
-    let spare = room(&evidence_against(&node, &keys[0], 1, &fake)[0]);
-    fake.txs.0[0].resize(2_000_000 + spare - 20, 7);
+    let room = orange_abi::chain::consensus::MAX_PROPOSAL_BYTES - fake.to_bytes().len() - 3;
+    fake.txs = Seq(vec![vec![7; room]]);
     let evidence = evidence_against(&node, &keys[0], 1, &fake);
-    assert_eq!((evidence.len(), room(&evidence[0])), (4, 20));
-    for m in &evidence[..2] {
+    assert!(evidence.len() >= 16);
+    assert!(evidence.iter().all(|m| m.to_bytes().len() < 400));
+    for m in &evidence[..16] {
         node.deliver([9; 32], TOPIC, m.to_bytes()).unwrap();
     }
-    assert_eq!(pooled_evidence(&node), 2);
-    // The run's messages go out one phase a block all the same, with the
-    // handoff behind them, and then the evidence.
+    assert_eq!(pooled_evidence(&node), 16);
+    // The run's messages go out one phase a block all the same.
     past(&mut node, 19);
     assert!(key_set(&node, 1).is_some());
-    assert_eq!(pooled_evidence(&node), 2);
-    past(&mut node, 23);
     assert_eq!(pooled_evidence(&node), 0);
     assert!(record_of(&mut node, &keys[0]).jailed);
-    // Both records are kept, in pieces (spec 15 §7.1), and answered one at a
-    // time, each past the bytes an answer takes.
-    let subject = fake.to_bytes();
-    let mut shares = Vec::new();
-    for first in 0..2 {
-        let page = evidence_from(&mut node, first);
-        assert_eq!(page.len(), 1);
-        assert_eq!(page[0].subject, subject);
-        shares.push(page[0].index);
+    // Every record is kept, and one answer holds them all.
+    let page = evidence_from(&mut node, 0);
+    assert_eq!(page.len(), 16);
+    for record in &page {
+        assert_eq!(record.subject, fake.hash_preimage(&keccak256));
     }
-    assert_ne!(shares[0], shares[1]);
-    assert!(evidence_from(&mut node, 2).is_empty());
+    assert_eq!(evidence_from(&mut node, 1), page[1..]);
+    assert!(evidence_from(&mut node, 16).is_empty());
 }
 
 /// The pool keeps at most 16 pieces of evidence, however many shares their

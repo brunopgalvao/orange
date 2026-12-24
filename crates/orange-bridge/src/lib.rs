@@ -119,7 +119,8 @@ pub struct Submission {
     pub anchor_height: u64,
     /// The state root of that height.
     pub anchor_root: Hash,
-    /// The encoded proposal.
+    /// The proposal's 192-byte hash preimage (spec 08 §4), which the light
+    /// client takes as the proposal.
     pub proposal: Vec<u8>,
     /// The certificate's signature in EIP-2537 encoding.
     pub signature: [u8; 128],
@@ -131,15 +132,16 @@ impl Submission {
     ///
     /// # Errors
     /// [`Error::Bls`] for a certificate that does not decode,
-    /// [`Error::ProposalMismatch`] for a proposal it does not certify,
+    /// [`Error::ProposalMismatch`] for a proposal it does not certify, or
+    /// for anything but a hash preimage,
     /// [`Error::NoAnchor`] for one without an anchor.
     pub fn new(proof: &FinalityProof) -> Result<Submission, Error> {
         let certificate = threshold_certificate(&proof.certificate)
             .ok_or(Error::Bls(orange_bls::Error::UnsupportedVersion))?;
         let signature = signature_point(certificate.signature)?;
         let p = &proof.proposal;
-        if keccak256(p) != certificate.block_hash
-            || p.len() < anchor::MIN_LENGTH
+        if p.len() != anchor::LENGTH
+            || keccak256(p) != certificate.block_hash
             || le64(p, anchor::HEIGHT) != certificate.height
         {
             return Err(Error::ProposalMismatch);
@@ -874,7 +876,7 @@ mod tests {
     #[test]
     fn submissions_check_the_proposal_and_its_anchor() {
         let sk = orange_bls::SecretKey::generate(&[2; 32], b"").unwrap();
-        let mut proposal = vec![0u8; 120];
+        let mut proposal = vec![0u8; 192];
         proposal[8..16].copy_from_slice(&9u64.to_le_bytes());
         let certify = |proposal: &[u8], height: u64| {
             let hash = keccak256(proposal);
@@ -895,6 +897,11 @@ mod tests {
         ));
         assert!(matches!(
             Submission::new(&certify(&proposal, 8)),
+            Err(Error::ProposalMismatch)
+        ));
+        // A longer one that hashes right is not a hash preimage.
+        assert!(matches!(
+            Submission::new(&certify(&[proposal.as_slice(), &[0]].concat(), 9)),
             Err(Error::ProposalMismatch)
         ));
         let mut wrong = certify(&proposal, 9);
@@ -926,7 +933,7 @@ mod tests {
         height: u64,
         anchor: u64,
     ) -> FinalityProof {
-        let mut proposal = vec![0u8; 120];
+        let mut proposal = vec![0u8; 192];
         proposal[8..16].copy_from_slice(&height.to_le_bytes());
         proposal[56..64].copy_from_slice(&anchor.to_le_bytes());
         let hash = keccak256(&proposal);

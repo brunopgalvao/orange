@@ -23,10 +23,10 @@ mod support;
 use k256::ecdsa::SigningKey;
 use orange_abi::bridge::{Message, anchor};
 use orange_abi::chain::consensus::{KIND_PROPOSE, TOPIC, leader, signing_preimage};
-use orange_abi::chain::{ConsensusMessage, Proposal, Receipt, Signature};
+use orange_abi::chain::{ConsensusMessage, Proposal, Receipt, Signature, proposal_hash};
 use orange_abi::codec::Seq;
 use orange_abi::rotation::keys as rotation_keys;
-use orange_abi::rotation::{certificate_message, rotation_message};
+use orange_abi::rotation::{ThresholdEvidence, certificate_message, rotation_message};
 use orange_abi::staking::{
     DkgRequest, DkgRun, GWEI, KeySetRecord, KeystoreRequest, PartialShare, STAKING_ADDRESS,
     StakingAction, StakingParams, StakingStatus, keys as skeys, query as staking_query,
@@ -442,6 +442,7 @@ fn the_relayer_is_offered_anchors_the_node_still_proves_against() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn shareholders_do_not_certify_a_proposal_with_a_false_anchor() {
     let alice = key(0x11);
     let (mut sim, validators) = certifying_chain(200, &alice);
@@ -467,9 +468,10 @@ fn shareholders_do_not_certify_a_proposal_with_a_false_anchor() {
         timestamp_ms: sim.now_ms.max(st.tip_timestamp_ms + 1),
         anchor_height: executed,
         anchor_root: [0x66; 32],
+        txs: Seq(vec![tx(&alice, 0, Some([0x77; 20]), 1, &[], 21_000)]),
         ..Proposal::default()
     };
-    let hash = keccak256(&forged.to_bytes());
+    let hash = proposal_hash(&keccak256, &forged);
     let digest = keccak256(&signing_preimage(
         KIND_PROPOSE,
         CHAIN_ID,
@@ -547,6 +549,120 @@ fn shareholders_do_not_certify_a_proposal_with_a_false_anchor() {
             .any(|e| e.id == byzantine && e.record.jailed)
     };
     assert!(sim.run_until(40 * SLOT_MS, jailed).unwrap());
+    // What is on record proves the offence by the proposal's hash preimage,
+    // whatever the proposal carried.
+    let records = sim.nodes[0]
+        .query(
+            orange_abi::rotation::query::THRESHOLD_EVIDENCE,
+            &0u64.to_bytes(),
+        )
+        .unwrap();
+    let records = Seq::<ThresholdEvidence>::from_bytes(&records.body)
+        .unwrap()
+        .0;
+    assert!(!records.is_empty());
+    for evidence in records {
+        assert_eq!(evidence.kind, orange_abi::rotation::offence::ANCHOR);
+        assert_eq!(evidence.subject, forged.hash_preimage(&keccak256));
+        assert_eq!(
+            evidence.message(CHAIN_ID, &keccak256).unwrap(),
+            certificate_message(CHAIN_ID, 0, h, &hash)
+        );
+    }
+}
+
+/// A block longer than any transaction Ethereum's nodes accept (128 KiB) is
+/// certified and submitted like any other (spec 17 §4): its finality proof
+/// carries the 192 bytes its hash is made of, and the light client's code is
+/// what it was when it took whole proposals.
+#[test]
+fn a_certified_block_over_128_kib_is_submitted_by_its_preimage() {
+    let alice = key(0x11);
+    let (mut sim, _) = certifying_chain(200, &alice);
+    let compressed = status(&mut sim, 0).group_key;
+    let raw: Vec<Vec<u8>> = (0..2)
+        .map(|nonce| {
+            tx(
+                &alice,
+                nonce,
+                Some([0x77; 20]),
+                0,
+                &vec![0xAB; 100_000],
+                4_200_000,
+            )
+        })
+        .collect();
+    let hashes: Vec<[u8; 32]> = raw.iter().map(|r| sim.submit(0, r).unwrap()).collect();
+    assert!(
+        sim.run_until(40 * SLOT_MS, |s| s.nodes[0]
+            .receipt(&hashes[1])
+            .unwrap()
+            .is_some())
+            .unwrap()
+    );
+    let height = sim.nodes[0].receipt(&hashes[0]).unwrap().unwrap().height;
+    let certified = sim
+        .run_until(40 * SLOT_MS, |s| {
+            finality_proof(&mut s.nodes[0], height).unwrap().is_some()
+        })
+        .unwrap();
+    assert!(certified);
+    // Every node serves the same proof of the block both transactions are in.
+    let proof = finality_proof(&mut sim.nodes[0], height).unwrap().unwrap();
+    let tables = sim.nodes[0].persisted();
+    let hash = &tables[&[b"final/".as_slice(), &height.to_le_bytes()].concat()];
+    let whole = &tables[&[b"prop/".as_slice(), hash].concat()];
+    let block = Proposal::from_bytes(whole).unwrap();
+    assert_eq!(block.txs.0, raw);
+    assert!(whole.len() > 128 << 10);
+    assert_eq!(proof.proposal, block.hash_preimage(&keccak256));
+    assert_eq!(proof.proposal.len(), 192);
+    let submission = Submission::new(&proof).unwrap();
+    assert_eq!(
+        (submission.height, submission.block_hash.as_slice()),
+        (height, hash.as_slice())
+    );
+    let mut eth = Eth::new();
+    let verifier = eth.deploy(
+        DEPLOYER,
+        &init_code("OrangeFinalityVerifierV2"),
+        &verifier_v2_args(CHAIN_ID),
+    );
+    let client = eth.deploy(
+        DEPLOYER,
+        &init_code("OrangeLightClientV2"),
+        &light_client_v2_args(
+            &verifier,
+            0,
+            &group_key(&compressed).unwrap(),
+            200,
+            MAX_KEY_AGE,
+            &LIGHT_CLIENT_OWNER,
+        ),
+    );
+    // The whole proposal is not what was signed.
+    assert_eq!(
+        eth.call(RELAYER, client, &submit_call(whole, &submission.signature))
+            .output,
+        support::eth::selector("InvalidCertificate()")
+    );
+    let accepted = eth.call(RELAYER, client, &submission.calldata());
+    assert!(accepted.success, "{accepted:?}");
+    let root = eth
+        .view(
+            RELAYER,
+            client,
+            &abi::call(
+                "stateRoots(uint64)",
+                &[Value::uint(u128::from(submission.anchor_height))],
+            ),
+        )
+        .output;
+    let header = sim.nodes[0]
+        .block_by_number(submission.anchor_height)
+        .unwrap()
+        .unwrap();
+    assert_eq!(root, header.state_root);
 }
 
 /// Validator `key`'s partial signatures over `message` with every share it
@@ -767,7 +883,7 @@ fn a_light_client_follows_the_group_key_across_epochs() {
         anchor_root: [0x66; 32],
         ..Proposal::default()
     }
-    .to_bytes();
+    .hash_preimage(&keccak256);
     let fake_hash = keccak256(&fake);
     for claimed in [0, current] {
         let message =
@@ -808,7 +924,7 @@ fn a_light_client_follows_the_group_key_across_epochs() {
         anchor_root: [0x67; 32],
         ..Proposal::default()
     }
-    .to_bytes();
+    .hash_preimage(&keccak256);
     let message = certificate_message(CHAIN_ID, 0, 21, &keccak256(&young));
     let signature = forged_signature(node, &validators[..3], 0, &message);
     assert!(
@@ -823,7 +939,7 @@ fn a_light_client_follows_the_group_key_across_epochs() {
         anchor_root: [0x67; 32],
         ..Proposal::default()
     }
-    .to_bytes();
+    .hash_preimage(&keccak256);
     let message = certificate_message(CHAIN_ID, 0, 51, &keccak256(&old));
     let signature = forged_signature(node, &validators[..3], 0, &message);
     let refused = eth.call(RELAYER, stale, &submit_call(&old, &signature));

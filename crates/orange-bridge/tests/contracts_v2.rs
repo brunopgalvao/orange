@@ -11,7 +11,6 @@
 
 mod support;
 
-use orange_abi::Encode;
 use orange_abi::bridge::{Message, message_key};
 use orange_abi::chain::Proposal;
 use orange_bridge::abi::{self, Value};
@@ -35,7 +34,7 @@ const VERIFY_GAS: u64 = 127_279;
 /// Execution gas of `OrangeFinalityVerifierV2.verifyRotation`.
 const VERIFY_ROTATION_GAS: u64 = 129_050;
 /// Gas of an `OrangeLightClientV2.submit` transaction with a 103-byte proposal.
-const SUBMIT_TX_GAS: u64 = 228_248;
+const SUBMIT_TX_GAS: u64 = 229_626;
 /// Gas of an `OrangeLightClientV2.rotate` transaction.
 const ROTATE_TX_GAS: u64 = 239_729;
 /// Gas of an `OrangeLightClientV2.recover` transaction (spec 17 §5.4).
@@ -269,7 +268,7 @@ fn the_verifier_checks_keys_certificates_and_rotations() {
     )));
 }
 
-/// An encoded proposal at `height` anchoring `anchor_height` with `root`.
+/// The hash preimage of a proposal at `height` anchoring `anchor_height` with `root`.
 fn proposal(height: u64, anchor_height: u64, root: [u8; 32]) -> Vec<u8> {
     Proposal {
         view: height + 7,
@@ -281,7 +280,8 @@ fn proposal(height: u64, anchor_height: u64, root: [u8; 32]) -> Vec<u8> {
         txs: orange_abi::codec::Seq(vec![vec![0xC0; 3]]),
         ..Proposal::default()
     }
-    .to_bytes()
+    .hash_preimage(&keccak256)
+    .to_vec()
 }
 
 fn submit_call(proposal: &[u8], signature: &[u8]) -> Vec<u8> {
