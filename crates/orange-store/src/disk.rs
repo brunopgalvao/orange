@@ -895,9 +895,11 @@ impl DiskStore {
     }
 
     /// Records the value `key` holds before a write, the first time it is
-    /// written since the last seal.
+    /// written since the last seal. The genesis notes nothing: no version
+    /// before it is ever read, and [`DiskStore::prune`], which drops the
+    /// spans above the oldest version, would never reach its rows.
     fn note(&mut self, key: &[u8]) {
-        if committed(key) && !self.pending_old.contains_key(key) {
+        if self.sealed && committed(key) && !self.pending_old.contains_key(key) {
             // A flush before a restart may have journaled the span's old
             // value already; the first write's value is the span's.
             let journaled = read(self.reader().history.get((key, self.latest + 1)))
@@ -1678,6 +1680,9 @@ mod tests {
         let stats = store.stats();
         assert!(stats.write_bytes > 0 && stats.commits == 1 && stats.nodes == 1);
         assert_eq!(stats.versions, 1);
+        // Nothing is read as before the genesis, so it leaves no history,
+        // which no prune would reach.
+        assert_eq!(read(store.reader().history.iter()).count(), 0);
         drop(store);
         let again = DiskStore::open(&dir).unwrap();
         assert_eq!(again.head(), 0);
