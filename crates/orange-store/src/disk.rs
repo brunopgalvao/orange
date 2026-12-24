@@ -1303,7 +1303,7 @@ impl DiskStore {
         root: &Hash,
         entries: impl IntoIterator<Item = Result<(Vec<u8>, Vec<u8>), E>>,
         local: &[(Vec<u8>, Vec<u8>)],
-        writer: impl Fn(&[u8], &[u8]) -> Option<Hash>,
+        writer: fn(&[u8], &[u8]) -> Option<Hash>,
     ) -> Result<(), E> {
         if !self.sealed || self.latest != 0 || !self.pending.is_empty() || version == 0 {
             return Err(StoreError::Corrupt("a snapshot loads over the genesis alone").into());

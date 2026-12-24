@@ -990,6 +990,9 @@ pub mod consensus {
     /// takes from the mempool, so an honest proposal always fits; a longer
     /// one gets no votes.
     pub const MAX_PROPOSAL_BYTES: usize = 2 << 20;
+    /// How many views past its current one a node keeps a leader's proposal
+    /// in (spec 08 §5).
+    pub const MAX_VIEWS_AHEAD: u64 = 16;
     /// How far past its own clock a voter accepts a proposal's timestamp
     /// (spec 08 §5): room for honest clocks that disagree, and the most one
     /// faulty leader can move the chain's time ahead of the network's.
@@ -1503,5 +1506,6 @@ mod tests {
             (8, 64, -100)
         );
         assert_eq!((KIND_PROPOSE, KIND_FINALIZE), (0, 2));
+        assert_eq!((MAX_PROPOSAL_BYTES, MAX_VIEWS_AHEAD), (1 << 21, 16));
     }
 }

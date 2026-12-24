@@ -279,7 +279,7 @@ While a newer key set is adopted than the active one, a *handoff is due*, to the
 struct RotationShare { to: u64, key: bytes, partials: vec<PartialShare> }
 ```
 
-once per target, repeated after every block until the handoff is recorded. Shareholders that have left the validator set still sign: their nodes must keep running until the handoff of the key they hold is recorded. Every node keeps the partials of the due handoff, one per share index, when the envelope names the target and the target's group key and the partial names the active key set and a share index whose shareholder is the envelope's signer; it drops them all once no handoff is due. When it holds the active key set's threshold of partials it asks its keystore to combine them (`Combine`, which verifies the result and falls back to verifying each partial, 12 §7) and broadcasts the result as a `kind` 3 envelope, once per target and epoch:
+once per target, repeated after every block until the handoff is recorded. Shareholders that have left the validator set still sign: their nodes must keep running until the handoff of the key they hold is recorded. Every node keeps the partials of the due handoff, one per share index, when the envelope names the target and the target's group key and the partial names the active key set and a share index whose shareholder is the envelope's signer, with a signature of 48 bytes; it drops them all once no handoff is due. When it holds the active key set's threshold of partials it asks its keystore to combine them (`Combine`, which verifies the result and falls back to verifying each partial, 12 §7) and broadcasts the result as a `kind` 3 envelope, once per target and epoch:
 
 ```
 struct RotationCertificate { from: u64, to: u64, signature: bytes }

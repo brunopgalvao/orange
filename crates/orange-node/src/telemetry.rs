@@ -173,7 +173,9 @@ impl Node {
 mod tests {
     use super::*;
     use orange_host::{Flags, ModuleCache};
-    use orange_metrics::node::{EMITTED_COUNTER, KERNEL_CALL_SECONDS, KERNEL_FAULTS, KERNEL_LOGS};
+    use orange_metrics::node::{
+        EMITTED_COUNTER, KERNEL_CALL_SECONDS, KERNEL_FAULTS, KERNEL_LOGS, QUERIES_ABORTED,
+    };
     use orange_vm::builder::ModuleBuilder;
     use orange_vm::isa::{Instruction, Reg};
 
@@ -206,14 +208,16 @@ mod tests {
         );
         let mut telemetry = NodeMetrics::new();
         let hash = exec.load(&emitter(), Capability::Sandboxed).unwrap();
-        for (capability, gas) in [
-            (Capability::Privileged, 100_000),
-            (Capability::Sandboxed, 100_000),
-            (Capability::Sandboxed, 3),
+        for (capability, gas, capped) in [
+            (Capability::Privileged, 100_000, false),
+            (Capability::Sandboxed, 100_000, true),
+            (Capability::Sandboxed, 3, false),
+            // A client's query out of its own gas is no fault.
+            (Capability::Sandboxed, 3, true),
         ] {
             let started = Instant::now();
             let r = exec.call(&hash, [0; 32], b"", gas, capability, Flags::default());
-            record_call(&mut telemetry, &mut exec, "main", started, false, &r);
+            record_call(&mut telemetry, &mut exec, "main", started, capped, &r);
         }
         let reg = telemetry.registry();
         assert_eq!(reg.value(&EMITTED_COUNTER, &["kernel", "hello"]), Some(7.0));
@@ -226,7 +230,8 @@ mod tests {
             reg.value(&KERNEL_FAULTS, &["main", "out_of_gas"]),
             Some(1.0)
         );
-        assert_eq!(reg.histogram(&KERNEL_CALL_SECONDS, &["main"]).unwrap().0, 3);
+        assert_eq!(reg.value(&QUERIES_ABORTED, &[]), Some(1.0));
+        assert_eq!(reg.histogram(&KERNEL_CALL_SECONDS, &["main"]).unwrap().0, 4);
         assert!(exec.metrics().is_empty());
         assert!(exec.logs().is_empty());
     }

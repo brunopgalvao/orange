@@ -13,7 +13,7 @@
 mod raw_peer;
 
 use std::collections::BTreeSet;
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
 use k256::ecdsa::SigningKey;
@@ -435,21 +435,30 @@ fn dials_are_judged_by_their_handshakes() {
     // reused, and is let go.
     let chain = net.chain;
     let me_id = validator_id(&keys[0]);
-    let accept = |net: &mut Net| -> (Wire, Vec<Frame>) {
+    // One that says nothing yet is kept beside the others, so that it holds up
+    // neither them nor, for its handshake's five seconds, the node's own dial.
+    let mut waiting: Vec<Wire> = Vec::new();
+    let mut accept = |net: &mut Net| -> (Wire, Vec<Frame>) {
         let deadline = Instant::now() + Duration::from_mins(1);
         loop {
             assert!(Instant::now() < deadline, "no dial");
             net.poll();
             if let Ok((c, from)) = fake.accept() {
-                let mut w = Wire::over(c, chain, keccak256(from.to_string().as_bytes()));
-                let (frames, _) = w.read_until(&mut || net.poll(), |f| {
-                    f.iter().any(|f| matches!(f, Frame::Hello { .. }))
-                });
-                if frames
-                    .iter()
-                    .any(|f| matches!(f, Frame::Hello { id, .. } if *id == me_id))
-                {
-                    return (w, frames);
+                let nonce = keccak256(from.to_string().as_bytes());
+                waiting.push(Wire::over(c, chain, nonce));
+            }
+            for mut w in std::mem::take(&mut waiting) {
+                let (frames, closed) =
+                    w.read_for(Duration::from_millis(5), &mut || net.poll(), |f| {
+                        f.iter().any(|f| matches!(f, Frame::Hello { .. }))
+                    });
+                match frames.iter().find_map(|f| match f {
+                    Frame::Hello { id, .. } => Some(*id),
+                    _ => None,
+                }) {
+                    Some(id) if id == me_id => return (w, frames),
+                    None if !closed => waiting.push(w),
+                    _ => {}
                 }
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -463,6 +472,8 @@ fn dials_are_judged_by_their_handshakes() {
     assert!(verified);
     assert_eq!(net.transports[me].outbound(), 1);
     drop(c);
+    // As a stray dial of another test's may, a connection before the node's says nothing.
+    let _silent = TcpStream::connect(fake.local_addr().unwrap()).unwrap();
     let (mut c, _) = accept(&mut net);
     raw_peer::complete(&mut c, &stranger(9), &mut || net.poll());
     assert!(read_while(&mut net, &mut c, Duration::from_secs(10)).1);
