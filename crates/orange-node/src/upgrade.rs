@@ -408,7 +408,14 @@ impl Node {
             Capability::Privileged,
             Flags::default(),
         );
-        crate::telemetry::record_call(&mut self.telemetry, &mut self.exec, export, started, &r);
+        crate::telemetry::record_call(
+            &mut self.telemetry,
+            &mut self.exec,
+            export,
+            started,
+            false,
+            &r,
+        );
         if r.status == Termination::Halt {
             Ok(r.output)
         } else {

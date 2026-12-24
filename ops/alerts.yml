@@ -67,7 +67,7 @@ groups:
           severity: warning
         annotations:
           summary: "{{ $labels.instance }} {{ $labels.entrypoint }} faulted ({{ $labels.status }})"
-          description: "A state-transition or query entrypoint ended in anything but halt. A fault in kernel_stf_execute_block makes the block invalid."
+          description: "A state-transition or query entrypoint ended in anything but halt; a query that only ran out of its own gas budget is counted in orange_queries_aborted_total instead. A fault in kernel_stf_execute_block makes the block invalid."
 
       - alert: OrangeKernelCallSlow
         expr: histogram_quantile(0.99, sum by (le, instance, entrypoint) (rate(orange_kernel_call_duration_seconds_bucket[5m]))) > 1

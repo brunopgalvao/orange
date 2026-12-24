@@ -15,7 +15,7 @@ use orange_abi::types::{Effect, Genesis, exports};
 use orange_metrics::node::{
     BLOCK_GAS, BLOCK_TRANSACTIONS, BLOCKS_EXECUTED, BLOCKS_FINALIZED, EMITTED_COUNTER, ENTRYPOINTS,
     FAULT_STATUSES, FINALIZED, HEAD, KERNEL_CALL_SECONDS, KERNEL_FAULTS, KERNEL_GAS, P2P_BYTES,
-    P2P_FRAMES,
+    P2P_FRAMES, QUERIES_ABORTED,
 };
 use orange_metrics::{Desc, VERSION, parse};
 use orange_node::{Node, NodeConfig, Sim, Transport};
@@ -248,4 +248,33 @@ fn the_transport_records_peers_and_traffic() {
     // The validator broadcasts consensus messages; the observer only listens.
     assert!(value(&nodes[0], &P2P_FRAMES, &["out", "message"]) > 0.0);
     assert!(value(&nodes[1], &P2P_FRAMES, &["in", "message"]) > 0.0);
+}
+
+/// A client's query that runs out of the query budget is the client's
+/// doing (spec 06 §6): it is counted apart, and neither the fault counter
+/// nor the health verdict moves (spec 11 §7). Before, one `eth_call` of an
+/// endless loop marked the node unhealthy until it restarted.
+#[test]
+fn a_query_out_of_its_own_budget_is_no_kernel_fault() {
+    let mut node = open(None, 1_000);
+    node.query_gas = 1;
+    assert!(node.block_number().unwrap_err().is_out_of_gas());
+    assert_eq!(
+        value(&node, &KERNEL_FAULTS, &[exports::QUERY, "out_of_gas"]),
+        0.0
+    );
+    assert_eq!(value(&node, &QUERIES_ABORTED, &[]), 1.0);
+    node.query_gas = orange_node::node::QUERY_GAS;
+    let samples = orange_metrics::parse(&node.metrics_text()).unwrap();
+    let limits = orange_metrics::DEFAULT_LIMITS;
+    let status = node.status().unwrap();
+    assert!(orange_metrics::assess(&status, &samples, &limits).is_empty());
+    // One that runs out of the whole kernel budget is a fault.
+    node.kernel_gas = 1;
+    assert!(node.block_number().unwrap_err().is_out_of_gas());
+    assert_eq!(
+        value(&node, &KERNEL_FAULTS, &[exports::QUERY, "out_of_gas"]),
+        1.0
+    );
+    assert_eq!(value(&node, &QUERIES_ABORTED, &[]), 1.0);
 }

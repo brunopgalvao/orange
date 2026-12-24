@@ -23,7 +23,7 @@ One address keeps the deployment to one port to open and one process to scrape. 
 `/metrics` is the Prometheus text exposition format, version 0.0.4:
 
 - Families appear in bytewise order of name. Each starts with `# HELP <name> <text>` and `# TYPE <name> <counter|gauge|histogram>`, followed by its samples, one per line: the sample name, the label set in braces if not empty, a space, the value, a line feed. No timestamps are written.
-- A family is listed, with its `HELP` and `TYPE` lines, from the moment the node opens, even before it has samples. A labelled series appears once it is first recorded and stays until the node exits, except that the series of `orange_kernel_faults_total` for every `entrypoint` of 06 §3 and every `status` of §4, and of `orange_emitted_dropped_total` for every `reason` of §5, exist at `0` from the moment the node opens.
+- A family is listed, with its `HELP` and `TYPE` lines, from the moment the node opens, even before it has samples. A labelled series appears once it is first recorded and stays until the node exits, except that the series of `orange_kernel_faults_total` for every `entrypoint` of 06 §3 and every `status` of §4, and of `orange_emitted_dropped_total` for every `reason` of §5, and `orange_queries_aborted_total`, exist at `0` from the moment the node opens.
 - Label values are written between double quotes with `\` as `\\`, `"` as `\"` and line feed as `\n`; `HELP` text escapes `\` and line feed the same way. Label names are written in the order §4 lists them.
 - Values are written as the shortest decimal that reads back as the same IEEE 754 double, or `NaN`, `+Inf`, `-Inf`.
 - A counter's family name ends in `_total`. A histogram family `h` writes, per series, one `h_bucket` sample per bucket bound with the label `le` (the bound, last label) counting the observations less than or equal to it, a final `h_bucket{le="+Inf"}` equal to the count, then `h_sum` and `h_count`.
@@ -49,7 +49,8 @@ Names follow EIP-2159 where it defines a metric (`ethereum_*`); every other name
 | `orange_driver_timers` | gauge | — | Timers the driver has armed and not yet seen fire. Computed at scrape time. |
 | `orange_kernel_call_duration_seconds` | histogram | `entrypoint` | Wall-clock duration of each top-level kernel entrypoint call (06 §3), from entry to termination; `_count` is the number of calls. |
 | `orange_kernel_gas_used_total` | counter | `entrypoint` | VM gas those calls consumed. |
-| `orange_kernel_faults_total` | counter | `entrypoint`, `status` | Calls that ended in anything but `Halt` (06 §6). A fault of a `kernel_driver_*` entrypoint is a driver fault. |
+| `orange_kernel_faults_total` | counter | `entrypoint`, `status` | Calls that ended in anything but `Halt` (06 §6). A fault of a `kernel_driver_*` entrypoint is a driver fault. A query aborted by its own budget is not a fault and is counted below instead. |
+| `orange_queries_aborted_total` | counter | — | `kernel_query` calls, traces (20 §9) included, that ended in `OutOfGas` within a budget below the kernel gas (06 §6): whoever asked chose the work, so any client can raise it. A query given the whole kernel gas that exhausts it is a fault. |
 | `orange_kernel_logs_total` | counter | `level` | Lines written with `log_emit` by the kernel and the instances it invoked. |
 | `orange_emitted_counter_total` | counter | `origin`, `name` | Counters emitted by the driver, the kernel and sandboxed instances (§5). |
 | `orange_emitted_gauge` | gauge | `origin`, `name` | Gauges emitted by the kernel and sandboxed instances (§5). |
@@ -140,7 +141,7 @@ The framework ships alert rules for Prometheus (`ops/alerts.yml`), a scrape conf
 | `OrangeNoPeers` | `ethereum_peer_count < 1` (only nodes with a transport have the series) | 2 m | critical |
 | `OrangeMempoolBacklog` | `orange_mempool_transactions > 1000` | 5 m | warning |
 | `OrangeDriverFault` | `orange_kernel_faults_total` of a `kernel_driver_*` entrypoint increased in the last 5 m | — | critical |
-| `OrangeKernelFault` | `orange_kernel_faults_total` of any other entrypoint increased in the last 5 m | — | warning |
+| `OrangeKernelFault` | `orange_kernel_faults_total` of any other entrypoint increased in the last 5 m; queries aborted by their own budget are not among them (§4) | — | warning |
 | `OrangeKernelCallSlow` | p99 of `orange_kernel_call_duration_seconds` over 5 m `> 1` s, per entrypoint | 10 m | warning |
 | `OrangeUpgradeBlocked` | `orange_upgrade_blocked + orange_upgrade_missing_gates > 0` | — | critical |
 | `OrangeEmittedMetricsDropped` | `orange_emitted_dropped_total` increased in the last 15 m | — | info |
@@ -151,7 +152,7 @@ The framework ships alert rules for Prometheus (`ops/alerts.yml`), a scrape conf
 2. `head − finalized` exceeds the finality-lag limit (default 16, `--max-finality-lag`);
 3. `p2p` is true and `peers` is below the peer minimum (default 1, `--min-peers`);
 4. `mempool` exceeds the mempool limit (default 1000, `--max-mempool`);
-5. any `orange_kernel_faults_total` series is above zero: a fault since the node opened;
+5. any `orange_kernel_faults_total` series is above zero: a fault since the node opened, which `orange_queries_aborted_total` does not count (§4), so that no client can make a node unhealthy with a query that costs too much;
 6. for any entrypoint but `kernel_init`, `kernel_migrate` and `kernel_version`, which run only at open or around a kernel switch, `orange_kernel_call_duration_seconds` `_sum / _count` exceeds the call-time limit (default 1 s, `--max-call-ms`): a mean since the node opened, where the alert uses a recent p99;
 7. `upgradeAlert` is not `null`, or `missingGates` is not empty: the node cannot run what the chain is upgrading to (13 §7.2);
 8. `syncAlert` is not `null`: the node is too far behind to catch up from its peers' blocks (22 §8.1), and the reason names the remedy.

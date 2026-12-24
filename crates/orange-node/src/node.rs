@@ -823,7 +823,16 @@ impl Node {
             Capability::Privileged,
             Flags::default(),
         );
-        crate::telemetry::record_call(&mut self.telemetry, &mut self.exec, export, started, &r);
+        // Only a query is ever given less than the kernel gas.
+        let capped = gas < self.kernel_gas;
+        crate::telemetry::record_call(
+            &mut self.telemetry,
+            &mut self.exec,
+            export,
+            started,
+            capped,
+            &r,
+        );
         if r.status == Termination::Halt {
             Ok(r)
         } else {
