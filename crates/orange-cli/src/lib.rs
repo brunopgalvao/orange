@@ -44,7 +44,9 @@
 //! "storage": {"0x<slot>": "0x<value>"}}`, every field optional. An
 //! optional `"timestamp"`, Unix seconds as geth writes it, is the genesis
 //! time (spec 20 §3.4); `orange dev` without `--data-dir` gives a genesis
-//! without one the time it starts. Without
+//! without one the time it starts. A `validators` entry is an id, whose
+//! weight is 1, or `{"id": "0x<32-byte id>", "weight": "<gwei>"}`, whose
+//! weight is its stake in gwei (spec 15 §2). Without
 //! `validators` the dev node is the only validator, signing with
 //! [`DEV_KEY_SEED`]. Governed upgrades and feature gates (spec 13) are off
 //! unless the file names a `"governance"` address (with an optional
@@ -88,6 +90,7 @@ use orange_abi::chain::{
     Allocation, GenesisParams, StorageSlot, UpgradeParams, Validator, ValidatorSet,
 };
 use orange_abi::codec::Seq;
+use orange_abi::staking::{GWEI, STAKING_ADDRESS};
 use orange_abi::types::Genesis;
 use orange_abi::{Decode, Encode};
 use serde_json::Value;
@@ -196,32 +199,8 @@ pub fn parse_genesis(text: &str) -> Result<Genesis, String> {
         genesis_time: parse_timestamp(&v)?,
         name: parse_name(&v)?,
     };
-    let mut validators = Vec::new();
-    match v.get("validators") {
-        None => validators.push(Validator {
-            id: orange_node::validator_id(&dev_key()),
-            weight: 1,
-        }),
-        Some(Value::Array(ids)) => {
-            for id in ids {
-                let text = id
-                    .as_str()
-                    .ok_or("genesis: validator ids must be strings")?;
-                let bytes = orange_rpc::methods::parse_hex(text)
-                    .ok()
-                    .ok_or("genesis: validator id must be 0x hex")?;
-                let id = <[u8; 32]>::try_from(bytes)
-                    .ok()
-                    .ok_or("genesis: validator id must be 32 bytes")?;
-                // Listed twice it would weigh twice, whatever its spelling.
-                if validators.iter().any(|v: &Validator| v.id == id) {
-                    return Err(format!("genesis: validators lists {text} twice"));
-                }
-                validators.push(Validator { id, weight: 1 });
-            }
-        }
-        Some(_) => return Err("genesis: validators must be an array".to_owned()),
-    }
+    let validators = parse_validators(&v)?;
+    check_stake(&validators, &params)?;
     Ok(Genesis {
         chain_id,
         fee_schedule: vec![],
@@ -232,6 +211,104 @@ pub fn parse_genesis(text: &str) -> Result<Genesis, String> {
         }
         .to_bytes(),
     })
+}
+
+/// The genesis `validators` (spec 15 §2), in the order listed: each a
+/// `0x` id, of weight 1, or `{"id", "weight"}` with its weight, its stake in
+/// gwei. Without the field, the development node alone.
+fn parse_validators(v: &Value) -> Result<Vec<Validator>, String> {
+    let entries = match v.get("validators") {
+        None => {
+            return Ok(vec![Validator {
+                id: orange_node::validator_id(&dev_key()),
+                weight: 1,
+            }]);
+        }
+        Some(Value::Array(entries)) => entries,
+        Some(_) => return Err("genesis: validators must be an array".to_owned()),
+    };
+    let mut validators: Vec<Validator> = Vec::new();
+    for entry in entries {
+        let text = entry
+            .get("id")
+            .unwrap_or(entry)
+            .as_str()
+            .ok_or("genesis: validator ids must be strings")?;
+        let bytes = orange_rpc::methods::parse_hex(text)
+            .ok()
+            .ok_or("genesis: validator id must be 0x hex")?;
+        let id = <[u8; 32]>::try_from(bytes)
+            .ok()
+            .ok_or("genesis: validator id must be 32 bytes")?;
+        // Listed twice it would weigh twice, whatever its spelling.
+        if validators.iter().any(|v| v.id == id) {
+            return Err(format!("genesis: validators lists {text} twice"));
+        }
+        let weight = match entry {
+            Value::Object(fields) => parse_weight(text, fields)?,
+            _ => 1,
+        };
+        validators.push(Validator { id, weight });
+    }
+    Ok(validators)
+}
+
+/// The weight of the `validators` entry `fields`, which names validator `id`.
+fn parse_weight(id: &str, fields: &serde_json::Map<String, Value>) -> Result<u64, String> {
+    if let Some(other) = fields.keys().find(|k| *k != "id" && *k != "weight") {
+        return Err(format!(
+            "genesis: validator {id} has a field \"{other}\"; an entry has \"id\" and \"weight\""
+        ));
+    }
+    let weight = fields.get("weight").ok_or(format!(
+        "genesis: validator {id} names no weight; list a plain id for a weight of 1"
+    ))?;
+    match parse_gwei(weight) {
+        Some(0) => Err(format!(
+            "genesis: validator {id} has weight 0; a weight is a stake in gwei, at least 1"
+        )),
+        Some(weight) => Ok(weight),
+        None => Err(format!(
+            "genesis: the weight of validator {id} must be a stake in whole gwei, a number or a decimal or 0x hex string, at most {}",
+            u64::MAX
+        )),
+    }
+}
+
+/// An amount of gwei that fits a weight: a JSON number, or a decimal or
+/// `0x` hex string.
+pub(crate) fn parse_gwei(value: &Value) -> Option<u64> {
+    match value {
+        Value::String(s) => parse_number_text(s).and_then(|n| u64::try_from(n).ok()),
+        other => other.as_u64(),
+    }
+}
+
+/// Refuses a genesis stake that some sum in the chain cannot hold: the total
+/// weight, which governance tallies count in a `u64` (spec 13 §9.3), and,
+/// with staking, the balance of the staking address, which `kernel_init`
+/// credits with the stake on top of what `alloc` gives it (spec 15 §2).
+fn check_stake(validators: &[Validator], params: &GenesisParams) -> Result<(), String> {
+    let total = validators
+        .iter()
+        .try_fold(0u64, |sum, v| sum.checked_add(v.weight))
+        .ok_or(format!(
+            "genesis: the validators' weights add up to more than {} gwei",
+            u64::MAX
+        ))?;
+    if params.staking.epoch_blocks == 0 {
+        return Ok(());
+    }
+    let stake = u128::from(total) * GWEI;
+    for a in &params.allocations.0 {
+        if a.address == STAKING_ADDRESS && a.balance.checked_add(stake).is_none() {
+            return Err(format!(
+                "genesis: the validators' stake of {stake} wei on top of the {} wei allocated to the staking address does not fit a balance",
+                a.balance
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// One `alloc` entry: a balance alone, or a geth-style account object

@@ -30,6 +30,10 @@ With `epoch_blocks = 0` the genesis validator set is the only set, its weights a
 
 With `epoch_blocks = L > 0`, `kernel_init` registers every member of `Genesis.validators` as a validator (§3.4) with stake `weight × 10^9` wei, its account the last 20 bytes of its id, and its encryption key the `dkg_key` that `keys` lists for its id (none if absent). It credits the total genesis stake to the staking address's balance, stores the genesis set as the set of epoch 0, and, if `P > 0`, schedules epoch 0's DKG run (§6.1). `kernel_init` traps, so the chain never starts, when `4·P > L`, when the genesis set has more than 256 members, when any `dkg_key` that `keys` lists, for a member of the genesis set or not, is not a valid encryption key (§3.2), when `keys` lists an id twice, or, with `P > 0`, when `K = 0` or `unbonding_epochs ≤ K + HANDOFF_EPOCHS`, `HANDOFF_EPOCHS = 1` (§6.7).
 
+The `orange` command reads the genesis set from the genesis JSON's `validators`, an array in set order, so in leader rotation (08 §2). An entry is a validator id (`0x` and 64 hex digits), whose weight is 1, or an object `{"id": "0x…", "weight": "50000000000000000"}`, whose `weight` is in gwei like every weight (§1): a decimal or `0x` hex string or a JSON integer, at least 1 and at most `2^64 − 1`. The two forms may be mixed, and an entry that names weight 1 is the same as the id alone. The command refuses an id listed twice in either form, an entry with any other field, weights whose sum is above `2^64 − 1`, where governance tallies saturate (13 §9.3), and, with staking, a total stake that does not fit a `u128` on top of what `alloc` gives the staking address.
+
+The genesis stake is not taken from any allocation: with staking, the supply at genesis is the sum of the `alloc` balances plus `Σ weight · 10^9` wei, so a chain with a fixed supply allocates that much less. Without staking weights only weigh votes and nothing is credited. A genesis validator whose weight is below `max(min_stake, 1 gwei)` is in the set of epoch 0 and is not selected again until it bonds more (§4).
+
 ## 3. The staking address
 
 ### 3.1 Interface
