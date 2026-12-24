@@ -12,12 +12,14 @@ The chain store holds, for one chain:
 
 | What | Keyed by | Content |
 |---|---|---|
-| the flat state | the stored key (10 §2) | its value, keys under `local/` included |
-| trie nodes | node hash | the 65-byte preimage of spec 10 §4 and a reference count: how many live parents and roots name the node |
-| history | `(key, version)` | what the key held before the span of `version` first wrote it: absent, or the value; no row for version 0, before which nothing is read |
-| writes | `(version, key)` | the keys each version's span wrote, to prune by; no row for version 0 |
-| versions | version | the header root the version's trie is kept for (for version 0 the genesis header's, 20 §3.4, or the state's own root under a kernel that stores no genesis block; none when the kernel asked for no root in that block, and none for a version loaded from a snapshot), the number of keys its span wrote (0 for version 0, whose span keeps no history), and the number of committed entries it holds |
-| metadata | name | the latest and oldest versions kept, the root of the current trie, the code hash of the kernel that wrote last, the genesis root, the format |
+| the flat state | the stored key (10 §2) | its *marks* (§3.4) and its value, keys under `local/` included |
+| deleted keys | the stored key | the marks of a key the state no longer holds and a kept version may still have held |
+| trie nodes | chunk id | up to 64 nodes written by one transaction (§3.1): for each, the two hashes of its spec 10 §4 preimage and, for a branch, the places of its two children |
+| stale nodes | `(version, part)` | the places of up to 500 nodes that no version after `version` reaches (§3.2) |
+| dead nodes | chunk id | which nodes of the chunk are dropped though still in its row, and which nodes the row holds (§3.3) |
+| history | `(version, batch, first key)` | a run of *records* in key order, one for each committed key the span of `version` wrote: what the key held before the span first wrote it, absent or the value, and the marks it had then; no record for version 0, before which nothing is read |
+| versions | version | the header root the version's trie is kept for (for version 0 the genesis header's, 20 §3.4, or the state's own root under a kernel that stores no genesis block; none when the kernel asked for no root in that block, and none for a version loaded from a snapshot) and the place of that root, the number of keys its span wrote (0 for version 0, whose span keeps no history), and the number of committed entries it holds |
+| metadata | name | the latest and oldest versions kept, the root of the current trie and its place, the next chunk id, the number of nodes held, the number of keys the open span has flushed, the number of committed entries, the code hash of the kernel that wrote last, the genesis root, the format |
 
 A *version* is a sealed block height: the genesis state is version 0, and each executed block seals its height. The *span* of version `v` is everything written since version `v − 1` was sealed: the block's execution, the finalization and kernel-switch writes before it, and nothing after it. History and tries keep the semantics of spec 20 §5.1: reading as version `v` yields the committed entries as they were when `v` was sealed, and the trie of `v` is the one behind the root of block `v`'s header, which the kernel asked for before its bookkeeping writes (06 §5).
 
@@ -25,21 +27,46 @@ Receipts, transactions and block headers are chain state (`receipt/`, `txraw/`, 
 
 ## 3. Trie nodes
 
-### 3.1 Content addressing
+### 3.1 Places
 
-Nodes are stored under their hash, so a node shared by many versions is stored once, and a trie is opened from its root alone: the host reads a node when a path first passes through it (an update or a proof), never the whole trie. A node opened over its store therefore starts in constant time whatever the size of the state, and the memory it uses grows with the paths it touches.
+A node is stored under its *place*, `chunk · 64 + slot`, not under its hash. A *chunk* is a row of up to 64 nodes and up to 4 056 bytes of them, 64 for a leaf and 80 for a branch, which fills one page of the engine; chunk ids start at 1 and only grow, so 0 is the place of no node, and no node is ever written where another kept one lies. The nodes a transaction creates fill consecutive chunks, those nearest the root first. Hashes fall anywhere, so nodes kept under their hashes each dirty a page of their own, and more of them as the table grows: before format 2 a full block of 32 000 new nodes wrote 838 MiB of pages for 4.3 MiB of rows.
 
-### 3.2 Reference counts
+A branch's row gives the places of its children and a version's row the place of its root, so a trie is opened from its root and the root's place alone: the host reads a node when a path first passes through it (an update or a proof), never the whole trie. A node opened over its store therefore starts in constant time whatever the size of the state, and the memory it uses grows with the paths it touches. The host hashes every node it reads and compares it with the hash its parent, version row or metadata names; another node at that place is corruption, and it stops.
 
-A node's count is the number of nodes among the kept tries that name it as a child, plus the roots that name it: one for each version whose header root it is, and one for the root of the current state. Sealing a version writes the nodes its span created, each counting one reference for every child it names, and one reference for the version's root and one for the current root, giving back the previous current root's reference. The nodes a span created all lie on the paths of the keys the span wrote, so the host writes them by walking those paths from the root and stopping at the first node whose row exists and was not written on that walk: its subtree is on disk and counted.
+The same node may be stored at two places: a write that restores an older value makes a new leaf and new branches above it, whatever older versions hold. A node is written after its children have places: a branch that names a child without a place in a chunk written by this or an earlier transaction is refused as corruption before anything is committed.
 
-Pruning a version (§8) gives its root's reference back; a node whose count reaches zero is deleted and gives back the references it held. A node two versions share by hash keeps the count both gave it, so a write that restores an older value restores an older node without confusing the counts.
+### 3.2 Stale nodes
+
+An update replaces the nodes on one path and leaves the others where they are, so what a transaction creates and what it leaves behind both follow from comparing tries position by position, without a count on any node. Let `S` be the trie as of the last commit, `H` the trie behind the header root of the version being sealed, when it has one, and `T` the trie of the state as it is now. A transaction writes the nodes of `H` and `T` that have no place yet, and lists as *stale*, under the last version that may reach them:
+
+- sealing `v`: the nodes of `S` in neither `H` nor `T`, under `v − 1`; the nodes of `H` not in `T`, under `v`;
+- writing without sealing (§4): the nodes of `S` not in `T`, under the latest version.
+
+Each node leaves the current trie once, so each is listed once.
+
+### 3.3 Dropping nodes
+
+Pruning the versions below `oldest` (§8) drops the nodes listed under them. A chunk's row is rewritten without its dropped nodes only once at least half of the nodes it holds are dropped, and deleted once all are; until then the dead-node row marks them. The nodes a block replaces were mostly written together, so most of their chunks go whole. A listed node that its chunk does not hold is corruption.
+
+### 3.4 Marks and history
+
+The *marks* of a committed key say which versions wrote it: 12 bytes, a bucket number `b` (`u32`) and 64 bits, bit `i` for version `64·b + i`, for the bucket of its last write. A record of the history keeps the marks the key had before that write, so marks and records chain back through the buckets. Marks of 0 and no bits are those of a key no kept span wrote: a key of the genesis or of a loaded snapshot. A key's value as of version `v` is its value now unless its marks, or those the chain leads to, name a version above `v`; it is then what the record of the lowest such version says. A deleted key keeps its marks in the deleted-key table; writing it again takes them back.
+
+A span may be written by several transactions (§4). Each packs its records into runs of its own *batch*, 0 for the span's first, in rows of about 3 900 bytes keyed by their first key (a longer record has a row to itself); a key already marked with the span's version gets no second record, so the record holds what the span's first write replaced. So the history of a version lies together: writing it and dropping it touch the pages of its size, not one page per key.
+
+Pruning to `oldest` drops the records of the versions up to `oldest` and, for each key among them, its deleted-key row when its last write is at or below `oldest`: no kept version reads that key.
+
+### 3.5 Format
+
+The metadata's format number names this layout: 2. Format 1 kept nodes under their hashes with reference counts and a history row per key and version. The host reads the number before it writes or compacts anything: a file of another format, or a database without one, is refused and left as it was. There is no conversion. The way back is to join from a snapshot (§7.3, §7.4) into a new data directory, with the old host stopped; a validator that does so starts under the signing guard (08 §7b).
 
 ## 4. Atomicity
 
-One transaction seals a version: the span's writes to the flat state, its history rows and write rows, the trie nodes it created with their counts, the version row and the metadata, committed together and synced to disk before the host goes on. A crash before the commit leaves the store exactly as the version before left it; a crash after it leaves the version whole. Nothing is ever torn.
+One transaction seals a version: the span's writes to the flat state, its history records, the trie nodes it created, the lists of those it left behind, the version row and the metadata, committed together and synced to disk before the host goes on. A crash before the commit leaves the store exactly as the version before left it; a crash after it leaves the version whole. Nothing is ever torn.
 
-Between seals the host buffers the kernel's writes in memory and reads through them, so a kernel call sees what the calls before it wrote whether or not a version has been sealed since. Two more transactions write the buffer without sealing: after `kernel_stf_finalize_block` (the finalized height, under `local/`) and after `kernel_migrate` (the switch record of spec 13 §5, with the code hash of the new kernel as the kernel that writes from then on). A crash between a block's seal and its finalization write loses the finalized height only, which §5 recovers.
+Between seals the host buffers the kernel's writes in memory and reads through them, so a kernel call sees what the calls before it wrote whether or not a version has been sealed since. Two more transactions write the buffer without sealing: after `kernel_stf_finalize_block` (the finalized height, under `local/`) and after `kernel_migrate` (the switch record of spec 13 §5, with the code hash of the new kernel as the kernel that writes from then on). A crash between a block's seal and its finalization write loses the finalized height only, which §5 recovers. Pruning (§8) is a transaction of its own, or several, each forgetting at most 64 versions and writing the new oldest version with the deletions; a crash between them leaves a store that keeps more versions than its window, whole.
+
+When a commit returns an error, or its result cannot be read back, the host cannot know whether it reached the disk. The store then refuses every further write until it is opened again, since a second try would build on the state before a block that may have landed; reads go on answering from the last commit known whole.
 
 The write of a block that fails (the disk refuses, or, in a test build, an injected fault drops the transaction: `Fault::DropNextCommit` exists only with the store's `fault-injection` feature, which the node's tests turn on and no release build has) halts the node: every later step reports the failure, nothing the failing step queued for peers is sent (its driver state never reached the driver store, so a restarted node could otherwise sign differently in a view it had signed in), the block is not on disk, and the driver's tables already say it was finalized, so the node restarts over the store, where §5 takes it up again. The reference implementation's engine is `redb` (codex ADR 0037): one file, copy-on-write B-trees, a commit that is durable when it returns.
 
@@ -148,7 +175,7 @@ A chain with a threshold key makes a fresh key set every epoch and hands off to 
 
 ## 8. Bounds and telemetry
 
-The window of spec 20 §5.1 bounds the store: after each seal the host prunes the versions below the oldest the window keeps, deleting their history rows and giving their roots back (§3.2), so the file holds the current state, the nodes the kept roots reach and the history of the window; with `--archive` nothing is pruned. The file does not shrink when rows are deleted: the engine reuses freed pages, and when a file opens with more freed bytes than live ones plus 8 MiB the host compacts it, giving the space back. The engine's page cache is bounded at `CACHE_BYTES` (64 MiB) per store: the engine caches the pages a commit writes as well as those it reads, and at its own default of 1 GiB a node's memory grows with every block it writes until it holds a gigabyte, most of it pages written once and never read again.
+The window of spec 20 §5.1 bounds the store: after each seal the host prunes the versions below the oldest the window keeps, deleting their history and the nodes only they reached (§3.3, §3.4), so the file holds the current state, the nodes the kept roots reach and the history of the window; with `--archive` nothing is pruned. The file does not shrink when rows are deleted: the engine reuses freed pages, and when a file opens with more freed bytes than live ones plus 8 MiB the host compacts it, giving the space back. The engine's page cache is bounded at `CACHE_BYTES` (64 MiB) per store: the engine caches the pages a commit writes as well as those it reads, and at its own default of 1 GiB a node's memory grows with every block it writes until it holds a gigabyte, most of it pages written once and never read again.
 
 ### 8.1 Retention of the driver's tables
 
@@ -162,7 +189,7 @@ The driver's state, the entry and tip certificates, equivocation evidence and th
 
 ### 8.2 Telemetry
 
-Telemetry (11 §4) reports `orange_store_size_bytes`, the file's size; `orange_store_write_bytes_total`, the bytes of keys, values and nodes written since the node opened, whose increase per block is the store's write amplification; `orange_store_versions`, the versions kept; `orange_store_nodes`, the trie nodes held; and `orange_node_open_seconds`, the time from opening the store to the node being ready. Measured on 2026-10-22 on the reference host (release build, one validator, one transfer per block; `crates/orange-node/tests/store.rs` prints the open time, codex ADR 0037 has the method): a block writes about 8.8 KB to the store over a small state, of which some 64 trie nodes of 101 bytes (the paths of the keys the block and its bookkeeping changed, in the header's trie and in the current one) and the rest keys, values, history and version rows, beside the transaction's own 99 bytes; 11.4 KB per block over the 500 blocks of an archive node, and 15.3 KB over a state of 20 000 accounts, where the paths are deeper. A node reopens in 15 to 18 ms at height 51 or 501, with 52 or 502 versions kept, over one account or 20 000.
+Telemetry (11 §4) reports `orange_store_size_bytes`, the file's size; `orange_store_write_bytes_total`, the bytes of keys, values and nodes written since the node opened, whose increase per block is the store's write amplification; `orange_store_versions`, the versions kept; `orange_store_nodes`, the trie nodes held, those only versions since pruned or about to be pruned reach included until a prune drops them; and `orange_node_open_seconds`, the time from opening the store to the node being ready. Measured on 2026-10-22 on the reference host (release build, one validator, one transfer per block; `crates/orange-node/tests/store.rs` prints the open time, codex ADR 0037 has the method): a block writes about 8.8 KB to the store over a small state, of which some 64 trie nodes of 101 bytes (the paths of the keys the block and its bookkeeping changed, in the header's trie and in the current one) and the rest keys, values, history and version rows, beside the transaction's own 99 bytes; 11.4 KB per block over the 500 blocks of an archive node, and 15.3 KB over a state of 20 000 accounts, where the paths are deeper. A node reopens in 15 to 18 ms at height 51 or 501, with 52 or 502 versions kept, over one account or 20 000.
 
 ## 9. Not in version 0
 
