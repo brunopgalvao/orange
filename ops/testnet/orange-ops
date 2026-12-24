@@ -8,12 +8,15 @@
 # usage: orange-ops [--dry-run] [--inventory <file>] [--hosts a,b] [--role r] <command> [args]
 #
 #   hosts                         the hosts, as parsed
-#   render <dir>                  each host's node.env, and prometheus.yml, into <dir>
+#   render <dir>                  each host's node.env, and prometheus.yml, into <dir>, with
+#                                 ORANGE_GENESIS_HASH from the environment
 #   install --binary <orange>       orange-host, the systemd unit and the binary on every host
 #   configure --network <dir>     genesis.json, kernel.elf and genesis.hash from <dir>,
 #                                 node.env, each host's key from the inventory; check-config
 #   start | stop | restart | status
-#   rolling-restart               one host at a time, each healthy and caught up before the next
+#   rolling-restart               one host at a time, each healthy and caught up before the next;
+#                                 says how many equivocations each had counted, which its
+#                                 restart resets
 #   upgrade-binary --binary <orange>  install-binary everywhere, then a rolling restart
 #   rollback                      the previous binary everywhere, then a rolling restart
 #   health                        orange doctor on every host, and that they agree on a finalized block
@@ -24,6 +27,10 @@
 #   resources                     every node's pid, RSS, CPU time, data size and p2p bytes
 #   prometheus                    a Prometheus configuration scraping every node
 #   ansible-inventory             the hosts as an Ansible INI inventory
+#
+# --hosts and --role narrow a command to some hosts; a name the inventory
+# does not list, or a selection of no host, is an error, and so is an option
+# after the command.
 #
 # Inventory (default ./inventory), one host per line, '#' comments:
 #
@@ -85,6 +92,11 @@ COMMAND=${1:-}
 shift
 # The command's own arguments: parsing the inventory reuses "$@".
 ARGS=("$@")
+# After the command an option would be passed over, and `stop --hosts a` would
+# stop every host.
+for a in ${ARGS[@]+"${ARGS[@]}"}; do
+    case "$a" in --dry-run | --inventory | --hosts | --role) die "$a goes before the command" ;; esac
+done
 
 # --- the inventory -------------------------------------------------------
 
@@ -148,6 +160,15 @@ index_of() {
     done
     die "no host $1 in $INVENTORY"
 }
+
+# A name or a role that selects nothing is a mistake, not nothing to do.
+if [ -n "$ONLY_HOSTS" ]; then
+    while IFS= read -r name; do
+        [ -z "$name" ] || index_of "$name" >/dev/null
+    done <<<"$(tr ',' '\n' <<<"$ONLY_HOSTS")"
+fi
+case "$ONLY_ROLE" in '' | validator | rpc | bootnode) ;; *) die "role $ONLY_ROLE is not validator, rpc or bootnode" ;; esac
+[ -n "$(selected)" ] || die "${ONLY_HOSTS:+--hosts $ONLY_HOSTS }${ONLY_ROLE:+--role $ONLY_ROLE }select no host of $INVENTORY"
 
 local_root() { opt "$1" root "$LOCAL/${NAMES[$1]}"; }
 
@@ -347,14 +368,40 @@ top_finalized() {
 }
 
 rolling_restart() {
-    local i floor
+    local i floor counted
     for i in $(selected); do
-        log "${NAMES[i]}: restarting"
+        # The restart sets the node's count to zero, and what this one saw a
+        # host before it do would go unsaid.
+        if [ "$DRY" = 1 ]; then
+            on "$i" equivocations
+        else
+            counted=$(on "$i" equivocations 2>/dev/null) || counted=unknown
+            log "${NAMES[i]}: restarting, equivocations counted: $counted"
+        fi
         on "$i" restart
         [ "$DRY" = 0 ] || continue
         floor=$(top_finalized "$i")
         wait_host "$i" "$floor"
     done
+}
+
+# Whether tar $1 is whole and holds a key directory and, with $2, a file in it.
+holds_keys() { tar -tf "$1" 2>/dev/null | grep "^keys/${2:+.}" >/dev/null; }
+
+# Writes a tar of host $1's key directory to file $2, whole or not at all:
+# an earlier backup there may be the last copy of a dead host's key, and the
+# key directory of a host installed again in its place is empty. Where no
+# backup holds a key, an empty one is no loss: an observer may have none.
+backup_keys() {
+    local tmp
+    tmp=$(mktemp "$2.XXXXXX") || return 1 # mode 0600
+    if on "$1" backup-keys >"$tmp" && holds_keys "$tmp" &&
+        { holds_keys "$tmp" key || ! holds_keys "$2" key; } && mv -f "$tmp" "$2"; then
+        return 0
+    fi
+    rm -f "$tmp"
+    echo "${NAMES[$1]}: no backup taken; what $2 held before is untouched" >&2
+    return 1
 }
 
 # --- commands ------------------------------------------------------------
@@ -419,7 +466,13 @@ case "$COMMAND" in
         for f in genesis.json kernel.elf genesis.hash; do
             [ "$DRY" = 1 ] || [ -f "$network/$f" ] || die "$network/$f: missing"
         done
-        hash=$(cat "$network/genesis.hash" 2>/dev/null || echo "0x<published hash>")
+        if [ -f "$network/genesis.hash" ]; then
+            hash=$(cat "$network/genesis.hash")
+            # An empty one would leave every host with nothing to check against.
+            [[ $hash =~ ^0x[0-9a-f]{64}$ ]] || die "$network/genesis.hash: '$hash' is not a genesis hash (0x and 64 lower-case hex digits)"
+        else
+            hash="0x<published hash>" # a dry run
+        fi
         tmp=$(mktemp -d)
         trap 'rm -rf "$tmp"' EXIT
         for i in $(selected); do
@@ -488,11 +541,13 @@ case "$COMMAND" in
     backup-keys)
         out=${1:?backup-keys <dir>}
         do_run mkdir -p "$out"
+        failed=
         for i in $(selected); do
             if [ "$DRY" = 1 ]; then on "$i" backup-keys; else
-                (umask 077 && on "$i" backup-keys >"$out/${NAMES[i]}-keys.tar")
+                backup_keys "$i" "$out/${NAMES[i]}-keys.tar" || failed+=" ${NAMES[i]}"
             fi
         done
+        [ -z "$failed" ] || die "backup-keys failed on:$failed"
         [ "$DRY" = 1 ] || echo "key backups in $out (mode 0600): move them offline"
         ;;
     resources) for i in $(selected); do on "$i" resources; done ;;

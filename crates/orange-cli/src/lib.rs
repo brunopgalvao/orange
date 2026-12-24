@@ -212,6 +212,10 @@ pub fn parse_genesis(text: &str) -> Result<Genesis, String> {
                 let id = <[u8; 32]>::try_from(bytes)
                     .ok()
                     .ok_or("genesis: validator id must be 32 bytes")?;
+                // Listed twice it would weigh twice, whatever its spelling.
+                if validators.iter().any(|v: &Validator| v.id == id) {
+                    return Err(format!("genesis: validators lists {text} twice"));
+                }
                 validators.push(Validator { id, weight: 1 });
             }
         }
