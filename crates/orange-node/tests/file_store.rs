@@ -11,7 +11,6 @@ mod support;
 
 use std::sync::OnceLock;
 
-use orange_abi::Encode;
 use orange_abi::chain::{
     Allocation, CallRequest, CallResult, GenesisParams, Receipt, StorageSlot, call_status,
 };
@@ -20,9 +19,11 @@ use orange_abi::files::{
     CHUNK_LEN, GATEWAY_KEY, MAX_CHUNKS, PUT_SELECTOR, StoreCall, chunk_key, encode_bytes, error,
 };
 use orange_abi::modules::{
-    self, CallContext, Install, MODULE_ADDRESS, ModuleCall, ModuleQuery, Write, capability,
+    self, CallContext, Install, MODULE_ADDRESS, ModuleCall, ModuleOutput, ModuleQuery, Write,
+    capability,
 };
 use orange_abi::types::{Genesis, ModuleInstall, QueryResult};
+use orange_abi::{Decode, Encode};
 use orange_host::code::code_key;
 use orange_host::hash::keccak256;
 use orange_host::{Executor, Flags, ModuleCache};
@@ -276,6 +277,12 @@ fn only_the_gateway_is_served() {
         let receipt = include(&mut node, &wallet.tx(nonce, STORE, 0, GAS, data));
         assert_eq!(receipt.status, 0);
     }
+    // The caller is checked before the value.
+    let r = call(&mut node, wallet.address, STORE, 1, &calls[0]);
+    assert_eq!(
+        (r.status, &r.output[..]),
+        (call_status::REVERT, &error::NOT_GATEWAY[..])
+    );
     assert_eq!(get(&mut node, 1, 0), Some(b"kept".to_vec()));
     // A module runs only as its own account.
     let data = through(
@@ -527,7 +534,8 @@ fn governance_installs_the_module() {
 }
 
 /// The VM gas the module uses for `data` from the gateway, run directly on
-/// a host executor over `held`, the chunk 0 of slot 1.
+/// a host executor over `held`, the chunk 0 of slot 1. The call must succeed:
+/// the gas of a refusal is no measurement.
 fn module_vm_gas(data: &[u8], held: Option<&[u8]>) -> u64 {
     let mut exec = Executor::new(ModuleCache::default(), ChainState::default());
     let code_hash = keccak256(store());
@@ -550,7 +558,7 @@ fn module_vm_gas(data: &[u8], held: Option<&[u8]>) -> u64 {
         data: data.to_vec(),
         pending: Seq(vec![]),
     };
-    exec.call(
+    let result = exec.call(
         &code_hash,
         ns,
         &input.to_bytes(),
@@ -560,8 +568,10 @@ fn module_vm_gas(data: &[u8], held: Option<&[u8]>) -> u64 {
             privileged: false,
             static_call: true,
         },
-    )
-    .gas_used
+    );
+    let output = ModuleOutput::from_bytes(&result.output).unwrap();
+    assert_eq!(output.status, modules::status::RETURN);
+    result.gas_used
 }
 
 /// The least query budget in which the gateway reads the full chunk 0 of slot 1.
@@ -608,6 +618,8 @@ fn a_full_chunk_s_gas_is_pinned() {
         value: Some(chunk.clone()),
     }]);
     let put_vm = module_vm_gas(&data, None);
+    // The execution measured below with zero bytes is that of any bytes.
+    assert_eq!(module_vm_gas(&zeros, None), put_vm);
     let read = StoreCall::Get { slot: 1, index: 0 }.encode();
     let get_vm = module_vm_gas(&read, Some(&chunk));
 
