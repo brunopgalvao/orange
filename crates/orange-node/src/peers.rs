@@ -202,15 +202,14 @@ pub fn load_saved(path: &Path) -> Vec<SavedPeer> {
         .map_or_else(Vec::new, |saved| saved.0)
 }
 
-/// Writes `bytes` to `path` through a temporary file renamed into place,
-/// so that a crash leaves the old file or the new one.
+/// Writes `bytes` to `path` through a temporary file, synced and renamed
+/// into place, so that a crash or a power cut leaves the old file or the
+/// new one.
 ///
 /// # Errors
-/// If the temporary file cannot be written or renamed.
+/// If the temporary file cannot be written, synced or renamed.
 pub fn write_saved(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    crate::durable::replace(path, bytes)
 }
 
 /// Whether a node can dial `addr`: not unspecified, not multicast, port not 0.
@@ -1014,6 +1013,12 @@ mod tests {
         write_saved(&path, &Seq(saved.clone()).to_bytes()).unwrap();
         assert_eq!(load_saved(&path), saved);
         assert!(!path.with_extension("tmp").exists());
+        // On disk before it took the old file's name: a power cut leaves
+        // one or the other.
+        let steps = crate::durable::tests::steps();
+        assert_eq!(steps[0], ("sync", path.with_extension("tmp")));
+        assert_eq!(steps[1], ("rename", path.clone()));
+        assert_eq!(steps.len(), 3);
         // Cut short, or with bytes after it, it reads as empty.
         let bytes = Seq(saved).to_bytes();
         std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();

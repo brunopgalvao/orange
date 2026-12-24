@@ -756,9 +756,11 @@ impl Exchange {
 
     /// Writes the table's seen entries to the peer file when they changed
     /// since the last write (spec 09 §5a.7); a failed write is tried again
-    /// at the next turn.
+    /// at the next turn. Nothing before the file was read: the table does not
+    /// hold its peers yet, and a transport dropped before its first poll
+    /// would write them away.
     fn save(&mut self) {
-        let Some(path) = &self.peer_file else {
+        let Some(path) = self.peer_file.as_ref().filter(|_| self.restored) else {
             return;
         };
         let bytes = Seq(self.table.saved(self.max_peers)).to_bytes();

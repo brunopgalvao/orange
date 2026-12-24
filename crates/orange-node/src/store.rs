@@ -22,6 +22,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use crate::durable::replace;
+
 /// The latest `PersistState`.
 pub const STATE_FILE: &str = "driver.state";
 
@@ -107,20 +109,6 @@ fn serialize(tables: &Tables) -> Vec<u8> {
     out
 }
 
-/// Writes `bytes` to `name` in `dir` so that a reader sees the old file or
-/// the new one, never a mix: a temporary beside it, synced, then renamed
-/// over it, and the directory synced, without which the rename itself can
-/// be lost to a power cut and the old file come back.
-fn replace(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
-    let path = dir.join(name);
-    let tmp = path.with_extension("tmp");
-    let mut file = File::create(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_data()?;
-    fs::rename(&tmp, &path)?;
-    File::open(dir)?.sync_all()
-}
-
 fn open_journal(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
@@ -193,7 +181,7 @@ impl DriverStore {
         if let Some(state) = state
             && self.last_state.as_deref() != Some(state)
         {
-            replace(&self.dir, STATE_FILE, state)?;
+            replace(&self.dir.join(STATE_FILE), state)?;
             self.last_state = Some(state.to_vec());
         }
         if !self.pending.is_empty() {
@@ -214,7 +202,7 @@ impl DriverStore {
         }
         if self.journal_len > 2 * serialized_len(live) + COMPACTION_SLACK {
             let live_bytes = serialize(live);
-            replace(&self.dir, JOURNAL_FILE, &live_bytes)?;
+            replace(&self.dir.join(JOURNAL_FILE), &live_bytes)?;
             self.journal = open_journal(&self.dir.join(JOURNAL_FILE))?;
             self.journal_len = live_bytes.len() as u64;
         }
