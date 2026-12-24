@@ -53,7 +53,9 @@
 //! and, with `--key-file`, the operator's validator is in the set with the
 //! DKG key its key derives (a validator whose DKG key is wrong would hold
 //! no share); with `--operator`, every card given verifies and is in the
-//! set with its DKG key. It prints what the genesis sets, for the operator
+//! set with its DKG key, and the set holds no validator beyond the cards'
+//! and the `--key-file`'s, so an operator gives every published card and a
+//! validator that nobody published shows. It prints what the genesis sets, for the operator
 //! to read before trusting it.
 //!
 //! `bootnodes` is read by `orange node`, which dials them for peer exchange
@@ -531,6 +533,7 @@ fn verify_command(args: &[String]) -> Result<String, String> {
             .0
     });
     let mut report = format!("{path}: genesis hash {} matches", data(&hash));
+    let mut known = Vec::new();
     if let Some(key) = key_argument(args)? {
         let mine = Operator::of_key(&key, "", None);
         check_listed(&set, keys.as_deref(), &mine.id, &mine.dkg_key, "--key-file")?;
@@ -539,17 +542,19 @@ fn verify_command(args: &[String]) -> Result<String, String> {
             "\n  your validator {} is in the set",
             data(&mine.id)
         );
+        known.push(mine.id);
     }
+    let cards = args_all(args, "--operator");
     let chain_id = v.get("chainId").and_then(Value::as_u64).unwrap_or_default();
-    for card_path in args_all(args, "--operator") {
-        let operator = read_card(&json_file(&card_path)?, chain_id)
-            .map_err(|e| format!("{card_path}: {e}"))?;
+    for card_path in &cards {
+        let operator =
+            read_card(&json_file(card_path)?, chain_id).map_err(|e| format!("{card_path}: {e}"))?;
         check_listed(
             &set,
             keys.as_deref(),
             &operator.id,
             &operator.dkg_key,
-            &card_path,
+            card_path,
         )?;
         let _ = write!(
             report,
@@ -557,6 +562,19 @@ fn verify_command(args: &[String]) -> Result<String, String> {
             operator.name,
             data(&operator.id)
         );
+        known.push(operator.id);
+    }
+    if cards.is_empty() {
+        report.push_str(
+            "\n  no --operator card given: the other validators of the set are not checked",
+        );
+    } else if let Some(v) = set.validators.0.iter().find(|v| !known.contains(&v.id)) {
+        return Err(format!(
+            "{path}: validator {} is in the genesis set but on no card given: give the card of every operator, or the genesis holds a validator that none of them runs",
+            data(&v.id)
+        ));
+    } else {
+        report.push_str("\n  every validator of the set is on a card given or your own");
     }
     report.push('\n');
     report.push_str(&summary(&text));

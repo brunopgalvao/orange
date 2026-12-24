@@ -222,11 +222,40 @@ fn operators_assemble_and_verify_a_genesis() {
         &ops[0].1,
         "--operator",
         &ops[1].1,
+        "--operator",
+        &ops[2].1,
     ])
     .unwrap();
     assert!(said.contains("operator op-0 (0x"), "{said}");
     assert!(said.contains("operator op-1 (0x"), "{said}");
+    assert!(
+        said.contains("every validator of the set is on a card given or your own"),
+        "{said}"
+    );
     assert!(said.contains("governance \"0x1a642f0e3c3af545e7acbd38b07251b3990914f1\" (key track)"));
+    // The cards name the whole set: a validator on none of them is refused,
+    // unless it is the operator's own, whose key says so.
+    let two = [
+        "verify",
+        "--genesis",
+        &out,
+        "--kernel",
+        &kernel,
+        "--hash",
+        &hash,
+        "--operator",
+        &ops[0].1,
+        "--operator",
+        &ops[1].1,
+    ];
+    let third = data(&orange_node::validator_id(&keys[2]));
+    assert_eq!(
+        genesis(&two),
+        Err(format!(
+            "{out}: validator {third} is in the genesis set but on no card given: give the card of every operator, or the genesis holds a validator that none of them runs"
+        ))
+    );
+    genesis(&[&two[..], &["--key-file", &ops[2].0]].concat()).unwrap();
     // `--genesis-time` sets the launch time, which changes the chain.
     let later = path(&dir, "later.json");
     let said = genesis(&[
@@ -697,6 +726,14 @@ fn every_ceremony_mistake_is_named() {
             .unwrap_err()
             .to_lowercase(),
         format!("genesis: staking.keys lists validator {id} twice")
+    );
+    // So is a validator listed twice, which would weigh twice.
+    let mut v = read_json(&out);
+    v["validators"] = json!([id, upper]);
+    write_json(&tampered, &v);
+    assert_eq!(
+        genesis(&["hash", "--genesis", &tampered, "--kernel", &kernel]),
+        Err(format!("genesis: validators lists {upper} twice"))
     );
     let mut v = read_json(&out);
     let ours = v["staking"]["keys"][&id].clone();

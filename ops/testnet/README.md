@@ -58,10 +58,10 @@ Roles: **operators** (one per validator) and one **coordinator**, who may also b
 
    ```sh
    orange genesis verify --genesis genesis.json --kernel kernel.elf --hash 0x<published> \
-       --key-file validator.key [--operator op-b.json ...]
+       --key-file validator.key --operator op-a.json --operator op-b.json ...   # every published card
    ```
 
-   It recomputes the genesis hash under the kernel, checks the operator's own validator is in the set with the DKG key its key derives (a wrong DKG key would leave that validator without a share), checks any cards given, and prints the parameters for a human to read: name, chain id, genesis time, slot, epochs, governance, fees, bootnodes. The genesis hash covers every chain parameter, the name included (spec 20 §3.4); it does not cover `bootnodes`, which are only first addresses to dial: a peer of another chain fails the handshake (spec 09 §3).
+   It recomputes the genesis hash under the kernel, checks the operator's own validator is in the set with the DKG key its key derives (a wrong DKG key would leave that validator without a share), checks that the cards given are in the set and that the set holds nobody else (so give every published card: without them only the number of validators printed shows one that the coordinator added), and prints the parameters for a human to read: name, chain id, genesis time, slot, epochs, governance, fees, bootnodes. The genesis hash covers every chain parameter, the name included (spec 20 §3.4); it does not cover `bootnodes`, which are only first addresses to dial: a peer of another chain fails the handshake (spec 09 §3).
 
 ## 3. What to provision per host
 
