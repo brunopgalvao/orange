@@ -38,7 +38,8 @@
 #   /etc/orange/keys/node.key           an observer's lasting node key (0600)
 #   /var/lib/orange/                    the data directory: driver.state,
 #                                     persist.log, chain.redb, peers.records,
-#                                     snapshots/
+#                                     snapshots/, joining (orange-host's, on a
+#                                     host with ORANGE_JOIN=sync)
 #   /var/log/orange/node.log            the log in process mode (systemd: journald)
 #   /run/orange/node.pid                the pid in process mode
 #
@@ -129,7 +130,13 @@ field() { sed -n "s/.*\"$1\":\"\\(0x[0-9a-fA-F]*\\)\".*/\\1/p" | head -n 1; }
 # Whether a node has run here with its state loaded: its driver state, which
 # it first writes then. A node lays chain.redb out before it asks its peers
 # for a snapshot, so that file is there after a first start that failed too.
-state_loaded() { [ -f "$DATA/driver.state" ]; }
+# A host that lost its chain.redb and kept its driver state (spec 08 §7) joins
+# again: `run` leaves the file `joining` then, and the driver state counts once
+# it was written after it.
+state_loaded() {
+    [ -f "$DATA/chain.redb" ] && [ -f "$DATA/driver.state" ] &&
+        { [ ! -f "$DATA/joining" ] || [ "$DATA/driver.state" -nt "$DATA/joining" ]; }
+}
 
 # The `orange node` command line, one word per line.
 node_args() {
@@ -376,6 +383,10 @@ case "$command" in
     args) node_args ;;
     check-config) check_config ;;
     run)
+        if [ "${ORANGE_JOIN:-}" = sync ] && [ ! -f "$DATA/chain.redb" ]; then
+            mkdir -p "$DATA"
+            : >"$DATA/joining"
+        fi
         args=()
         while IFS= read -r word; do args+=("$word"); done < <(node_args)
         exec "${args[@]}"

@@ -142,6 +142,56 @@ fn a_late_joiner_syncs_until_its_state_is_loaded() {
     assert!(!args(), "a node that holds a chain asks for a snapshot");
 }
 
+/// A host that lost its chain store and kept its driver state, which says
+/// what a validator has signed, joins again, until a start has loaded a
+/// state: the driver state it kept says nothing about that.
+#[test]
+fn a_host_that_lost_its_chain_store_syncs_again() {
+    let hosts = Hosts::new(
+        "rejoin",
+        "late rpc local 127.0.0.1:1 127.0.0.1:2 join=sync trust=127.0.0.1:3\n",
+    );
+    let data = hosts.host("late").join("var/lib/orange");
+    let syncs = || {
+        let (ok, args) = hosts.on("late", &["args"]);
+        assert!(ok, "{args}");
+        args.contains("--sync-from-peers\n")
+    };
+    let state = data.join("driver.state");
+    let written = |seconds_from_now: i64| {
+        std::fs::write(&state, "x").unwrap();
+        let shift = std::time::Duration::from_secs(seconds_from_now.unsigned_abs());
+        let now = std::time::SystemTime::now();
+        let at = if seconds_from_now < 0 {
+            now - shift
+        } else {
+            now + shift
+        };
+        let file = std::fs::File::options().write(true).open(&state).unwrap();
+        file.set_modified(at).unwrap();
+    };
+    std::fs::create_dir_all(&data).unwrap();
+    written(-60);
+    assert!(syncs(), "a host without a chain store does not sync");
+    // A node that lays its chain store out and stops at the sync.
+    std::fs::write(
+        hosts.host("late").join("opt/orange/bin/orange"),
+        format!(
+            "#!/bin/sh\n[ \"$1\" = node ] || {{ echo 1:0xaa; exit 0; }}\necho \"$@\"\n: >'{}'\nexit 1\n",
+            data.join("chain.redb").display()
+        ),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let (ok, said) = hosts.on("late", &["run"]);
+        assert!(!ok && said.contains("--sync-from-peers"), "{said}");
+        assert!(data.join("chain.redb").exists());
+    }
+    // One that loads a state writes its driver state after that.
+    written(60);
+    assert!(!syncs(), "a node that holds a chain asks for a snapshot");
+}
+
 /// A rollback that stopped at one host is run again: the hosts it reached
 /// stay on the binary they went back to.
 #[test]

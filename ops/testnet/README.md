@@ -97,6 +97,7 @@ Disk grows with state and with the snapshots a serving node keeps (two epochs' w
     chain.redb                                the chain store (spec 22)
     peers.records                             the persisted peer table (spec 09 §5a.7)
     snapshots/                                snapshots served to joining nodes
+    joining                                   when a `join=sync` host last started without a chain.redb
 ```
 
 `node.env` (rendered from the inventory; every variable is documented at the top of `orange-host`):
@@ -154,7 +155,7 @@ orange devnet wait --rpc <all rpcs> --caught-up --no-equivocations
 
 `health` passes when every host's `orange doctor` passes (head advancing, finality close behind, peers, mempool, kernel calls within bounds: spec 11 §7, the same thresholds as `alerts.yml`) and every host has the same hash at the lowest finalized height among them.
 
-**A node joining later** (a new RPC node, a replaced host) starts from a snapshot its peers serve instead of replaying the chain: give it `join=sync` and `trust=<rpc,...>` in the inventory, naming nodes the operator trusts. On its first start, with an empty data directory, `orange-host` asks those nodes for the chain's current key set (`orange snapshot trust-key`, which prints `<id>:<group key>` and fails unless they all report the same one), and the node fetches the snapshot its peers serve, following the chain's key handoffs from that key set to the one that certified the snapshot and verifying each (`--sync-from-peers --trust-key`, spec 22 §7.4 and §7.5), then syncs the blocks after it. Once it holds a chain it starts normally; a first start that failed or was interrupted, whatever files it left, is followed by one that asks again. A key that rotates between asking and fetching is followed; a key set older than the chain's unbonding period reaches no snapshot (its horizon, spec 22 §7.5), so the node stops and says so, and systemd starts it again, which asks again.
+**A node joining later** (a new RPC node, a replaced host) starts from a snapshot its peers serve instead of replaying the chain: give it `join=sync` and `trust=<rpc,...>` in the inventory, naming nodes the operator trusts. On its first start, with an empty data directory, `orange-host` asks those nodes for the chain's current key set (`orange snapshot trust-key`, which prints `<id>:<group key>` and fails unless they all report the same one), and the node fetches the snapshot its peers serve, following the chain's key handoffs from that key set to the one that certified the snapshot and verifying each (`--sync-from-peers --trust-key`, spec 22 §7.4 and §7.5), then syncs the blocks after it. Once it holds a chain it starts normally; a first start that failed or was interrupted, whatever files it left, is followed by one that asks again, and so does a host whose `chain.redb` was lost or deleted: keep its `driver.state` and `persist.log`, which hold what a validator has signed. A key that rotates between asking and fetching is followed; a key set older than the chain's unbonding period reaches no snapshot (its horizon, spec 22 §7.5), so the node stops and says so, and systemd starts it again, which asks again.
 
 **Rolling restart and binary upgrades.**
 
