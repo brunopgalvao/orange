@@ -1289,7 +1289,7 @@ fn a_block_that_cannot_be_read_is_announced_once_it_can() {
     let (mut pending, _) = subscribed(s, &mut rpc, addr, "newPendingTransactions");
     let mut sent = Vec::new();
     for nonce in 0..2 {
-        sent.push(json!(send_raw(&mut rpc, &large_log(&alice, nonce, 20_000))));
+        sent.push(json!(send_raw(&mut rpc, &large_log(&alice, nonce, 60_000))));
         mine(&mut rpc);
     }
     // No header can be read: nothing is announced, nor skipped.
@@ -1344,7 +1344,7 @@ fn a_block_that_stays_unreadable_closes_the_sockets_that_need_it() {
             client.eof.then_some(())
         });
     };
-    send_raw(&mut rpc, &large_log(&alice, 0, 20_000));
+    send_raw(&mut rpc, &large_log(&alice, 0, 60_000));
     mine(&mut rpc);
     // A `logs` subscription made after the block does not need it. Its
     // connection is opened with a budget that reads no header, so that
