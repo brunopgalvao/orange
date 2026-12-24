@@ -62,6 +62,21 @@ pub fn tx_priced(
     gas: u64,
     price: u128,
 ) -> Vec<u8> {
+    tx_on(CHAIN_ID, key, nonce, to, value, data, gas, price)
+}
+
+/// A legacy EIP-155 transaction from `key` for the chain `chain_id`.
+#[allow(clippy::too_many_arguments)]
+pub fn tx_on(
+    chain_id: u64,
+    key: &SigningKey,
+    nonce: u64,
+    to: Option<[u8; 20]>,
+    value: u128,
+    data: &[u8],
+    gas: u64,
+    price: u128,
+) -> Vec<u8> {
     let to: &[u8] = to.as_ref().map_or(&[], |t| &t[..]);
     let fields = |out: &mut Vec<u8>| {
         encode_uint(u128::from(nonce), out);
@@ -73,7 +88,7 @@ pub fn tx_priced(
     };
     let mut unsigned = Vec::new();
     fields(&mut unsigned);
-    encode_uint(u128::from(CHAIN_ID), &mut unsigned);
+    encode_uint(u128::from(chain_id), &mut unsigned);
     encode_uint(0, &mut unsigned);
     encode_uint(0, &mut unsigned);
     let mut list = Vec::new();
@@ -82,7 +97,7 @@ pub fn tx_priced(
     let mut signed = Vec::new();
     fields(&mut signed);
     encode_uint(
-        u128::from(CHAIN_ID * 2 + 35 + u64::from(rid.to_byte())),
+        u128::from(chain_id * 2 + 35 + u64::from(rid.to_byte())),
         &mut signed,
     );
     let strip = |b: &[u8]| -> Vec<u8> { b[b.iter().take_while(|x| **x == 0).count()..].to_vec() };
