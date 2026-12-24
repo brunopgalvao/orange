@@ -766,6 +766,21 @@ record! {
 }
 
 record! {
+    /// A message a validator signed for a view far ahead of the node that
+    /// keeps it, in its table `simplex/ahead` (spec 08 §5).
+    AheadSigned {
+        /// Kind: `consensus::KIND_PROPOSE`, `KIND_VOTE` or `KIND_FINALIZE`.
+        kind: u8,
+        /// The view it names.
+        view: u64,
+        /// The signer's index in the set of the view's epoch.
+        validator: u32,
+        /// The hash it names, and its signature.
+        signed: SignedHash,
+    }
+}
+
+record! {
     /// The signing guard of a node that started without a signing record
     /// (spec 08 §7b), persisted under `simplex/guard` while it lasts.
     SigningGuard {
@@ -1533,6 +1548,19 @@ mod tests {
         );
         assert_eq!((KIND_PROPOSE, KIND_FINALIZE), (0, 2));
         assert_eq!((MAX_PROPOSAL_BYTES, MAX_VIEWS_AHEAD), (1 << 21, 16));
+    }
+
+    #[test]
+    fn messages_kept_for_views_ahead_roundtrip() {
+        roundtrip(&AheadSigned {
+            kind: consensus::KIND_FINALIZE,
+            view: 40,
+            validator: 2,
+            signed: SignedHash {
+                hash: [3; 32],
+                signature: Signature([9; 65]),
+            },
+        });
     }
 
     /// Every kind's bound is the length of its longest honest message (spec

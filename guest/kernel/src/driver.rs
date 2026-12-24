@@ -20,9 +20,9 @@ use orange_abi::chain::consensus::{
     timer_view, view_timeout_ms,
 };
 use orange_abi::chain::{
-    BLOCK_GAS_LIMIT, BlockHeader, Certificate, ConsensusMessage, Evidence, GenesisParams,
-    LiveSigner, Participation, Proposal, Signature, SignedHash, SignedVote, SigningGuard,
-    SimplexState, SyncRequest, SyncResponse, keys,
+    AheadSigned, BLOCK_GAS_LIMIT, BlockHeader, Certificate, ConsensusMessage, Evidence,
+    GenesisParams, LiveSigner, Participation, Proposal, Signature, SignedHash, SignedVote,
+    SigningGuard, SimplexState, SyncRequest, SyncResponse, keys,
 };
 use orange_abi::codec::Seq;
 use orange_abi::staking::{MAX_DKG, PartialShare, epoch_end, epoch_of, first_view, view_epoch};
@@ -53,6 +53,12 @@ const FUTURE_SIGNER_BYTES: usize = MAX_PROPOSAL_BYTES + (1 << 16);
 /// `FUTURE_CAP`. A step reads and writes them all at once, and one that ran
 /// out of memory on them would keep this node out of the epoch for good.
 const FUTURE_BYTES: usize = FUTURE_CAP / FUTURE_PER_SIGNER * FUTURE_SIGNER_BYTES;
+/// What validators signed for views more than `MAX_VIEWS_AHEAD` past this
+/// node's (spec 08 §5), until the node comes near those views.
+const AHEAD_KEY: &[u8] = b"simplex/ahead";
+/// Most messages kept there from one signer, those of its highest views: an
+/// honest one signs at most four in a view.
+const AHEAD_PER_SIGNER: usize = 16;
 /// Whether the outstanding sync request was sent for a message nobody
 /// known signed, so any verified trigger may replace it.
 const WEAK_SYNC_KEY: &[u8] = b"simplex/weak_sync";
@@ -886,7 +892,12 @@ impl Ctx {
                 if self.verify(KIND_PROPOSE, view, &hash, &signature) != Some(proposer) {
                     return;
                 }
-                self.observe(KIND_PROPOSE, view, proposer, SignedHash { hash, signature });
+                let signed = SignedHash { hash, signature };
+                if self.far_ahead(view) {
+                    self.keep_ahead(KIND_PROPOSE, view, proposer, signed);
+                } else {
+                    self.observe(KIND_PROPOSE, view, proposer, signed);
+                }
                 self.witness(view, proposer, false);
                 if view < self.s.view {
                     self.forward_certificates(view, proposer);
@@ -919,21 +930,12 @@ impl Ctx {
                 let Some(validator) = self.verify(KIND_VOTE, view, &hash, &signature) else {
                     return;
                 };
-                self.observe(KIND_VOTE, view, validator, SignedHash { hash, signature });
                 self.witness(view, validator, false);
-                Self::add_vote(
-                    b"votes/",
-                    view,
-                    &hash,
-                    SignedVote {
-                        validator,
-                        signature,
-                    },
-                );
-                if hash == ZERO {
-                    self.check_timeout(view);
+                let signed = SignedHash { hash, signature };
+                if self.far_ahead(view) {
+                    self.keep_ahead(KIND_VOTE, view, validator, signed);
                 } else {
-                    self.check_notarization(view, &hash);
+                    self.count(KIND_VOTE, view, validator, signed);
                 }
             }
             ConsensusMessage::Finalize {
@@ -1029,13 +1031,16 @@ impl Ctx {
         let Some(validator) = self.verify(KIND_FINALIZE, view, &hash, &signature) else {
             return;
         };
-        self.observe(
-            KIND_FINALIZE,
-            view,
-            validator,
-            SignedHash { hash, signature },
-        );
-        if self.view_epoch(view) < self.epoch {
+        let signed = SignedHash { hash, signature };
+        if self.far_ahead(view) {
+            // Without its partials: a node this far behind gets the block's
+            // threshold certificate by catch-up.
+            self.keep_ahead(KIND_FINALIZE, view, validator, signed);
+            return;
+        }
+        if !self.observe(KIND_FINALIZE, view, validator, signed)
+            || self.view_epoch(view) < self.epoch
+        {
             return;
         }
         let mut reported = false;
@@ -1086,6 +1091,133 @@ impl Ctx {
             },
         );
         self.check_finalization(view, &hash);
+    }
+
+    /// Whether `view` is too far past the current one for what a validator
+    /// signs there to go in the tables of views (spec 08 §5).
+    fn far_ahead(&self, view: u64) -> bool {
+        view > self.s.view.saturating_add(MAX_VIEWS_AHEAD)
+    }
+
+    /// Whether `view` belongs to an epoch before the current view's and is
+    /// more than `MAX_VIEWS_AHEAD` past the one that finalized that epoch's
+    /// last block: no honest validator needed to sign there.
+    fn past_end(&self, view: u64) -> bool {
+        let epoch = self.view_epoch(view);
+        epoch < self.view_epoch(self.s.view)
+            && self
+                .epoch_end(epoch)
+                .and_then(|end| persist::get::<Certificate>(&key(b"cert/", &[&end.to_le_bytes()])))
+                .is_some_and(|c| view > c.view.saturating_add(MAX_VIEWS_AHEAD))
+    }
+
+    /// Keeps what `validator` signed for a view far ahead (spec 08 §5), at
+    /// most `AHEAD_PER_SIGNER` messages of its highest views, so that a
+    /// signer of votes for any number of views holds no more here than an
+    /// honest one. The highest are the ones a node behind needs: honest
+    /// validators' views only increase, and a quorum forms where they are.
+    /// Votes that complete a quorum are counted at once.
+    fn keep_ahead(&mut self, kind: u8, view: u64, validator: u32, signed: SignedHash) {
+        let mut ahead: Seq<AheadSigned> = persist::get(AHEAD_KEY).unwrap_or_default();
+        // A timeout vote and a block vote of one view do not conflict.
+        let held = ahead.0.iter().find(|a| {
+            (a.kind, a.view, a.validator) == (kind, view, validator)
+                && (kind != KIND_VOTE || (a.signed.hash == ZERO) == (signed.hash == ZERO))
+        });
+        if let Some(held) = held {
+            if held.signed.hash != signed.hash {
+                let first = held.signed.clone();
+                self.conflict(Evidence::new(kind, view, validator, first, signed));
+            }
+            return;
+        }
+        let own = ahead.0.iter().filter(|a| a.validator == validator).count();
+        if own >= AHEAD_PER_SIGNER {
+            let lowest = ahead
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.validator == validator)
+                .map(|(i, a)| (a.view, i))
+                .min();
+            match lowest {
+                Some((low, i)) if low < view => {
+                    ahead.0.remove(i);
+                }
+                _ => return,
+            }
+        }
+        let hash = signed.hash;
+        ahead.0.push(AheadSigned {
+            kind,
+            view,
+            validator,
+            signed,
+        });
+        let (same, rest): (Vec<_>, Vec<_>) = ahead
+            .0
+            .iter()
+            .cloned()
+            .partition(|a| (a.kind, a.view, a.signed.hash) == (kind, view, hash));
+        let quorum = kind != KIND_PROPOSE
+            && self
+                .set_for(view)
+                .is_some_and(|set| weighs_quorum(&set, same.iter().map(|a| a.validator)));
+        if !quorum {
+            persist::set(AHEAD_KEY, &ahead);
+            return;
+        }
+        persist::set(AHEAD_KEY, &Seq(rest));
+        for a in same {
+            self.count(a.kind, a.view, a.validator, a.signed);
+        }
+    }
+
+    /// Takes up what validators signed for views that were far ahead and,
+    /// the current view having moved, no longer are; what that completes can
+    /// move it again.
+    fn take_ahead(&mut self) {
+        loop {
+            let ahead: Seq<AheadSigned> = persist::get(AHEAD_KEY).unwrap_or_default();
+            let (far, near): (Vec<_>, Vec<_>) =
+                ahead.0.into_iter().partition(|a| self.far_ahead(a.view));
+            if near.is_empty() {
+                return;
+            }
+            persist::set(AHEAD_KEY, &Seq(far));
+            for a in near {
+                self.count(a.kind, a.view, a.validator, a.signed);
+            }
+        }
+    }
+
+    /// Observes what `validator` signed and, when it is the first vote or
+    /// finalize vote it signed in `view` and that view can still matter,
+    /// stores it and acts on the quorum it may complete (spec 08 §5).
+    fn count(&mut self, kind: u8, view: u64, validator: u32, signed: SignedHash) {
+        if !self.observe(kind, view, validator, signed.clone())
+            || kind == KIND_PROPOSE
+            || self.view_epoch(view) < self.epoch
+            || (kind == KIND_VOTE && view < self.s.view)
+        {
+            return;
+        }
+        let SignedHash { hash, signature } = signed;
+        let vote = SignedVote {
+            validator,
+            signature,
+        };
+        if kind == KIND_FINALIZE {
+            Self::add_vote(b"fin/", view, &hash, vote);
+            self.check_finalization(view, &hash);
+            return;
+        }
+        Self::add_vote(b"votes/", view, &hash, vote);
+        if hash == ZERO {
+            self.check_timeout(view);
+        } else {
+            self.check_notarization(view, &hash);
+        }
     }
 
     /// Whether this node keeps `proposal`, signed by `proposer`, the leader
@@ -1335,7 +1467,9 @@ impl Ctx {
     /// the stake of the view's epoch, each signed by the validator it names.
     /// The shape is checked before any signature, so a certificate costs at
     /// most `n` recoveries however large its message. Every vote that
-    /// verifies is observed (§9), even when the certificate as a whole fails.
+    /// verifies is observed (§9), even when the certificate as a whole fails,
+    /// unless its view is far ahead: there only a quorum shows that the view
+    /// is one honest validators signed in (§5).
     fn verified(&mut self, kind: u8, view: u64, hash: &Hash, votes: &[SignedVote]) -> bool {
         let Some(set) = self.set_for(view) else {
             return false;
@@ -1354,29 +1488,40 @@ impl Ctx {
         if !is_quorum(&set, votes) {
             return false;
         }
+        let far = self.far_ahead(view);
+        let signed = |vote: &SignedVote| SignedHash {
+            hash: *hash,
+            signature: vote.signature,
+        };
         for vote in votes {
             if self.verify(kind, view, hash, &vote.signature) != Some(vote.validator) {
                 return false;
             }
-            self.observe(
-                kind,
-                view,
-                vote.validator,
-                SignedHash {
-                    hash: *hash,
-                    signature: vote.signature,
-                },
-            );
+            if !far {
+                self.observe(kind, view, vote.validator, signed(vote));
+            }
+        }
+        if far {
+            for vote in votes {
+                self.observe(kind, view, vote.validator, signed(vote));
+            }
         }
         true
     }
 
     /// Remembers the first hash `validator` signed of `kind` in `view`; a
     /// different one later is equivocation (spec 08 §9). Timeout votes are
-    /// all alike and never conflict.
-    fn observe(&mut self, kind: u8, view: u64, validator: u32, signed: SignedHash) {
+    /// all alike and never conflict. Answers whether the message is one an
+    /// honest validator can have signed beside those seen before, so whether
+    /// to keep it: only a signer's first hash counts, or it could have this
+    /// node store votes for any number of hashes. In an epoch that is over,
+    /// a view far past its end is not remembered at all.
+    fn observe(&mut self, kind: u8, view: u64, validator: u32, signed: SignedHash) -> bool {
         if kind == KIND_VOTE && signed.hash == ZERO {
-            return;
+            return true;
+        }
+        if self.past_end(view) {
+            return false;
         }
         let k = key(
             b"sig/",
@@ -1384,16 +1529,21 @@ impl Ctx {
         );
         let Some(first) = persist::get::<SignedHash>(&k) else {
             persist::set(&k, &signed);
-            return;
+            return true;
         };
         if first.hash == signed.hash {
-            return;
+            return true;
         }
+        self.conflict(Evidence::new(kind, view, validator, first, signed));
+        false
+    }
+
+    /// Keeps `evidence` for this node's proposals, if it can still punish.
+    fn conflict(&mut self, evidence: Evidence) {
         // One pending record per offender, and only while it can punish: an
         // offender is punished once, so a validator signing conflicting
         // messages for many views would otherwise queue them all ahead of
         // the evidence against others.
-        let evidence = Evidence::new(kind, view, validator, first, signed);
         let mut pending: Seq<Evidence> = persist::get(PENDING_EVIDENCE_KEY).unwrap_or_default();
         let Some(offender) = self.offender(&evidence) else {
             return;
@@ -2137,6 +2287,7 @@ pub fn step(input: &Input) -> Seq<Effect> {
         Input::BlockExecuted { height, .. } => c.on_executed(*height),
         _ => {}
     }
+    c.take_ahead();
     save(&c.s);
     c.effects.push(Effect::PersistState {
         state: c.s.to_bytes(),

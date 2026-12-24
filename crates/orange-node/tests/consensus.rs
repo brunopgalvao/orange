@@ -10,8 +10,8 @@ use orange_abi::chain::consensus::{
     MAX_PROPOSAL_BYTES, MAX_VIEWS_AHEAD, TOPIC, leader, quorum, signing_preimage,
 };
 use orange_abi::chain::{
-    Allocation, Certificate, ConsensusMessage, Evidence, GenesisParams, Proposal, Signature,
-    SignedHash, SignedVote, SimplexState, SyncResponse, keys,
+    AheadSigned, Allocation, Certificate, ConsensusMessage, Evidence, GenesisParams, Proposal,
+    Signature, SignedHash, SignedVote, SimplexState, SyncResponse, keys,
 };
 use orange_abi::codec::Seq;
 use orange_abi::types::Genesis;
@@ -2618,4 +2618,113 @@ fn a_restart_keeps_the_newest_entry_certificate() {
         let newest = if skipped { view + 2 } else { view + 1 };
         assert_eq!((entry.view, state.view), (newest, newest + 1));
     }
+}
+
+/// How many entries of the tables of views `node` holds.
+fn view_rows(node: &Node) -> usize {
+    let tables: [&[u8]; 4] = [b"votes/", b"fin/", b"part/", b"sig/"];
+    node.persisted()
+        .keys()
+        .filter(|k| tables.iter().any(|t| k.starts_with(t)))
+        .count()
+}
+
+/// What `node` keeps of what validators signed for views far ahead.
+fn ahead_of(node: &Node) -> Vec<AheadSigned> {
+    Seq::from_bytes(&node.persisted()[b"simplex/ahead".as_slice()])
+        .unwrap()
+        .0
+}
+
+/// What a validator signs for views nobody is in takes a node a bounded
+/// room, and what a node behind needs of it still moves the node (spec 08
+/// §5). Before, every such vote stayed, for any of the epoch's `2^32` views
+/// and any number of hashes in each.
+#[test]
+fn a_signer_holds_bounded_room_for_views_far_ahead() {
+    let keys = keys(4);
+    let genesis = genesis(&keys, address(&keys[0]));
+    let mut node = Node::open(kernel_module(), &genesis, at(10_000)).unwrap();
+    node.start(None).unwrap();
+    let node = &mut node;
+    let hand = |node: &mut Node, by: usize, payload: Vec<u8>| {
+        node.deliver(validator_id(&keys[by]), TOPIC, payload)
+            .unwrap();
+    };
+    let view_of = |node: &Node| node.simplex_state().unwrap().view;
+    let zero = [0; 32];
+    assert_eq!(view_of(node), 1);
+    let rows = view_rows(node);
+    for w in 100..140 {
+        hand(node, 3, vote(&keys[3], w, [1; 32]));
+        hand(node, 3, vote(&keys[3], w, zero));
+        hand(node, 3, finalize(&keys[3], w, [1; 32]));
+        if leader(w, 4) == 3 {
+            let proposal = Proposal {
+                view: w,
+                height: 1,
+                ..Proposal::default()
+            };
+            hand(node, 3, propose(&keys[3], proposal));
+        }
+    }
+    // An old message replayed, and one held already, displace nothing.
+    let ahead = ahead_of(node);
+    hand(node, 3, vote(&keys[3], 100, zero));
+    hand(node, 3, vote(&keys[3], 139, zero));
+    assert_eq!(ahead_of(node), ahead);
+    assert_eq!((ahead.len(), view_rows(node)), (16, rows));
+    assert!(ahead.iter().all(|a| a.view >= 135), "{ahead:?}");
+    // A certificate that fails leaves nothing of its votes that verify.
+    let mut certificate = finalized_by_three(&keys, 200, [5; 32]);
+    certificate.votes.0[2].signature = Signature([7; 65]);
+    let message = ConsensusMessage::Certificate {
+        certificate,
+        proposal: None,
+    };
+    hand(node, 0, message.to_bytes());
+    assert_eq!(view_rows(node), rows);
+    // A second hash beside one kept is an equivocation.
+    assert_eq!(equivocations(node), 0);
+    hand(node, 3, vote(&keys[3], 139, [2; 32]));
+    assert_eq!(equivocations(node), 1);
+    // In a near view only a signer's first hash is kept.
+    for n in 1..20 {
+        hand(node, 2, vote(&keys[2], 5, [n; 32]));
+        hand(node, 2, finalize(&keys[2], 5, [n; 32]));
+    }
+    // The first vote and its record, and the same of the finalize vote.
+    assert_eq!(view_rows(node), rows + 4);
+    // Two more timeout votes for a view the flood reached make a quorum there.
+    for by in [0, 1] {
+        assert_eq!(view_of(node), 1);
+        hand(node, by, vote(&keys[by], 139, zero));
+    }
+    assert_eq!(view_of(node), 140);
+    // A vote kept while its view was far ahead counts with those that come
+    // once the node is near.
+    hand(node, 0, vote(&keys[0], 160, zero));
+    for (by, key) in keys.iter().enumerate().take(3) {
+        hand(node, by, vote(key, 145, zero));
+    }
+    assert_eq!((view_of(node), ahead_of(node).len()), (146, 0));
+    for by in [1, 2] {
+        hand(node, by, vote(&keys[by], 160, zero));
+    }
+    assert_eq!(view_of(node), 161);
+    // So do block votes and finalize votes, and a certificate does at once.
+    for (by, key) in keys.iter().enumerate().take(3) {
+        hand(node, by, vote(key, 200, [3; 32]));
+    }
+    assert_eq!(view_of(node), 201);
+    for (by, key) in keys.iter().enumerate().take(3) {
+        hand(node, by, finalize(key, 240, [4; 32]));
+    }
+    assert_eq!(view_of(node), 241);
+    let message = ConsensusMessage::Certificate {
+        certificate: finalized_by_three(&keys, 300, [6; 32]),
+        proposal: None,
+    };
+    hand(node, 0, message.to_bytes());
+    assert_eq!(view_of(node), 301);
 }
