@@ -494,12 +494,29 @@ fn chunks_come_only_whole_right_in_time_and_directly() {
         not_requested(bob().address, id)
     });
     // Another request opens the file again, with the chunk that is there.
+    let quote = "quote(address,uint64,bytes32,uint32)";
+    let bobs = [addr(bob().address), num(blob.len()), blob.root, num(1u8)];
+    assert_eq!(at(&c.view(&abi(quote, &bobs)), 5), 0, "not all is held");
     c.request(&bob(), &blob, 1, false);
     c.ok(&carol(), 0, &blob.put(0));
     c.ok(&carol(), 0, &blob.put(1));
     c.refused(READER, 0, &confirm_call(owner, id), &late);
     c.confirm(bob().address, &blob);
     c.reads_back(&blob);
+}
+
+/// The root is what the owner says it is. Without a look at the size of a
+/// chunk, 64 KiB could be kept at the price of one byte.
+#[test]
+fn a_file_is_no_larger_than_what_was_paid_for() {
+    let mut c = Chain::new();
+    let large = Blob::of(1, CHUNK_LEN);
+    let mut lie = Blob::of(1, 1);
+    lie.root = large.root;
+    lie.id = orange_abi::files::file_id(1, &large.root, &keccak256);
+    c.request(&alice(), &lie, 1, false);
+    let data = put_call(lie.id, 0, large.chunk(0), &[]);
+    c.refused(READER, 0, &data, &wrong_chunk(lie.id, 0));
 }
 
 #[test]
@@ -695,6 +712,46 @@ fn a_budget_is_shared_and_paid_time_is_not() {
     assert_eq!(ends(&mut c).0, now - 1 + PERIOD);
 }
 
+/// The end of a file moves only with an event, so a service can warn in time.
+#[test]
+fn every_change_of_a_budget_is_logged() {
+    let mut c = Chain::new();
+    let owner = alice().address;
+    let blob = Blob::of(1, 4096);
+    let told = |c: &mut Chain, r: &Receipt, who: [u8; 20]| {
+        let event = "BudgetChanged(address,uint256,uint64)";
+        let data = logged(r, event, &[addr(who)]).expect("logged");
+        let (balance, _, empty_at) = c.budget(who);
+        assert_eq!((at(&data, 0), at64(&data, 1)), (balance, empty_at));
+        empty_at
+    };
+    let fund = abi("fund(bytes32,address)", &[tag("f"), addr(owner)]);
+    let r = c.ok(&bob(), blob.rent(1), &fund);
+    assert_eq!(told(&mut c, &r, owner), NEVER);
+    c.request(&alice(), &blob, 1, true);
+    c.upload(&blob);
+    let r = c.ok(&carol(), 0, &confirm_call(owner, blob.id));
+    assert_eq!(told(&mut c, &r, owner), c.now() + PERIOD);
+    let r = c.ok(&alice(), 0, &auto_call(blob.id, false));
+    assert_eq!(told(&mut c, &r, owner), NEVER);
+    let r = c.ok(&alice(), 0, &auto_call(blob.id, true));
+    assert_ne!(told(&mut c, &r, owner), NEVER);
+    let r = c.ok(
+        &alice(),
+        0,
+        &withdraw_call(tag("w"), blob.rent_at(DAY, PRICE)),
+    );
+    assert_ne!(told(&mut c, &r, owner), NEVER);
+    let remove = abi("remove(bytes32)", &[blob.id]);
+    let r = c.ok(&alice(), 0, &remove);
+    assert_eq!(told(&mut c, &r, owner), NEVER);
+    // What comes back for a file that never came.
+    c.request(&bob(), &blob, 1, true);
+    let r = c.ok(&bob(), 0, &remove);
+    told(&mut c, &r, bob().address);
+    assert_eq!(c.budget(bob().address).0, blob.rent(1) * 9 / 10);
+}
+
 #[test]
 fn anyone_buys_time_for_one_file() {
     let mut c = Chain::new();
@@ -770,8 +827,12 @@ fn prices_rise_with_notice_and_fall_at_once() {
     c.fund(&alice(), owner, blob.rent(3));
     assert_eq!(c.status(owner, blob.id).ends_at, t + 4 * PERIOD);
     c.block_at(t + PERIOD);
-    c.ok(&admin(), 0, &set(2 * PRICE));
+    let r = c.ok(&admin(), 0, &set(2 * PRICE));
     let rises = c.now() + PERIOD;
+    assert_eq!(
+        logged(&r, "PriceScheduled(uint256,uint64)", &[]),
+        Some([num(2 * PRICE), num(rises)].concat())
+    );
     assert_eq!(prices(&mut c), (PRICE, 2 * PRICE, rises));
     let pending = one("PricePending(uint64)", rises);
     c.refused(admin().address, 0, &set(1), &pending);
@@ -912,6 +973,11 @@ fn an_owner_without_money_signs_and_others_send() {
             &bare("BadSignature()"),
         );
     }
+
+    // A signature that recovers to nobody is not that of address 0.
+    let mut nobody = r.clone();
+    nobody.owner = [0; 20];
+    refused(&mut c, &nobody, &[&good[..64], &[29]].concat());
 
     // Two services send the same: one pays.
     let gain = gained(&mut c, carol().address, |c| {
@@ -1096,7 +1162,11 @@ fn signed_orders_do_what_their_owner_could() {
     });
     assert_eq!(gain, blob.deposit().cast_signed());
     assert_eq!(c.status(owner.address, blob.id).state, State::None);
-    c.block_at(deadline + 1);
+    // In its last second an order still counts.
+    c.block_at(deadline - 1);
+    send(&mut c, &action(7, 3, num(1u8)));
+    assert_eq!(c.now(), deadline);
+    c.wait(1);
     let late = action(6, 3, num(1u8));
     let signature = sign(&owner.key, &action_digest(proxy, &late));
     let expired = one("SignatureExpired(uint64)", deadline);
@@ -1177,7 +1247,10 @@ fn a_pause_stops_uploads_and_their_clock() {
     // that had expired before it does not come back.
     c.request(&alice(), &blob, 1, false);
     let first = c.now();
-    c.block_at((first + DAY).max(until + WEEK));
+    assert!(first + DAY < until + WEEK);
+    c.block_at(until + WEEK - 1);
+    c.refused(guardian().address, 0, &pause_call(1), &soon);
+    c.wait(1);
     c.request(&alice(), &other, 1, false);
     let second = c.now();
     c.ok(&admin(), 0, &pause_call(WEEK));
@@ -1186,6 +1259,8 @@ fn a_pause_stops_uploads_and_their_clock() {
     c.ok(&guardian(), 0, &abi("unpause()", &[]));
     c.wait(DAY / 2);
     assert_eq!(c.status(owner, other.id).ends_at, second + DAY + 100);
+    let expired = one("UploadExpired(uint64)", first + DAY + 100);
+    c.refused(READER, 0, &blob.put(0), &expired);
     c.ok(&carol(), 0, &release_call(owner, blob.id));
     c.ok(&carol(), 0, &other.put(0));
     c.confirm(owner, &other);
@@ -1435,7 +1510,10 @@ fn limits_rise_with_notice_and_fall_at_once() {
     c.ok(&admin(), 0, &limits_call(8_192, 900, 10));
     let t = c.now();
     assert_eq!(limits(&mut c), ([t, 8_192, 900, 10], none));
-    // One value rises, so all wait; announcing again replaces it.
+    // One value rises, whichever, so all wait; announcing again replaces it.
+    c.ok(&admin(), 0, &limits_call(8_193, 1, 1));
+    let next = [c.now() + PERIOD, 8_193, 1, 1];
+    assert_eq!(limits(&mut c), ([t, 8_192, 900, 10], next));
     c.ok(&admin(), 0, &limits_call(1, 1, 11));
     c.ok(&admin(), 0, &limits_call(4_096, 901, 10));
     let from = c.now() + PERIOD;
@@ -1534,7 +1612,12 @@ fn new_code_waits_and_keeps_the_address_and_the_files() {
     c.refused(boss, 0, &apply, &bare("NotAnnounced()"));
     c.ok(&admin(), 0, &announce);
     let ready = c.now() + 30 * DAY;
-    assert_eq!(at64(&c.view(&abi("announcedCode()", &[])), 1), ready);
+    let announced = c.view(&abi("announcedCode()", &[]));
+    assert_eq!(at64(&announced, 1), ready);
+    // The code at the address is part of what was announced.
+    let hash = c.node.account(&code).unwrap().code_hash;
+    let what = [addr(code), hash, num(96u8), ZERO].concat();
+    assert_eq!(announced[..32], keccak256(&what));
     c.ok(&admin(), 0, &cancel);
     c.refused(boss, 0, &apply, &bare("NotAnnounced()"));
     c.ok(&admin(), 0, &announce);
