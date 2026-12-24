@@ -8,7 +8,7 @@ use orange_abi::codec::Seq;
 use orange_abi::types::{Genesis, Input};
 use orange_abi::{Decode, Encode};
 use orange_node::catchup::{
-    CatchUp, FIRST_WAIT_MS, HOST_IDS, MAX_PASSED, MAX_WAIT_MS, PEER_TTL_MS,
+    CatchUp, FIRST_WAIT_MS, HOST_IDS, MAX_KEPT, MAX_PASSED, MAX_WAIT_MS, PEER_TTL_MS,
 };
 use orange_node::{NodeConfig, Outbound, Sim};
 
@@ -548,4 +548,74 @@ fn answers_whose_heights_do_not_run_from_the_height_asked_are_refused() {
     let (_, heights) = handed(c.on_response(A, HOST_IDS, top.to_bytes(), 1, &mut out));
     assert_eq!(heights, vec![u64::MAX - 1, u64::MAX]);
     assert!(out.is_empty());
+}
+
+/// A peer that answers every request at once with blocks nothing vouches
+/// for, and names a finalized height without end, is asked no further ahead
+/// than [`MAX_KEPT`] batches (spec 09 §6a, step 3). Before, every answer
+/// was kept and bought the next request, so one peer filled the node's
+/// memory by up to a frame per round trip.
+#[test]
+fn a_peer_that_answers_without_end_is_not_asked_without_end() {
+    let mut c = CatchUp::default();
+    let mut out = Vec::new();
+    c.on_request(A, 1, ask(1), 0, &mut out);
+    let mut now = 0;
+    for _ in 0..1_000 {
+        now += 1;
+        for (peer, id, from) in sent(&mut out) {
+            c.on_response(peer, id, answer(from, from + 1, u64::MAX), now, &mut out);
+        }
+        assert!(c.parked() + c.in_flight() <= MAX_KEPT, "{}", c.parked());
+        c.poll(now, 0, &mut out);
+    }
+    assert_eq!((c.parked(), c.in_flight()), (MAX_KEPT, 0));
+    // Each answer the driver takes makes room for one more, asked at the
+    // next poll: the window moves on without waiting to run dry.
+    let (_, heights) = handed(c.on_request(A, 2, ask(1), now, &mut out));
+    assert_eq!(heights, vec![1, 2]);
+    c.settle(2);
+    c.poll(now, 2, &mut out);
+    let next = 2 * MAX_KEPT as u64 + 1;
+    assert_eq!(
+        sent(&mut out)
+            .iter()
+            .map(|(peer, _, from)| (*peer, *from))
+            .collect::<Vec<_>>(),
+        vec![(A, next)]
+    );
+}
+
+/// An answer the driver refuses takes the others its peer sent with it:
+/// they are no better, and each would cost the driver a step (spec 09
+/// §6a, step 5). Another peer's stay.
+#[test]
+fn a_refusal_drops_everything_its_peer_sent() {
+    for within_the_step in [false, true] {
+        let mut c = CatchUp::default();
+        let mut out = Vec::new();
+        c.heard(B, 0);
+        c.on_request(A, 1, ask(1), 0, &mut out);
+        sent(&mut out);
+        // A answers with 1 to 2 and is asked for the batches from 3 and 5;
+        // the one from 5 times out and B answers it.
+        c.on_response(A, HOST_IDS, answer(1, 2, 6), 1, &mut out);
+        assert_eq!(
+            sent(&mut out),
+            vec![(A, HOST_IDS + 1, 3), (A, HOST_IDS + 2, 5)]
+        );
+        c.on_response(A, HOST_IDS + 1, answer(3, 4, 6), 2, &mut out);
+        c.poll(1 + FIRST_WAIT_MS, 0, &mut out);
+        assert_eq!(sent(&mut out), vec![(B, HOST_IDS + 3, 5)]);
+        c.on_response(B, HOST_IDS + 3, answer(5, 6, 6), 1_002, &mut out);
+        assert_eq!(c.parked(), 3);
+        // The driver is handed A's first answer and takes nothing.
+        handed(c.on_request(A, 2, ask(1), 1_003, &mut out));
+        if within_the_step {
+            assert_eq!(c.on_request(A, 3, ask(1), 1_003, &mut out), None);
+        }
+        c.settle(0);
+        assert_eq!(c.parked(), 1);
+        assert_eq!(handed(c.on_request(A, 4, ask(5), 1_004, &mut out)).1, [5, 6]);
+    }
 }
