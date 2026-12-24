@@ -201,8 +201,7 @@ pub fn receipt_bytes(tx_hash: &Hash) -> Option<Vec<u8>> {
 
 /// Receipt by transaction hash.
 pub fn receipt(tx_hash: &Hash) -> Option<Receipt> {
-    receipt_bytes(tx_hash)
-        .map(|b| Receipt::from_bytes(&b).unwrap_or_else(|_| orange_guest::trap()))
+    receipt_bytes(tx_hash).map(|b| Receipt::from_bytes(&b).unwrap_or_else(|_| orange_guest::trap()))
 }
 
 /// Whether a receipt is stored under `tx_hash`. The first of its pieces

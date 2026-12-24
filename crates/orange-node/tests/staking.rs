@@ -2225,14 +2225,15 @@ fn share_verifies(share: &[u8], message: &[u8], signature: &[u8]) -> bool {
     key.verify(message, &signature)
 }
 
-fn evidence_count(node: &mut Node) -> usize {
+fn evidence_from(node: &mut Node, first: u64) -> Vec<ThresholdEvidence> {
     let r = node
-        .query(rotation::query::THRESHOLD_EVIDENCE, &0u64.to_bytes())
+        .query(rotation::query::THRESHOLD_EVIDENCE, &first.to_bytes())
         .unwrap();
-    Seq::<ThresholdEvidence>::from_bytes(&r.body)
-        .unwrap()
-        .0
-        .len()
+    Seq::from_bytes(&r.body).unwrap().0
+}
+
+fn evidence_count(node: &mut Node) -> usize {
+    evidence_from(node, 0).len()
 }
 
 #[test]
@@ -3606,6 +3607,18 @@ fn evidence_leaves_the_run_its_room() {
     past(&mut node, 23);
     assert_eq!(pooled_evidence(&node), 0);
     assert!(record_of(&mut node, &keys[0]).jailed);
+    // Both records are kept, in pieces (spec 15 §7.1), and answered one at a
+    // time, each past the bytes an answer takes.
+    let subject = fake.to_bytes();
+    let mut shares = Vec::new();
+    for first in 0..2 {
+        let page = evidence_from(&mut node, first);
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].subject, subject);
+        shares.push(page[0].index);
+    }
+    assert_ne!(shares[0], shares[1]);
+    assert!(evidence_from(&mut node, 2).is_empty());
 }
 
 /// The pool keeps at most 16 pieces of evidence, however many shares their

@@ -63,6 +63,11 @@ pub const MAX_REPORT: usize = 1 << 17;
 /// Most threshold evidence records one query answer holds.
 pub const MAX_EVIDENCE_QUERY: usize = 64;
 
+/// Bytes of threshold evidence after which a query answer takes no further
+/// record: one record can be as long as a proposal, and a page of 64 that
+/// long would not fit a query's gas.
+pub const MAX_EVIDENCE_QUERY_BYTES: usize = 1 << 20;
+
 /// Kinds of threshold misbehaviour (spec 15 §5.1).
 pub mod offence {
     /// A partial signature over a proposal whose anchor root is not the
@@ -88,7 +93,8 @@ pub mod keys {
     pub const REPLACED: &[u8] = b"dkg/replaced/";
     /// `dkg/handoff/` + id of the key handed off → `Handoff`.
     pub const HANDOFF: &[u8] = b"dkg/handoff/";
-    /// `tevidence/` + index (big-endian u64) → `ThresholdEvidence`.
+    /// `tevidence/` + index (big-endian u64) → `ThresholdEvidence`, in
+    /// [`pieces`](crate::pieces) when it is longer than one value.
     pub const EVIDENCE: &[u8] = b"tevidence/";
     /// `meta/tevidence_count` → u64, the number of threshold evidence records.
     pub const EVIDENCE_COUNT: &[u8] = b"meta/tevidence_count";
@@ -101,7 +107,8 @@ pub mod keys {
 pub mod query {
     /// `(u64 from) -> Handoff`: the handoff out of key set `from`; status 1 if none.
     pub const HANDOFF: &str = "handoff";
-    /// `(u64 first) -> vec<ThresholdEvidence>`: the records from `first`, at most 64.
+    /// `(u64 first) -> vec<ThresholdEvidence>`: the records from `first`, at most 64
+    /// and none after the one that takes them past [`MAX_EVIDENCE_QUERY_BYTES`](super::MAX_EVIDENCE_QUERY_BYTES).
     pub const THRESHOLD_EVIDENCE: &str = "threshold_evidence";
 }
 
@@ -397,8 +404,12 @@ mod tests {
         other[0] = 1;
         assert_eq!(threshold_certificate(&other), None);
         assert_eq!(
-            (HANDOFF_EPOCHS, REPORT_GAS, MAX_REPORT, MAX_EVIDENCE_QUERY),
-            (1, 150_000, 131_072, 64)
+            (HANDOFF_EPOCHS, REPORT_GAS, MAX_REPORT),
+            (1, 150_000, 131_072)
+        );
+        assert_eq!(
+            (MAX_EVIDENCE_QUERY, MAX_EVIDENCE_QUERY_BYTES),
+            (64, 1_048_576)
         );
         for key in [
             keys::ADOPTED,
