@@ -20,13 +20,19 @@
 
 mod support;
 
+use std::collections::BTreeMap;
+
 use k256::ecdsa::SigningKey;
 use orange_abi::bridge::{Message, anchor};
-use orange_abi::chain::consensus::{KIND_PROPOSE, TOPIC, leader, signing_preimage};
+use orange_abi::chain::consensus::{
+    KIND_PROPOSE, MAX_PROPOSAL_BYTES, TOPIC, leader, signing_preimage,
+};
 use orange_abi::chain::{ConsensusMessage, Proposal, Receipt, Signature, proposal_hash};
 use orange_abi::codec::Seq;
 use orange_abi::rotation::keys as rotation_keys;
-use orange_abi::rotation::{ThresholdEvidence, certificate_message, rotation_message};
+use orange_abi::rotation::{
+    ThresholdEvidence, certificate_bytes, certificate_message, rotation_message,
+};
 use orange_abi::staking::{
     DkgRequest, DkgRun, GWEI, KeySetRecord, KeystoreRequest, PartialShare, STAKING_ADDRESS,
     StakingAction, StakingParams, StakingStatus, keys as skeys, query as staking_query,
@@ -663,6 +669,39 @@ fn a_certified_block_over_128_kib_is_submitted_by_its_preimage() {
         .unwrap()
         .unwrap();
     assert_eq!(root, header.state_root);
+}
+
+/// The kernel reads and hashes the whole proposal to answer with its
+/// preimage, and that fits the gas of one query (spec 06 §6) for one of the
+/// longest that gets votes, in ten times the transactions a block has gas
+/// for: a proof that ran out of gas would keep the light client from every
+/// certificate of a busy chain.
+#[test]
+fn the_finality_proof_of_the_longest_proposal_fits_a_query() {
+    let genesis = genesis(&[key(0x31)], &[address(&key(0x11))], SLOT_MS, None);
+    let block = Proposal {
+        view: 1,
+        height: 1,
+        txs: Seq(vec![vec![0xAB; 120]; 17_300]),
+        ..Proposal::default()
+    };
+    let room = MAX_PROPOSAL_BYTES - block.to_bytes().len();
+    assert!(room < 4_096, "{room}");
+    let hash = proposal_hash(&keccak256, &block);
+    let config = NodeConfig {
+        now_ms: 10_000,
+        persisted: BTreeMap::from([
+            ([b"prop/".as_slice(), &hash].concat(), block.to_bytes()),
+            (
+                [b"bcert/".as_slice(), &1u64.to_le_bytes()].concat(),
+                certificate_bytes(0, 1, &hash, &[7; 48]),
+            ),
+        ]),
+        ..NodeConfig::default()
+    };
+    let mut node = Node::open(kernel_module(), &genesis, config).unwrap();
+    let proof = finality_proof(&mut node, 1).unwrap().unwrap();
+    assert_eq!(proof.proposal, block.hash_preimage(&keccak256));
 }
 
 /// Validator `key`'s partial signatures over `message` with every share it

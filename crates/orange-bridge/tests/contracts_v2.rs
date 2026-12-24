@@ -33,7 +33,7 @@ const LIGHT_CLIENT_OWNER: [u8; 20] = [0x0C; 20];
 const VERIFY_GAS: u64 = 127_279;
 /// Execution gas of `OrangeFinalityVerifierV2.verifyRotation`.
 const VERIFY_ROTATION_GAS: u64 = 129_050;
-/// Gas of an `OrangeLightClientV2.submit` transaction with a 103-byte proposal.
+/// Gas of an `OrangeLightClientV2.submit` transaction with a proposal's 192-byte hash preimage.
 const SUBMIT_TX_GAS: u64 = 229_626;
 /// Gas of an `OrangeLightClientV2.rotate` transaction.
 const ROTATE_TX_GAS: u64 = 239_729;

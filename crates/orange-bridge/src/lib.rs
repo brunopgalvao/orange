@@ -3,9 +3,10 @@
 //! A relayer moves two things from an orange node to Ethereum:
 //!
 //! - **State roots.** [`Submission::new`] turns a stored threshold
-//!   certificate and the proposal it certifies ([`finality_proof`]) into the
-//!   light client's `submit(proposal, signature)` call, with the signature
-//!   decompressed into its EIP-2537 encoding. The proposal's anchor names the
+//!   certificate and the hash preimage of the proposal it certifies
+//!   ([`finality_proof`]) into the light client's
+//!   `submit(proposal, signature)` call, with the signature decompressed
+//!   into its EIP-2537 encoding. The proposal's anchor names the
 //!   height whose state root the light client then stores.
 //! - **Messages.** [`sent_messages`] reads the outbox's `MessageSent` logs
 //!   from receipts; [`slot_proof`] proves the outbox slot of a message against

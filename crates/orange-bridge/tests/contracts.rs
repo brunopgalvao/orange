@@ -32,7 +32,7 @@ const WINDOW: u64 = 3_600;
 const VERIFY_TX_GAS: u64 = 150_368;
 /// Of which execution.
 const VERIFY_GAS: u64 = 126_708;
-/// Gas of a light client `submit` transaction with a 103-byte proposal.
+/// Gas of a light client `submit` transaction with a proposal's 192-byte hash preimage.
 const SUBMIT_TX_GAS: u64 = 208_134;
 /// Gas of an inbox `prove` transaction with a 3-sibling proof and a 4-byte payload.
 const PROVE_TX_GAS: u64 = 86_316;
