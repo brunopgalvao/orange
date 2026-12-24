@@ -740,7 +740,7 @@ fn a_skipped_view_forwards_the_tip_with_the_timeout_certificate() {
         panic!("{sent:?}")
     };
     assert_eq!(tip.hash, simplex(&sim, 0).tip_hash);
-    assert_eq!(proposal_hash(&keccak256, &proposal), tip.hash);
+    assert_eq!(proposal_hash(&keccak256, proposal), tip.hash);
     let ConsensusMessage::Certificate {
         certificate: skip,
         proposal: None,
