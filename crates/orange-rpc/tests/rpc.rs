@@ -661,3 +661,54 @@ fn an_empty_batch_is_one_invalid_request() {
         json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32600, "message": "empty batch" } })
     );
 }
+
+/// Every run of a gas estimate reads the state of the block the request
+/// named, the head included, whatever the node executes between them
+/// (spec 20 §5.2). Here the sender spends what the message sends while it is
+/// estimated: before, the later runs failed and the estimate was the cap.
+#[test]
+fn an_estimate_reads_one_state_while_blocks_execute() {
+    let alice = Wallet::new(1);
+    let mut rpc = rpc(&alice);
+    rpc.node_mut().tick(1_000 + SLOT_MS).unwrap();
+    let spend = alice.transfer(0, [9; 20], 50 * common::ETHER, 21_000);
+    let turns = Rc::new(Cell::new(0u64));
+    let turn = Rc::clone(&turns);
+    rpc.set_background(Box::new(move |node| {
+        if turn.get() == 0 {
+            node.submit(&spend).unwrap();
+        }
+        turn.set(turn.get() + 1);
+        node.tick(1_000 + (turn.get() + 1) * SLOT_MS).unwrap();
+    }));
+    let pay = json!({
+        "from": data(&alice.address),
+        "to": data(&[8; 20]),
+        "value": format!("{:#x}", 60 * common::ETHER),
+    });
+    assert_eq!(
+        ok(&mut rpc, "eth_estimateGas", json!([pay, "0x1"])),
+        "0x5208"
+    );
+    assert!(turns.get() > 0);
+    let left = ok(&mut rpc, "eth_getBalance", json!([data(&alice.address)]));
+    assert!(
+        orange_rpc::methods::parse_big(left.as_str().unwrap()).unwrap() < 50 * common::ETHER,
+        "the money went during the estimate"
+    );
+    // A block executed meanwhile can prune the height: the estimate then
+    // fails as for any pruned height (§5.3).
+    rpc.node_mut().state_history = 1;
+    let pay = json!({ "from": data(&alice.address), "to": data(&[8; 20]), "value": "0x1" });
+    let head = rpc.node_mut().block_number().unwrap();
+    let (code, message) = err(&mut rpc, "eth_estimateGas", json!([pay, "latest"]));
+    assert_eq!(code, -32000);
+    assert!(
+        message.starts_with("missing trie node ")
+            && message.ends_with(&format!(
+                "state of block {head} is not available, the node keeps the state from block {}",
+                head + 1
+            )),
+        "{message}"
+    );
+}

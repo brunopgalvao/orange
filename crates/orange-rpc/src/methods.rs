@@ -793,14 +793,19 @@ impl Rpc {
     fn narrow(
         &mut self,
         request: &mut CallRequest,
-        at: Option<u64>,
+        at: u64,
         gas: u64,
         bounds: (&mut u64, &mut u64),
     ) -> Result<(), RpcError> {
         let (lo, hi) = bounds;
         self.run_background();
+        // The background work can execute blocks and prune the height.
+        if at < self.node.oldest_state() {
+            let (header, _) = self.header_at(at)?.unwrap_or_default();
+            return Err(self.unavailable(&header.state_root, at));
+        }
         request.gas = gas;
-        if self.execute(request, at)?.status == call_status::SUCCESS {
+        if self.execute(request, Some(at))?.status == call_status::SUCCESS {
             *hi = gas;
         } else {
             *lo = gas;
@@ -810,7 +815,9 @@ impl Rpc {
 
     /// geth's gas estimation: run at the cap (or the requested gas), then
     /// search between what the message used and the cap for the least gas it
-    /// succeeds with, stopping within 1.5% above the answer.
+    /// succeeds with, stopping within 1.5% above the answer. Every run
+    /// reads the state the first one does, whatever the node executes
+    /// between them.
     fn estimate_gas(&mut self, mut request: CallRequest, at: Option<u64>) -> Result<u64, RpcError> {
         let mut hi = match request.gas {
             0 => MAX_TX_GAS,
@@ -818,6 +825,11 @@ impl Rpc {
         };
         request.gas = hi;
         let first = self.run(&request, at)?;
+        // The head can move from here on: name the one that was read.
+        let at = match at {
+            Some(height) => height,
+            None => self.block_number()?,
+        };
         if first.status == call_status::HALT {
             return Err(RpcError::server(format!(
                 "gas required exceeds allowance ({hi})"
