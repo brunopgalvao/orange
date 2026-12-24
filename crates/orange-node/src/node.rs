@@ -90,6 +90,10 @@ pub const KERNEL_GAS: i64 = 1 << 40;
 /// every one.
 pub const DRIVER_RESTARTS: u32 = 3;
 
+/// The driver table that keeps peers' messages for the next epoch, a
+/// `vec<bytes>` (spec 08 §3a).
+const KEPT_MESSAGES: &[u8] = b"simplex/future";
+
 /// Whether a peer chose the bytes of `input`, so that a driver fault on it
 /// drops it and halts nothing (spec 06 §6): were it otherwise, one message
 /// that makes the driver run out of memory would stop every node it was
@@ -1081,7 +1085,8 @@ impl Node {
     /// ask between steps.
     ///
     /// A driver call that faults is taken back and made again, with the same
-    /// input, [`DRIVER_RESTARTS`] times at most; then the node halts. An
+    /// input, [`DRIVER_RESTARTS`] times at most, and once more without the
+    /// peers' messages kept for the next epoch; then the node halts. An
     /// input whose bytes a peer chose is dropped at its first fault instead
     /// (spec 06 §6).
     ///
@@ -1187,6 +1192,10 @@ impl Node {
             if theirs {
                 return Err(fault);
             }
+            if restarts == DRIVER_RESTARTS && self.drop_kept_messages() {
+                // The input is made once more, without them.
+                continue;
+            }
             if restarts == DRIVER_RESTARTS {
                 // What the calls before it persisted is whole, and goes to
                 // the store with their state.
@@ -1196,6 +1205,23 @@ impl Node {
             }
             restarts += 1;
         }
+    }
+
+    /// Drops the peers' messages the driver keeps for its next epoch, if
+    /// any (spec 06 §6): the step that enters the epoch takes them up, and
+    /// one that faults the driver there would halt the node, and again at
+    /// every start, since the messages outlive a restart. Nothing the node
+    /// signed is among them. Answers whether there were any.
+    fn drop_kept_messages(&mut self) -> bool {
+        let mut services = self.services.borrow_mut();
+        let none = Seq::<Vec<u8>>(Vec::new()).to_bytes();
+        let kept = services.persisted.get_mut(KEPT_MESSAGES);
+        let Some(kept) = kept.filter(|k| **k != none) else {
+            return false;
+        };
+        kept.clone_from(&none);
+        services.persist_writes.push((KEPT_MESSAGES.to_vec(), none));
+        true
     }
 
     /// Hands the `persist_set` writes of the step to the store, or drops

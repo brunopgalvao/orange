@@ -768,6 +768,21 @@ record! {
 }
 
 record! {
+    /// A message a validator signed for a view far ahead of the node that
+    /// keeps it, in its table `simplex/ahead` (spec 08 §5).
+    AheadSigned {
+        /// Kind: `consensus::KIND_PROPOSE`, `KIND_VOTE` or `KIND_FINALIZE`.
+        kind: u8,
+        /// The view it names.
+        view: u64,
+        /// The signer's index in the set of the view's epoch.
+        validator: u32,
+        /// The hash it names, and its signature.
+        signed: SignedHash,
+    }
+}
+
+record! {
     /// The signing guard of a node that started without a signing record
     /// (spec 08 §7b), persisted under `simplex/guard` while it lasts.
     SigningGuard {
@@ -1003,6 +1018,32 @@ pub mod consensus {
     pub const EVIDENCE_PAGE: u64 = 64;
     /// Peer score change for the peer that delivered an equivocation.
     pub const EQUIVOCATION_PENALTY: i64 = -100;
+
+    /// The longest message a node decodes, by its first byte, the tag of its
+    /// `ConsensusMessage` (spec 08 §4): the longest an honest node sends, in
+    /// a set of the most validators there can be. Zero for an unknown tag.
+    #[must_use]
+    pub const fn max_message_bytes(tag: u8) -> usize {
+        /// The tag, a view, a hash and a signature.
+        const VOTE: usize = 1 + 8 + 32 + 65;
+        /// A certificate: kind, view, hash, and an index and a signature per vote.
+        const CERTIFICATE: usize = 1 + 8 + 32 + 2 + crate::staking::MAX_REGISTERED * (4 + 65);
+        /// Partial signatures: key set, index and a 48-byte signature each.
+        #[allow(clippy::cast_possible_truncation)]
+        const PARTIALS: usize = 2 + crate::staking::MAX_REGISTERED
+            * crate::staking::SHARES_PER_MEMBER as usize
+            * (8 + 4 + 1 + 48);
+        match tag {
+            0 => 1 + MAX_PROPOSAL_BYTES + 65,
+            1 | 2 => VOTE,
+            3 => 1 + CERTIFICATE + 1 + MAX_PROPOSAL_BYTES,
+            4 => VOTE + PARTIALS,
+            // Evidence can hold a proposal, in under a KiB of its own.
+            5 => MAX_PROPOSAL_BYTES + (1 << 10),
+            6 => 1 + 8 + 65,
+            _ => 0,
+        }
+    }
 
     /// How long a node waits in a view before timing out, and between repeats
     /// of its timeout vote: `TIMEOUT_SLOTS` slots doubled `backoff` times
@@ -1509,5 +1550,84 @@ mod tests {
         );
         assert_eq!((KIND_PROPOSE, KIND_FINALIZE), (0, 2));
         assert_eq!((MAX_PROPOSAL_BYTES, MAX_VIEWS_AHEAD), (1 << 21, 16));
+    }
+
+    #[test]
+    fn messages_kept_for_views_ahead_roundtrip() {
+        roundtrip(&AheadSigned {
+            kind: consensus::KIND_FINALIZE,
+            view: 40,
+            validator: 2,
+            signed: SignedHash {
+                hash: [3; 32],
+                signature: Signature([9; 65]),
+            },
+        });
+    }
+
+    /// Every kind's bound is the length of its longest honest message (spec
+    /// 08 §4), the envelope's aside, which leaves room around a proposal.
+    #[test]
+    fn message_bounds_fit_the_longest_honest_messages() {
+        use crate::staking::{MAX_REGISTERED, PartialShare};
+        use consensus::{MAX_PROPOSAL_BYTES, max_message_bytes};
+        let (view, hash, signature) = (u64::MAX, [9; 32], Signature([9; 65]));
+        let mut proposal = Proposal::default();
+        let room = MAX_PROPOSAL_BYTES - proposal.to_bytes().len();
+        proposal.txs = Seq(vec![vec![0; room - 3]]);
+        assert_eq!(proposal.to_bytes().len(), MAX_PROPOSAL_BYTES);
+        let votes = vec![
+            SignedVote {
+                validator: 0,
+                signature,
+            };
+            MAX_REGISTERED
+        ];
+        let partials = vec![
+            PartialShare {
+                key_set: 0,
+                index: 1,
+                signature: vec![0; 48],
+            };
+            4 * MAX_REGISTERED
+        ];
+        let longest = [
+            ConsensusMessage::Propose {
+                proposal: proposal.clone(),
+                signature,
+            },
+            ConsensusMessage::Vote {
+                view,
+                hash,
+                signature,
+            },
+            ConsensusMessage::Finalize {
+                view,
+                hash,
+                signature,
+            },
+            ConsensusMessage::Certificate {
+                certificate: Certificate {
+                    kind: 2,
+                    view,
+                    hash,
+                    votes: Seq(votes),
+                },
+                proposal: Some(proposal),
+            },
+            ConsensusMessage::FinalizeShare {
+                view,
+                hash,
+                signature,
+                partials: Seq(partials),
+            },
+            ConsensusMessage::Fetch { view, signature },
+        ];
+        for m in longest {
+            let bytes = m.to_bytes();
+            assert_eq!(bytes.len(), max_message_bytes(bytes[0]), "{}", bytes[0]);
+        }
+        assert_eq!(max_message_bytes(5), MAX_PROPOSAL_BYTES + 1_024);
+        assert_eq!(max_message_bytes(7), 0);
     }
 }

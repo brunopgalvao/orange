@@ -1951,6 +1951,160 @@ fn messages_for_the_next_epoch_are_kept_within_bytes_per_signer() {
     assert_eq!(hand(2, 4, MAX_PROPOSAL_BYTES - 200), 3);
 }
 
+/// Messages kept for the next epoch that fault the driver in the step that
+/// takes them up are dropped, and the node goes on (spec 06 §6): on the
+/// epoch's last block, and at the start of a node that stopped there. Before,
+/// they halted the node, and again at every start, since they are on disk.
+#[test]
+fn kept_messages_that_fault_the_driver_are_dropped() {
+    let dir = Scratch::new("node-staking", "kept-messages");
+    let keys = keys(1);
+    let genesis = genesis(&keys, &[0], &[STAKE], &staking(8, 0));
+    let config = NodeConfig {
+        key: Some(keys[0].clone()),
+        store: StoreConfig::Disk(dir.to_path_buf()),
+        ..at(10_000)
+    };
+    let upto = |node: &mut Node, height: u64| {
+        for _ in 0..40 {
+            if node.block_number().unwrap() < height {
+                node.tick(node.now_ms() + SLOT_MS).unwrap();
+            }
+        }
+        assert_eq!(node.block_number().unwrap(), height);
+    };
+    let mut node = Node::open(kernel_module(), &genesis, config.clone()).unwrap();
+    node.start(None).unwrap();
+    upto(&mut node, 7);
+    let state = node.persisted_driver_state.clone();
+    let mut tables = node.persisted();
+    upto(&mut node, 8);
+    drop(node);
+    // What the driver reads first when it enters the epoch, and traps on.
+    let kept = b"simplex/future".to_vec();
+    tables.insert(kept.clone(), vec![0xFF; 3]);
+    let guard = tables.get(b"simplex/guard".as_slice()).cloned();
+    // The chain state holds the epoch's last block, the driver's record not:
+    // `Started` enters the epoch.
+    let resumed = NodeConfig {
+        persisted: tables.clone(),
+        now_ms: 20_000,
+        ..config
+    };
+    let mut node = Node::open(kernel_module(), &genesis, resumed).unwrap();
+    node.start(state.clone()).unwrap();
+    assert_eq!(node.upgrades().halted(), None);
+    assert_eq!(node.persisted()[&kept], [0]);
+    assert_eq!(
+        node.persisted().get(b"simplex/guard".as_slice()).cloned(),
+        guard
+    );
+    assert_eq!(view_epoch(node.simplex_state().unwrap().view), 1);
+    upto(&mut node, 10);
+    // Executing the epoch's last block enters it.
+    let replaying = NodeConfig {
+        persisted: tables,
+        key: Some(keys[0].clone()),
+        ..at(20_000)
+    };
+    let mut node = Node::open(kernel_module(), &genesis, replaying).unwrap();
+    node.start(state).unwrap();
+    upto(&mut node, 10);
+    assert_eq!(node.persisted()[&kept], [0]);
+}
+
+/// Votes and finalize votes signed for views far past the end of an epoch
+/// that is over leave nothing (spec 08 §9). Before, each left the first hash
+/// its signer signed, for any of the epoch's `2^32` views.
+#[test]
+fn votes_past_the_end_of_an_old_epoch_leave_nothing() {
+    let keys = keys(4);
+    let genesis = genesis(&keys, &[0, 1, 2, 3], &[STAKE; 4], &staking(8, 0));
+    let mut sim = Sim::new(kernel_module(), &genesis, &keys, 0, &at(10_000), 20).unwrap();
+    let entered = |s: &mut Sim| view_epoch(s.nodes[0].simplex_state().unwrap().view) == 1;
+    assert!(sim.run_until(80 * SLOT_MS, entered).unwrap());
+    let node = &mut sim.nodes[0];
+    let recorded = |node: &Node, kind: u8, view: u64| {
+        let key = [
+            b"sig/".as_slice(),
+            &[kind],
+            &view.to_le_bytes(),
+            &3u32.to_le_bytes(),
+        ]
+        .concat();
+        node.persisted().contains_key(&key)
+    };
+    let end = node.persisted()[&[b"cert/".as_slice(), &8u64.to_le_bytes()].concat()].clone();
+    let end = Certificate::from_bytes(&end).unwrap().view;
+    let last = end + MAX_VIEWS_AHEAD;
+    let hash = [1; 32];
+    for (view, kept) in [(last, true), (last + 1, false), (1 << 31, false)] {
+        let vote = ConsensusMessage::Vote {
+            view,
+            hash,
+            signature: signed(&keys[3], KIND_VOTE, view, hash),
+        };
+        let finalize = ConsensusMessage::Finalize {
+            view,
+            hash,
+            signature: signed(&keys[3], KIND_FINALIZE, view, hash),
+        };
+        for m in [vote, finalize] {
+            node.deliver(STRANGER, TOPIC, m.to_bytes()).unwrap();
+        }
+        assert_eq!(recorded(node, KIND_VOTE, view), kept, "{view}");
+        assert_eq!(recorded(node, KIND_FINALIZE, view), kept, "{view}");
+    }
+}
+
+/// A node that holds no certificate of an old epoch's last block, as one
+/// started from a snapshot past it, remembers nothing signed in that epoch
+/// (spec 08 §9): it cannot tell which of its `2^32` views anyone was in.
+#[test]
+fn votes_of_an_epoch_whose_end_is_unknown_leave_nothing() {
+    let dir = Scratch::new("node-staking", "unknown-end");
+    let keys = keys(1);
+    let genesis = genesis(&keys, &[0], &[STAKE], &staking(8, 0));
+    let config = NodeConfig {
+        key: Some(keys[0].clone()),
+        store: StoreConfig::Disk(dir.to_path_buf()),
+        ..at(10_000)
+    };
+    let mut node = Node::open(kernel_module(), &genesis, config.clone()).unwrap();
+    node.start(None).unwrap();
+    for _ in 0..40 {
+        if node.block_number().unwrap() < 10 {
+            node.tick(node.now_ms() + SLOT_MS).unwrap();
+        }
+    }
+    assert_eq!(view_epoch(node.simplex_state().unwrap().view), 1);
+    let resumed = node.persisted_driver_state.clone();
+    let mut persisted = node.persisted();
+    drop(node);
+    let end = [b"cert/".as_slice(), &8u64.to_le_bytes()].concat();
+    assert!(persisted.remove(&end).is_some());
+    let config = NodeConfig {
+        persisted,
+        ..config
+    };
+    let mut node = Node::open(kernel_module(), &genesis, config).unwrap();
+    node.start(resumed).unwrap();
+    let recorded = |node: &Node| {
+        let first = |k: &&Vec<u8>| k.starts_with(b"sig/");
+        node.persisted().keys().filter(first).count()
+    };
+    let before = recorded(&node);
+    for view in [100, 1 << 31] {
+        let finalize = ConsensusMessage::Finalize {
+            view,
+            hash: [1; 32],
+            signature: signed(&keys[0], KIND_FINALIZE, view, [1; 32]),
+        };
+        node.deliver(STRANGER, TOPIC, finalize.to_bytes()).unwrap();
+    }
+    assert_eq!(recorded(&node), before);
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn seats_without_two_thirds_of_the_stake_cannot_certify_and_sync_wants_votes() {
@@ -2509,7 +2663,7 @@ fn a_repeated_invalid_partial_costs_its_pairing_once() {
 #[test]
 fn a_finalize_vote_padded_with_partials_costs_no_state_reads_for_them() {
     // Four validators with key set 0 active. Validator 1 sends a finalize vote with its
-    // four partials, then the same vote with thousands more partials repeating its own
+    // four partials, then the same vote with a thousand partials repeating its own
     // shares: they are dropped before any state is read for them (spec 08 §6a).
     let keys = keys(4);
     let kernel = kernel_module();
@@ -2521,7 +2675,7 @@ fn a_finalize_vote_padded_with_partials_costs_no_state_reads_for_them() {
     assert!(done, "{:?}", sim.finalized_heights().unwrap());
     let node = &mut sim.nodes[0];
     let state = node.simplex_state().unwrap();
-    let view = state.view + 1_000_000;
+    let view = state.view + MAX_VIEWS_AHEAD;
     assert_eq!(view_epoch(view), view_epoch(state.view));
     let hash = [0x55; 32];
     let message = certificate_message_v2(CHAIN_ID, 0, state.tip_height + 1, &hash);
@@ -2534,7 +2688,7 @@ fn a_finalize_vote_padded_with_partials_costs_no_state_reads_for_them() {
         partials: Seq(partials),
     };
     let honest = vote(partials.clone());
-    let padded = vote(partials.iter().cycle().take(4_000).cloned().collect());
+    let padded = vote(partials.iter().cycle().take(1_000).cloned().collect());
     let mut cost = |m: &ConsensusMessage| {
         let before = driver_gas(node);
         node.deliver(validator_id(&keys[1]), TOPIC, m.to_bytes())
@@ -2545,7 +2699,7 @@ fn a_finalize_vote_padded_with_partials_costs_no_state_reads_for_them() {
     let (honest, padded) = (cost(&honest), cost(&padded));
     // What the padding adds is its decoding, about 1 250 gas a partial, not a key set's
     // record read and decoded per partial, which made it about 45 000.
-    assert!(padded < honest + 4_000 * 2_500, "{honest} {padded}");
+    assert!(padded < honest + 1_000 * 2_500, "{honest} {padded}");
 }
 
 #[test]
@@ -2563,7 +2717,7 @@ fn partials_relayed_by_another_peer_do_not_keep_out_the_voters_own() {
     assert!(done, "{:?}", sim.finalized_heights().unwrap());
     let node = &mut sim.nodes[0];
     let state = node.simplex_state().unwrap();
-    let view = state.view + 1_000_000;
+    let view = state.view + MAX_VIEWS_AHEAD;
     assert_eq!(view_epoch(view), view_epoch(state.view));
     let hash = [0x55; 32];
     let height = state.tip_height + 1;
@@ -2595,14 +2749,14 @@ fn partials_relayed_by_another_peer_do_not_keep_out_the_voters_own() {
     let kept = Seq::<PartialShare>::from_bytes(&node.persisted()[&key]).unwrap();
     assert_eq!(kept.0, genuine);
     // Nor does a voter make others keep what is no signature: validator 3's own
-    // partials, the second of them a megabyte long, are kept up to that one.
+    // partials, the second of them 32 KiB long, are kept up to that one.
     let mut long = partials_of(
         node,
         &keys[3],
         0,
         &certificate_message_v2(CHAIN_ID, 0, height, &hash),
     );
-    long[1].signature = vec![7; 1 << 20];
+    long[1].signature = vec![7; 1 << 15];
     let own = ConsensusMessage::FinalizeShare {
         view,
         hash,

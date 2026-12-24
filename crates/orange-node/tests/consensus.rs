@@ -10,8 +10,8 @@ use orange_abi::chain::consensus::{
     MAX_PROPOSAL_BYTES, MAX_VIEWS_AHEAD, TOPIC, leader, quorum, signing_preimage,
 };
 use orange_abi::chain::{
-    Allocation, Certificate, ConsensusMessage, Evidence, GenesisParams, Proposal, Signature,
-    SignedHash, SignedVote, SimplexState, SyncResponse, keys,
+    AheadSigned, Allocation, Certificate, ConsensusMessage, Evidence, GenesisParams, Proposal,
+    Signature, SignedHash, SignedVote, SimplexState, SyncResponse, keys,
 };
 use orange_abi::codec::Seq;
 use orange_abi::types::Genesis;
@@ -1602,6 +1602,43 @@ fn a_leader_makes_a_node_store_one_bounded_proposal_per_near_view() {
     assert_eq!((state.tip_hash, state.tip_height), (hash, 1));
 }
 
+/// A message longer than an honest one of its kind can be is dropped before
+/// it is decoded (spec 08 §4). Before, a frame of empty transactions took the
+/// driver two dozen times its length in memory, a fault each, and an oversized
+/// proposal still drew a sync request.
+#[test]
+fn messages_too_long_for_their_kind_are_dropped_undecoded() {
+    let keys = keys(4);
+    let genesis = genesis(&keys, address(&keys[0]));
+    let mut node = Node::open(kernel_module(), &genesis, at(10_000)).unwrap();
+    node.start(None).unwrap();
+    // Two views ahead and well above the tip: it asks for blocks, if read.
+    let by = leader(3, 4);
+    let mut hand = |txs: Vec<Vec<u8>>| {
+        let proposal = Proposal {
+            view: 3,
+            height: 9,
+            txs: Seq(txs),
+            ..Proposal::default()
+        };
+        node.take_outbound();
+        node.deliver(validator_id(&keys[by]), TOPIC, propose(&keys[by], proposal))
+            .unwrap();
+        node.take_outbound()
+            .iter()
+            .any(|m| matches!(m, Outbound::Request { .. }))
+    };
+    let room = MAX_PROPOSAL_BYTES - Proposal::default().to_bytes().len();
+    assert!(!hand(vec![Vec::new(); 15 << 20]));
+    assert!(!hand(vec![vec![0xAA; room - 2]]));
+    assert!(hand(vec![vec![0xAA; room - 3]]));
+    // No kind at all, and none there is.
+    for payload in [vec![], vec![9; 40]] {
+        node.deliver(validator_id(&keys[1]), TOPIC, payload)
+            .unwrap();
+    }
+}
+
 /// A node left many views behind meets the others again although it keeps
 /// none of their proposals as they arrive: their votes move it to their
 /// view, and catch-up and certificates bring the blocks (spec 08 §5, §5a).
@@ -2485,4 +2522,209 @@ fn a_restart_inside_a_batch_takes_the_executed_block_as_the_tip() {
     assert_eq!((state.tip_height, state.tip_hash), (4, hash));
     assert_eq!(node.finalized_height().unwrap(), 4);
     finalize_big(&mut node, &keys, 5..=5, 80, false);
+}
+
+/// The certificate of three validators' finalize votes for `(view, hash)`.
+fn finalized_by_three(keys: &[SigningKey], view: u64, hash: [u8; 32]) -> Certificate {
+    let vote = |validator: u32| SignedVote {
+        validator,
+        signature: signed(&keys[validator as usize], KIND_FINALIZE, view, hash).signature,
+    };
+    Certificate {
+        kind: KIND_FINALIZE,
+        view,
+        hash,
+        votes: Seq((0..3).map(vote).collect()),
+    }
+}
+
+/// A node that takes an executed block from the block log keeps the newest
+/// entry certificate it has seen (spec 08 §7): its own, when it timed out of
+/// views after the block's, and the block's, when that names a view the node
+/// has not left, though its tip is the block already. Before, the first lost
+/// the certificate that brings a peer behind to its view, and the second
+/// stayed in a view it had seen certified.
+#[test]
+fn a_restart_keeps_the_newest_entry_certificate() {
+    use orange_host::Storage;
+    use orange_node::StoreConfig;
+    for skipped in [true, false] {
+        let dir = orange_scratch::Scratch::new("node-consensus", "newest-entry");
+        let keys = keys(4);
+        let genesis = genesis(&keys, address(&keys[0]));
+        let config = orange_node::NodeConfig {
+            store: StoreConfig::Disk(dir.to_path_buf()),
+            ..at(10_000)
+        };
+        let mut node = Node::open(kernel_module(), &genesis, config.clone()).unwrap();
+        node.start(None).unwrap();
+        finalize_big(&mut node, &keys, 1..=2, 80, false);
+        let second = node.simplex_state().unwrap();
+        let view = second.view;
+        let third = Proposal {
+            view,
+            height: 3,
+            parent: second.tip_hash,
+            timestamp_ms: second.tip_timestamp_ms + 1,
+            ..Proposal::default()
+        };
+        let hash = keccak256(&third.to_bytes());
+        // It times out of three views before it hears of block 3, or notarizes it.
+        let quorum_for = |node: &mut Node, view: u64, hash: [u8; 32]| {
+            for key in &keys[..3] {
+                node.deliver(validator_id(key), TOPIC, vote(key, view, hash))
+                    .unwrap();
+            }
+        };
+        if skipped {
+            (view..view + 3).for_each(|w| quorum_for(&mut node, w, [0; 32]));
+        } else {
+            let by = &keys[leader(view, 4)];
+            node.deliver(validator_id(by), TOPIC, propose(by, third.clone()))
+                .unwrap();
+            quorum_for(&mut node, view, hash);
+        }
+        let before = node.simplex_state().unwrap();
+        assert_eq!(before.view, if skipped { view + 3 } else { view + 1 });
+        assert_eq!(before.tip_height, if skipped { 2 } else { 3 });
+        // The crash: block 3 is finalized and executed, the driver's data is not.
+        let (persisted, resumed) = (node.persisted(), node.persisted_driver_state.clone());
+        let message = ConsensusMessage::Certificate {
+            certificate: finalized_by_three(&keys, view, hash),
+            proposal: Some(third),
+        };
+        node.deliver(validator_id(&keys[1]), TOPIC, message.to_bytes())
+            .unwrap();
+        assert_eq!(node.finalized_height().unwrap(), 3);
+        drop(node);
+        if !skipped {
+            // What finalized it was the certificate of a block on it, a view later.
+            let mut store = orange_store::DiskStore::open(&dir).unwrap();
+            let log = [b"local/log/cert/".as_slice(), &3u64.to_le_bytes()].concat();
+            let above = finalized_by_three(&keys, view + 1, [7; 32]);
+            store.set(&log, &above.to_bytes());
+            store.flush().unwrap();
+        }
+        let config = orange_node::NodeConfig {
+            persisted,
+            ..config
+        };
+        let mut node = Node::open(kernel_module(), &genesis, config).unwrap();
+        node.start(resumed).unwrap();
+        let state = node.simplex_state().unwrap();
+        assert_eq!((state.finalized_height, state.tip_hash), (3, hash));
+        let entry = &node.persisted()[b"simplex/entry".as_slice()];
+        let entry = Certificate::from_bytes(entry).unwrap();
+        let newest = if skipped { view + 2 } else { view + 1 };
+        assert_eq!((entry.view, state.view), (newest, newest + 1));
+    }
+}
+
+/// How many entries of the tables of views `node` holds.
+fn view_rows(node: &Node) -> usize {
+    let tables: [&[u8]; 4] = [b"votes/", b"fin/", b"part/", b"sig/"];
+    node.persisted()
+        .keys()
+        .filter(|k| tables.iter().any(|t| k.starts_with(t)))
+        .count()
+}
+
+/// What `node` keeps of what validators signed for views far ahead.
+fn ahead_of(node: &Node) -> Vec<AheadSigned> {
+    Seq::from_bytes(&node.persisted()[b"simplex/ahead".as_slice()])
+        .unwrap()
+        .0
+}
+
+/// What a validator signs for views nobody is in takes a node a bounded
+/// room, and what a node behind needs of it still moves the node (spec 08
+/// §5). Before, every such vote stayed, for any of the epoch's `2^32` views
+/// and any number of hashes in each.
+#[test]
+fn a_signer_holds_bounded_room_for_views_far_ahead() {
+    let keys = keys(4);
+    let genesis = genesis(&keys, address(&keys[0]));
+    let mut node = Node::open(kernel_module(), &genesis, at(10_000)).unwrap();
+    node.start(None).unwrap();
+    let node = &mut node;
+    let hand = |node: &mut Node, by: usize, payload: Vec<u8>| {
+        node.deliver(validator_id(&keys[by]), TOPIC, payload)
+            .unwrap();
+    };
+    let view_of = |node: &Node| node.simplex_state().unwrap().view;
+    let zero = [0; 32];
+    assert_eq!(view_of(node), 1);
+    let rows = view_rows(node);
+    for w in 100..140 {
+        hand(node, 3, vote(&keys[3], w, [1; 32]));
+        hand(node, 3, vote(&keys[3], w, zero));
+        hand(node, 3, finalize(&keys[3], w, [1; 32]));
+        if leader(w, 4) == 3 {
+            let proposal = Proposal {
+                view: w,
+                height: 1,
+                ..Proposal::default()
+            };
+            hand(node, 3, propose(&keys[3], proposal));
+        }
+    }
+    // An old message replayed, and one held already, displace nothing.
+    let ahead = ahead_of(node);
+    hand(node, 3, vote(&keys[3], 100, zero));
+    hand(node, 3, vote(&keys[3], 139, zero));
+    assert_eq!(ahead_of(node), ahead);
+    assert_eq!((ahead.len(), view_rows(node)), (16, rows));
+    assert!(ahead.iter().all(|a| a.view >= 135), "{ahead:?}");
+    // A certificate that fails leaves nothing of its votes that verify.
+    let mut certificate = finalized_by_three(&keys, 200, [5; 32]);
+    certificate.votes.0[2].signature = Signature([7; 65]);
+    let message = ConsensusMessage::Certificate {
+        certificate,
+        proposal: None,
+    };
+    hand(node, 0, message.to_bytes());
+    assert_eq!(view_rows(node), rows);
+    // A second hash beside one kept is an equivocation.
+    assert_eq!(equivocations(node), 0);
+    hand(node, 3, vote(&keys[3], 139, [2; 32]));
+    assert_eq!(equivocations(node), 1);
+    // In a near view only a signer's first hash is kept.
+    for n in 1..20 {
+        hand(node, 2, vote(&keys[2], 5, [n; 32]));
+        hand(node, 2, finalize(&keys[2], 5, [n; 32]));
+    }
+    // The first vote and its record, and the same of the finalize vote.
+    assert_eq!(view_rows(node), rows + 4);
+    // Two more timeout votes for a view the flood reached make a quorum there.
+    for by in [0, 1] {
+        assert_eq!(view_of(node), 1);
+        hand(node, by, vote(&keys[by], 139, zero));
+    }
+    assert_eq!(view_of(node), 140);
+    // A vote kept while its view was far ahead counts with those that come
+    // once the node is near.
+    hand(node, 0, vote(&keys[0], 160, zero));
+    for (by, key) in keys.iter().enumerate().take(3) {
+        hand(node, by, vote(key, 145, zero));
+    }
+    assert_eq!((view_of(node), ahead_of(node).len()), (146, 0));
+    for by in [1, 2] {
+        hand(node, by, vote(&keys[by], 160, zero));
+    }
+    assert_eq!(view_of(node), 161);
+    // So do block votes and finalize votes, and a certificate does at once.
+    for (by, key) in keys.iter().enumerate().take(3) {
+        hand(node, by, vote(key, 200, [3; 32]));
+    }
+    assert_eq!(view_of(node), 201);
+    for (by, key) in keys.iter().enumerate().take(3) {
+        hand(node, by, finalize(key, 240, [4; 32]));
+    }
+    assert_eq!(view_of(node), 241);
+    let message = ConsensusMessage::Certificate {
+        certificate: finalized_by_three(&keys, 300, [6; 32]),
+        proposal: None,
+    };
+    hand(node, 0, message.to_bytes());
+    assert_eq!(view_of(node), 301);
 }
