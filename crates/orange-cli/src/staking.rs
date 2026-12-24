@@ -63,7 +63,12 @@ pub fn parse_staking(v: &Value) -> Result<StakingParams, String> {
     let dkg_phase_blocks = number(fields, "dkgPhaseBlocks", 0)?;
     let threshold = dkg_phase_blocks != 0;
     let max_key_age = number(fields, "maxKeyAge", if threshold { 2 } else { 0 })?;
-    let unbonding_default = if threshold { max_key_age + 2 } else { 0 };
+    // No period outlasts a key age near the greatest: the check below says so.
+    let unbonding_default = if threshold {
+        max_key_age.saturating_add(2)
+    } else {
+        0
+    };
     let unbonding_epochs = number(fields, "unbondingEpochs", unbonding_default)?;
     // The reference kernel's genesis checks (guest `staking::init`), so that
     // a genesis the kernel would trap on is refused before a node starts.
@@ -216,6 +221,11 @@ mod tests {
             ),
             (
                 serde_json::json!({"staking": {"epochBlocks": 8, "dkgPhaseBlocks": 2, "unbondingEpochs": 3}}),
+                "staking.unbondingEpochs must exceed staking.maxKeyAge + 1",
+            ),
+            // No period outlasts the greatest key age, the default included.
+            (
+                serde_json::json!({"staking": {"epochBlocks": 8, "dkgPhaseBlocks": 2, "maxKeyAge": u64::MAX}}),
                 "staking.unbondingEpochs must exceed staking.maxKeyAge + 1",
             ),
         ];
