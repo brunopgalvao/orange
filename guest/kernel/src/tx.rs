@@ -9,6 +9,11 @@ use orange_guest::host;
 
 use crate::state::keccak256;
 
+/// The most gas a mirrored transaction runs with: two fit a block, and each
+/// is under the transaction cap of EIP-7825.
+#[cfg(feature = "mirror")]
+const MIRROR_GAS: u64 = orange_abi::chain::BLOCK_GAS_LIMIT / 2;
+
 /// A decoded transaction with its sender and hash.
 #[derive(Debug, Clone)]
 pub struct Signed {
@@ -61,6 +66,11 @@ pub fn decode_signed(raw: &[u8], chain_id: u64) -> Result<Signed, u32> {
     let from = recover_address(&keccak256(&tx.signing_payload), &tx.signature())
         .ok_or(reason::BAD_SIGNATURE)?;
     let authorities = tx.authorization_list.iter().map(authority).collect();
+    #[cfg(feature = "mirror")]
+    let tx = Tx {
+        gas_limit: tx.gas_limit.min(MIRROR_GAS),
+        ..tx
+    };
     Ok(Signed {
         tx,
         from,

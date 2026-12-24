@@ -311,6 +311,10 @@ pub struct Node {
     export_job: Option<crate::worker::ExportJob>,
     /// While set, a background export waits before it starts (tests).
     hold_exports: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// What the next proposal carries instead of the pool's; see
+    /// [`Node::mirror`].
+    #[cfg(feature = "mirror")]
+    mirrored: Option<Vec<Vec<u8>>>,
 }
 
 impl Node {
@@ -393,6 +397,8 @@ impl Node {
             background: config.background,
             export_job: None,
             hold_exports: std::sync::Arc::default(),
+            #[cfg(feature = "mirror")]
+            mirrored: None,
         };
         if fresh {
             node.call_unit(exports::INIT, &genesis.to_bytes())?;
@@ -1180,6 +1186,10 @@ impl Node {
                 max_gas,
                 skip,
             } => {
+                #[cfg(feature = "mirror")]
+                if let Some(txs) = self.mirrored.take() {
+                    return Ok(Some(Input::MempoolContents { txs: Seq(txs) }));
+                }
                 let base_fee = u128::from(self.fees.base_fee);
                 let txs = self
                     .pool
@@ -1308,6 +1318,18 @@ impl Node {
             state_root: result.state_root,
             result: result.summary,
         })
+    }
+
+    /// Makes the next block of a single-validator chain at `now_ms` with
+    /// exactly `txs`, past the pool: how tools/mirror reproduces a block of
+    /// another chain.
+    ///
+    /// # Errors
+    /// See [`NodeError`].
+    #[cfg(feature = "mirror")]
+    pub fn mirror(&mut self, now_ms: u64, txs: Vec<Vec<u8>>) -> Result<(), NodeError> {
+        self.mirrored = Some(txs);
+        self.tick(now_ms)
     }
 
     /// Advances time and fires every timer that is due, in deadline order.

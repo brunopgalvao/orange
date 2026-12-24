@@ -14,6 +14,10 @@ bench = false
 [features]
 # Builds the next kernel version, which the upgrade tests switch a running chain to.
 upgrade-test = []
+# A kernel for tools/mirror only, never for a chain: a transaction signed for a
+# chain that meters gas in other units runs with its gas limit cut to
+# `tx::MIRROR_GAS`, under its original signature and hash.
+mirror = []
 
 [dependencies]
 orange-guest = { path = "../orange-guest" }

@@ -28,6 +28,9 @@ getrandom = "0.3"
 # crash-recovery tests drop a block's write on purpose. The tests below turn
 # it on; no release build has it.
 fault-injection = ["orange-store/fault-injection"]
+# `Node::mirror`, for tools/mirror, a workspace of its own; no build of the
+# `orange` command has it.
+mirror = []
 
 [dev-dependencies]
 orange-scratch = { path = "../orange-scratch" }
