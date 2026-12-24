@@ -77,8 +77,8 @@ pub fn set<T: Encode>(key: &[u8], value: &T) {
 }
 
 /// Writes a raw record of any length, in pieces when it is longer than one
-/// value (spec 15 §7.1). For a record written once: a shorter one written
-/// over it would leave its last pieces behind.
+/// value (spec 15 §7.1). For a record that nothing shorter ever replaces: a
+/// shorter one written over it would leave its last pieces behind.
 pub fn set_long(key: &[u8], value: &[u8]) {
     for (key, piece) in pieces::split(key, value) {
         set_raw(&key, piece);
@@ -179,20 +179,41 @@ pub fn block_by_hash(hash: &Hash) -> Option<BlockHeader> {
     block_by_number(height)
 }
 
-/// Stores a receipt and the raw transaction.
-pub fn put_receipt(tx_hash: &Hash, receipt: &Receipt, raw: &[u8]) {
-    set(&concat(keys::RECEIPT, tx_hash), receipt);
-    set_raw(&concat(keys::TX_RAW, tx_hash), raw);
+/// Stores a receipt under the hash that names it. Only the failed receipt of
+/// a transaction that could not run is ever replaced, and it has no logs, so
+/// it is one short value.
+pub fn put_receipt(hash: &Hash, receipt: &Receipt) {
+    set_long(&concat(keys::RECEIPT, hash), &receipt.to_bytes());
+}
+
+/// Stores a raw transaction.
+pub fn put_transaction(tx_hash: &Hash, raw: &[u8]) {
+    set_long(&concat(keys::TX_RAW, tx_hash), raw);
+}
+
+/// The encoded receipt stored under `tx_hash`. A receipt can hold two
+/// megabytes of logs or tens of thousands of them: a query answers these
+/// bytes as they are, since decoding them to encode them again can take more
+/// than its gas.
+pub fn receipt_bytes(tx_hash: &Hash) -> Option<Vec<u8>> {
+    get_long(&concat(keys::RECEIPT, tx_hash))
 }
 
 /// Receipt by transaction hash.
 pub fn receipt(tx_hash: &Hash) -> Option<Receipt> {
-    get(&concat(keys::RECEIPT, tx_hash))
+    receipt_bytes(tx_hash).map(|b| Receipt::from_bytes(&b).unwrap_or_else(|_| orange_guest::trap()))
+}
+
+/// Whether a receipt is stored under `tx_hash`. The first of its pieces
+/// tells, so a block that repeats a transaction with a long receipt many
+/// times does not read all of it each time.
+pub fn has_receipt(tx_hash: &Hash) -> bool {
+    get_raw(&concat(keys::RECEIPT, tx_hash)).is_some()
 }
 
 /// Raw transaction by hash.
 pub fn transaction(tx_hash: &Hash) -> Option<Vec<u8>> {
-    get_raw(&concat(keys::TX_RAW, tx_hash))
+    get_long(&concat(keys::TX_RAW, tx_hash))
 }
 
 /// Records `evidence` unless its offence is already on record; whether it did.
