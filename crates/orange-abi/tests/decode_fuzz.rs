@@ -1,6 +1,7 @@
 //! Seeded fuzzing of every decoder in this crate: the canonical codec of
 //! spec 06 for every record and hand-written type, and the Solidity
-//! calldata of the outbox, staking, governance and module-install calls.
+//! calldata of the outbox, staking, governance, module-install and
+//! file-store calls.
 //! Random and mutated bytes never panic a decoder, and whatever a decoder
 //! accepts is canonical: it re-encodes to exactly the bytes it came from.
 //! See `orange-fuzz` for the long mode.
@@ -10,7 +11,8 @@ use std::fmt::Debug;
 use orange_abi::codec::Seq;
 use orange_abi::{Decode, Encode};
 use orange_abi::{
-    bridge, bridge_in, chain, conformance, fees, governance, modules, rotation, staking, types,
+    bridge, bridge_in, chain, conformance, fees, files, governance, modules, rotation, staking,
+    types,
 };
 use orange_fuzz::{Rng, evolve, zero_seeds};
 
@@ -263,4 +265,23 @@ fn calldata_decoders_accept_only_canonical_calls() {
             governance::Call::encode,
         );
     }
+}
+
+/// The decoder of the module `file-store` borrows from its input, so it does
+/// not fit [`calldata`].
+#[test]
+fn file_store_calls_decode_only_from_canonical_calldata() {
+    let name = "calldata-file-store";
+    let selectors = [
+        files::PUT_SELECTOR,
+        files::GET_SELECTOR,
+        files::DROP_SELECTOR,
+    ];
+    evolve(name, 3_000, calldata_seeds(name, &selectors), |bytes| {
+        let Some(call) = files::StoreCall::decode(bytes) else {
+            return false;
+        };
+        assert_eq!(call.encode(), bytes, "{name}: {call:?} is not canonical");
+        true
+    });
 }
