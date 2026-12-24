@@ -14,7 +14,8 @@
 #                           (systemd, container); exits 78 when the check
 #                           fails, which starting again would not mend
 #   start | stop | restart  through systemd, or as a background process;
-#                           nothing is started when check-config fails
+#                           nothing is started, and restart stops nothing,
+#                           when check-config fails
 #   status                  running or not, and the node's /status
 #   graceful-stop           orange_stop over the local JSON-RPC, then wait; a
 #                           node that refuses it (no --rpc-stop) gets SIGTERM
@@ -411,6 +412,9 @@ case "$command" in
     start) start ;;
     stop) stop ;;
     restart)
+        # Before the stop: a configuration start would refuse must not take
+        # down a node that runs.
+        check_config >/dev/null
         stop
         start
         ;;

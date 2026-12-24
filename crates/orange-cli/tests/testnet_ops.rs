@@ -430,6 +430,27 @@ fn no_start_skips_the_configuration_check() {
     }
 }
 
+/// A restart checks the configuration before it stops the node: one it
+/// refuses leaves the running node alone, rather than stopped for good.
+#[test]
+fn a_restart_with_a_bad_configuration_leaves_the_node_running() {
+    let hosts = Hosts::new("restart-check", "a rpc local 127.0.0.1:1 127.0.0.1:2\n");
+    let (ok, text) = hosts.on("a", &["start"]);
+    assert!(ok, "{text}");
+    let env_file = hosts.host("a").join("etc/orange/node.env");
+    let env = std::fs::read_to_string(&env_file).unwrap();
+    std::fs::write(&env_file, env.replace(HASH, &HASH.replace("0x1", "0x2"))).unwrap();
+    let (restarted, refusal) = hosts.on("a", &["restart"]);
+    let (_, status) = hosts.on("a", &["status"]);
+    let (stopped, text) = hosts.on("a", &["stop"]);
+    assert!(stopped, "{text}");
+    assert!(
+        !restarted && refusal.contains("is not the published"),
+        "{refusal}"
+    );
+    assert!(status.contains("a: running"), "{refusal}{status}");
+}
+
 /// The systemd unit starts a node again without limit, as a joining node
 /// whose sync keeps failing needs, but not one whose configuration
 /// `orange-host run` refused: that stays failed. systemd asks only the
