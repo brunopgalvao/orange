@@ -1379,7 +1379,8 @@ fn a_block_that_stays_unreadable_closes_the_sockets_that_need_it() {
 
 /// The blocks a `logs` subscription's filter names are checked as
 /// `eth_getLogs` checks them, though it reports new blocks only (spec 20
-/// §8.7.3); how wide the range is does not matter, since nothing scans it.
+/// §8.7.3); how wide the range is does not matter, since nothing scans it,
+/// nor whether one without an end starts above the head.
 #[test]
 fn a_logs_subscription_refuses_blocks_that_make_no_sense() {
     let alice = Wallet::new(1);
@@ -1394,6 +1395,7 @@ fn a_logs_subscription_refuses_blocks_that_make_no_sense() {
         json!({ "fromBlock": "bogus" }),
         json!({ "toBlock": "bogus" }),
         json!({ "fromBlock": "0x2", "toBlock": "0x1" }),
+        json!({ "fromBlock": "latest", "toBlock": "0x1" }),
         json!({ "blockHash": unknown }),
     ] {
         let body = request(1, "eth_getLogs", &json!([filter]));
@@ -1408,6 +1410,9 @@ fn a_logs_subscription_refuses_blocks_that_make_no_sense() {
     rpc.max_log_range = 1;
     for filter in [
         json!({ "fromBlock": "0x0", "toBlock": "latest" }),
+        json!({ "fromBlock": "0x64" }),
+        json!({ "fromBlock": "0x64", "toBlock": "latest" }),
+        json!({ "fromBlock": "0x64", "toBlock": "0x65" }),
         json!({ "blockHash": hash }),
     ] {
         let body = request(1, "eth_subscribe", &json!(["logs", filter]));

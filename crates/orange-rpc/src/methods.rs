@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::call::{call_error, call_request, min_gas};
 use crate::filter::{Blocks, Filter};
+use crate::filters::bound;
 pub use crate::hex::{
     data, parse_address, parse_big, parse_hash, parse_hex, parse_quantity, parse_word, quantity,
     quantity_be,
@@ -1024,7 +1025,7 @@ impl Rpc {
 
     /// The heights a filter names: those of a block hash the node knows, or
     /// of a range that is not reversed.
-    pub(crate) fn check_blocks(&mut self, blocks: &Blocks) -> Result<(u64, u64), RpcError> {
+    fn check_blocks(&mut self, blocks: &Blocks) -> Result<(u64, u64), RpcError> {
         match blocks {
             Blocks::Hash(hash) => match self.header_by_hash(hash)? {
                 Some(header) => Ok((header.height, header.height)),
@@ -1039,6 +1040,18 @@ impl Rpc {
                 Ok((from, to))
             }
         }
+    }
+
+    /// Checks the blocks a filter for new logs names, as `eth_getLogs`
+    /// does, except that a range ending at a tag that moves with the head
+    /// has no end: it may start above the head.
+    pub(crate) fn check_new_blocks(&mut self, blocks: &Blocks) -> Result<(), RpcError> {
+        if let Blocks::Range(from, to) = blocks
+            && bound(to.as_deref())?.is_none()
+        {
+            return bound(from.as_deref()).map(|_| ());
+        }
+        self.check_blocks(blocks).map(|_| ())
     }
 
     /// The heights a filter covers, within the chain and the range limit.

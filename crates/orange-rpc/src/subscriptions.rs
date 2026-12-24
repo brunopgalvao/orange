@@ -198,7 +198,7 @@ impl Subscriptions {
                     None | Some(Value::Null) => Filter::parse(Some(&json!({})))?,
                     given => Filter::parse(given)?,
                 };
-                rpc.check_blocks(&filter.blocks)?;
+                rpc.check_new_blocks(&filter.blocks)?;
                 Kind::Logs(filter)
             }
             "newPendingTransactions" if params.get(1).and_then(Value::as_bool) == Some(true) => {

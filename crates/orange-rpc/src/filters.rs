@@ -69,7 +69,7 @@ impl Default for Filters {
 
 /// A numeric block bound of a filter range: a tag that moves with the head
 /// bounds nothing.
-fn bound(tag: Option<&str>) -> Result<Option<u64>, RpcError> {
+pub(crate) fn bound(tag: Option<&str>) -> Result<Option<u64>, RpcError> {
     match tag {
         None | Some("latest" | "pending" | "safe" | "finalized") => Ok(None),
         Some("earliest") => Ok(Some(0)),
