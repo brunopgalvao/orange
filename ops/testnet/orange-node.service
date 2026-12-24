@@ -6,15 +6,20 @@
 Description=orange node
 After=network-online.target
 Wants=network-online.target
-StartLimitIntervalSec=600
-StartLimitBurst=10
+# No limit on starts: a joining node whose sync fails stops, and must be
+# started again however long its peers have no snapshot for it.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
 User=orange
 Group=orange
-EnvironmentFile=/etc/orange/node.env
-ExecStartPre=/opt/orange/bin/orange-host check-config
+# Optional here, for orange-host refuses a host without one (below); systemd
+# would keep starting it.
+EnvironmentFile=-/etc/orange/node.env
+# `run` makes check-config first and exits 78 if it fails, which leaves the
+# unit failed until an operator starts it. Not as ExecStartPre=, whose status
+# RestartPreventExitStatus= does not look at.
 ExecStart=/opt/orange/bin/orange-host run
 # orange_stop over the private RPC first, so the node stops between steps
 # (its stores are crash-safe either way: spec 08 §7, spec 22 §4); SIGTERM
@@ -22,7 +27,8 @@ ExecStart=/opt/orange/bin/orange-host run
 ExecStop=/opt/orange/bin/orange-host graceful-stop
 TimeoutStopSec=90
 Restart=on-failure
-RestartSec=5
+RestartSec=15
+RestartPreventExitStatus=78
 LimitNOFILE=65536
 # Logs go to journald; cap them with SystemMaxUse= in journald.conf (see
 # ops/testnet/README.md).
