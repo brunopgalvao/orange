@@ -9,7 +9,7 @@
 
 use k256::ecdsa::SigningKey;
 use orange_abi::chain::consensus::{
-    KIND_FINALIZE, KIND_PROPOSE, KIND_VOTE, TOPIC, leader, signing_preimage,
+    KIND_FINALIZE, KIND_PROPOSE, KIND_VOTE, MAX_VIEWS_AHEAD, TOPIC, leader, signing_preimage,
 };
 use orange_abi::chain::{
     Allocation, BlockHeader, Certificate, ConsensusMessage, Evidence, GenesisParams, Proposal,
@@ -2378,9 +2378,10 @@ fn a_repeated_invalid_partial_costs_its_pairing_once() {
         .run_until(80 * SLOT_MS, |s| adopted(s, &[0, 1, 2, 3], 0))
         .unwrap();
     assert!(done, "{:?}", sim.finalized_heights().unwrap());
-    // A view far ahead, in the current epoch, that no validator reaches in this test.
+    // A view ahead of node 0's, in the current epoch, near enough that it keeps the
+    // proposal (spec 08 §5), and that no validator reaches in this test.
     let state = sim.nodes[0].simplex_state().unwrap();
-    let view = state.view + 1_000_000;
+    let view = state.view + MAX_VIEWS_AHEAD;
     assert_eq!(view_epoch(view), view_epoch(state.view));
     let proposal = Proposal {
         view,

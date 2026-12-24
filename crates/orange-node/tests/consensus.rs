@@ -7,7 +7,7 @@
 use k256::ecdsa::SigningKey;
 use orange_abi::chain::consensus::{
     KIND_FETCH, KIND_FINALIZE, KIND_PROPOSE, KIND_VOTE, MAX_DRIFT_MS, MAX_EVIDENCE,
-    MAX_PROPOSAL_BYTES, TOPIC, leader, quorum, signing_preimage,
+    MAX_PROPOSAL_BYTES, MAX_VIEWS_AHEAD, TOPIC, leader, quorum, signing_preimage,
 };
 use orange_abi::chain::{
     Allocation, Certificate, ConsensusMessage, Evidence, GenesisParams, Proposal, Signature,
@@ -1332,9 +1332,12 @@ fn untimely_proposals_get_no_votes_and_the_chain_goes_on() {
     // Validator 3 is the one the test speaks for: it leads every fourth view.
     sim.crash(3);
     let byzantine = validator_id(&keys[3]);
+    // A view of its own per proposal: a node keeps only a leader's first in a
+    // view (spec 08 §5).
+    let used = std::cell::Cell::new(4);
     let in_led_view = |s: &mut Sim| {
         let first = simplex(s, 0);
-        first.view > 4
+        first.view > used.get()
             && leader(first.view, 4) == 3
             && (1..3).all(|i| {
                 let other = simplex(s, i);
@@ -1344,8 +1347,9 @@ fn untimely_proposals_get_no_votes_and_the_chain_goes_on() {
     // Each proposal in a view led by validator 3, extending the tip, with the
     // timestamp `at` makes of the tip's timestamp and node 0's clock.
     let propose_at = |sim: &mut Sim, at: &dyn Fn(u64, u64) -> u64| {
-        assert!(sim.run_until(40 * SLOT_MS, in_led_view).unwrap());
+        assert!(sim.run_until(80 * SLOT_MS, in_led_view).unwrap());
         let state = simplex(sim, 0);
+        used.set(state.view);
         let proposal = Proposal {
             view: state.view,
             height: state.tip_height + 1,
@@ -1456,9 +1460,12 @@ fn oversized_proposals_get_no_votes() {
     let mut sim = Sim::new(kernel, &genesis, &keys, 0, &at(10_000), 20).unwrap();
     sim.crash(3);
     let byzantine = validator_id(&keys[3]);
+    // A view of its own per proposal: a node keeps only a leader's first in a
+    // view (spec 08 §5).
+    let used = std::cell::Cell::new(4);
     let in_led_view = |s: &mut Sim| {
         let first = simplex(s, 0);
-        first.view > 4
+        first.view > used.get()
             && leader(first.view, 4) == 3
             && (1..3).all(|i| {
                 let other = simplex(s, i);
@@ -1466,8 +1473,9 @@ fn oversized_proposals_get_no_votes() {
             })
     };
     let propose_with = |sim: &mut Sim, txs: Vec<Vec<u8>>| {
-        assert!(sim.run_until(40 * SLOT_MS, in_led_view).unwrap());
+        assert!(sim.run_until(80 * SLOT_MS, in_led_view).unwrap());
         let state = simplex(sim, 0);
+        used.set(state.view);
         let proposal = Proposal {
             view: state.view,
             height: state.tip_height + 1,
@@ -1511,6 +1519,122 @@ fn oversized_proposals_get_no_votes() {
             .unwrap()
     );
     assert_agreement(&sim, &[0, 1, 2]);
+}
+
+/// A leader makes a node store one proposal within the size bounds per view
+/// it leads, of the views near the node's own (spec 08 §5). Before, a node
+/// kept every proposal a leader signed, up to a frame each, for any view of
+/// the epoch and any number per view.
+#[test]
+fn a_leader_makes_a_node_store_one_bounded_proposal_per_near_view() {
+    let keys = keys(4);
+    let kernel = kernel_module();
+    let genesis = genesis(&keys, address(&keys[0]));
+    let mut sim = Sim::new(kernel, &genesis, &keys, 0, &at(10_000), 20).unwrap();
+    past_genesis(&mut sim);
+    let node = &mut sim.nodes[0];
+    let from = |i: usize| validator_id(&keys[i]);
+    // Hands node 0 a proposal of `view` by its leader: its hash, and whether
+    // the node keeps it.
+    let hand = |node: &mut Node, view: u64, height: u64, txs: Vec<Vec<u8>>| {
+        let proposal = Proposal {
+            view,
+            height,
+            parent: [9; 32],
+            timestamp_ms: node.now_ms(),
+            txs: Seq(txs),
+            ..Proposal::default()
+        };
+        let hash = keccak256(&proposal.to_bytes());
+        let by = leader(view, 4);
+        node.deliver(from(by), TOPIC, propose(&keys[by], proposal))
+            .unwrap();
+        (hash, holds_proposal(node, &hash))
+    };
+    let view = node.simplex_state().unwrap().view;
+    let last = view + MAX_VIEWS_AHEAD;
+    // Too long, with too many transactions, or too far ahead: not kept.
+    assert!(!hand(node, view + 1, 1, vec![vec![0xAA; MAX_PROPOSAL_BYTES]]).1);
+    assert!(!hand(node, view + 2, 1, vec![vec![0xAA; 10]; 9]).1);
+    assert!(!hand(node, last + 1, 1, vec![]).1);
+    // One far ahead still says that the node is behind: it asks for blocks.
+    node.take_outbound();
+    assert!(!hand(node, u64::from(u32::MAX), u64::MAX, vec![]).1);
+    assert!(
+        node.take_outbound()
+            .iter()
+            .any(|m| matches!(m, Outbound::Request { .. }))
+    );
+    // The first of the last view within reach is kept; the ones its leader
+    // signs after it are not.
+    let (first, kept) = hand(node, last, 1, vec![]);
+    assert!(kept);
+    for n in 2..20u8 {
+        assert!(!hand(node, last, 1, vec![vec![n; 10]]).1);
+    }
+    assert!(holds_proposal(node, &first));
+    // A proposal refused as its leader's second is taken once a quorum has
+    // voted for it.
+    let proposal = |timestamp_ms: u64| Proposal {
+        view,
+        height: 1,
+        timestamp_ms,
+        ..Proposal::default()
+    };
+    let by = leader(view, 4);
+    let now = node.now_ms();
+    let (one, two) = (proposal(now), proposal(now + 1));
+    let hash = keccak256(&two.to_bytes());
+    for p in [one, two.clone()] {
+        node.deliver(from(by), TOPIC, propose(&keys[by], p))
+            .unwrap();
+    }
+    assert!(!holds_proposal(node, &hash));
+    for key in &keys[1..] {
+        node.deliver(validator_id(key), TOPIC, vote(key, view, hash))
+            .unwrap();
+    }
+    let state = node.simplex_state().unwrap();
+    assert_eq!((state.view, state.tip_height), (view + 1, 0));
+    node.deliver(from(by), TOPIC, propose(&keys[by], two))
+        .unwrap();
+    let state = node.simplex_state().unwrap();
+    assert_eq!((state.tip_hash, state.tip_height), (hash, 1));
+}
+
+/// A node left many views behind meets the others again although it keeps
+/// none of their proposals as they arrive: their votes move it to their
+/// view, and catch-up and certificates bring the blocks (spec 08 §5, §5a).
+#[test]
+fn a_node_many_views_behind_catches_up_and_votes() {
+    let keys = keys(4);
+    let kernel = kernel_module();
+    let genesis = genesis(&keys, address(&keys[0]));
+    let mut sim = Sim::new(kernel, &genesis, &keys, 0, &at(10_000), 20).unwrap();
+    let behind = |s: &Sim| simplex(s, 0).view.saturating_sub(simplex(s, 3).view);
+    past_genesis(&mut sim);
+    sim.crash(3);
+    assert!(
+        sim.run_until(200 * SLOT_MS, |s| behind(s) > 2 * MAX_VIEWS_AHEAD)
+            .unwrap()
+    );
+    sim.revive(3, kernel, &genesis).unwrap();
+    // The others now need it: with node 0 down they are no quorum without it.
+    sim.crash(0);
+    let height = sim.nodes[1].finalized_height().unwrap();
+    let on = sim
+        .run_until(100 * SLOT_MS, |s| {
+            (1..4).all(|i| s.nodes[i].finalized_height().unwrap() >= height + 4)
+        })
+        .unwrap();
+    assert!(
+        on,
+        "{:?} in views {:?}",
+        sim.finalized_heights().unwrap(),
+        views(&sim)
+    );
+    assert!(sim.nodes.iter().all(|n| equivocations(n) == 0));
+    assert_agreement(&sim, &[1, 2, 3]);
 }
 
 /// A proposal a validator holds before it can vote for it gets its vote as

@@ -15,8 +15,9 @@ use alloc::vec::Vec;
 use orange_abi::bridge::FinalityProof;
 use orange_abi::chain::consensus::{
     EQUIVOCATION_PENALTY, KEY_ROLE, KIND_FETCH, KIND_FINALIZE, KIND_PROPOSE, KIND_VOTE,
-    MAX_BACKOFF, MAX_DRIFT_MS, MAX_EVIDENCE, MAX_PROPOSAL_BYTES, TOPIC, identity_preimage, leader,
-    propose_timer, signing_preimage, timeout_timer, timer_view, view_timeout_ms,
+    MAX_BACKOFF, MAX_DRIFT_MS, MAX_EVIDENCE, MAX_PROPOSAL_BYTES, MAX_VIEWS_AHEAD, TOPIC,
+    identity_preimage, leader, propose_timer, signing_preimage, timeout_timer, timer_view,
+    view_timeout_ms,
 };
 use orange_abi::chain::{
     BLOCK_GAS_LIMIT, BlockHeader, Certificate, ConsensusMessage, Evidence, GenesisParams,
@@ -884,7 +885,12 @@ impl Ctx {
                     if proposal.height <= self.s.tip_height {
                         self.forward_certificates(view, proposer);
                     }
-                    self.handle_proposal(proposal, hash);
+                    if proposal.height > self.s.tip_height + 1 {
+                        self.request_sync();
+                    }
+                    if self.keeps(&proposal, &hash, proposer) {
+                        self.handle_proposal(proposal, hash);
+                    }
                 }
             }
             ConsensusMessage::Vote {
@@ -1064,11 +1070,44 @@ impl Ctx {
         self.check_finalization(view, &hash);
     }
 
+    /// Whether this node keeps `proposal`, signed by `proposer`, the leader
+    /// of its view, which is the current view or a later one (spec 08 §5):
+    /// it is within the size bounds, at most `MAX_VIEWS_AHEAD` views ahead,
+    /// and the first one that leader signed for the view. What a leader can
+    /// make this node store is then one proposal per view it leads, as an
+    /// honest leader does. A proposal this refuses that a quorum votes for
+    /// all the same comes with its certificate (§5a), by catch-up (§7a) or
+    /// as a late proposal, all of which ask for the quorum first.
+    fn keeps(&self, proposal: &Proposal, hash: &Hash, proposer: u32) -> bool {
+        let view = proposal.view;
+        let first = key(
+            b"sig/",
+            &[
+                &[KIND_PROPOSE],
+                &view.to_le_bytes(),
+                &proposer.to_le_bytes(),
+            ],
+        );
+        view <= self.s.view + MAX_VIEWS_AHEAD
+            && self.bounded(proposal)
+            && persist::get::<SignedHash>(&first).is_some_and(|s| s.hash == *hash)
+    }
+
+    /// Whether `proposal` is within the size bounds (spec 08 §5), and empty
+    /// if it is a suffix proposal.
+    fn bounded(&self, proposal: &Proposal) -> bool {
+        let empty = proposal.txs.0.is_empty()
+            && proposal.evidence.0.is_empty()
+            && proposal.dkg.0.is_empty();
+        proposal.txs.0.len() <= self.params.max_txs as usize
+            && proposal.evidence.0.len() <= MAX_EVIDENCE
+            && proposal.dkg.0.len() <= MAX_DKG
+            && encoded_len(proposal) <= MAX_PROPOSAL_BYTES
+            && (empty || !self.is_suffix(proposal))
+    }
+
     fn handle_proposal(&mut self, proposal: Proposal, hash: Hash) {
         Self::store_proposal(&hash, &proposal);
-        if proposal.height > self.s.tip_height + 1 {
-            self.request_sync();
-        }
         self.try_vote(&proposal, hash);
         self.fetch_tip(&proposal);
         self.check_notarization(proposal.view, &hash);
@@ -1091,19 +1130,10 @@ impl Ctx {
         };
         let timely = proposal.timestamp_ms > parent_ms
             && proposal.timestamp_ms <= self.s.now_ms.saturating_add(MAX_DRIFT_MS);
-        let bounded = proposal.txs.0.len() <= self.params.max_txs as usize
-            && proposal.evidence.0.len() <= MAX_EVIDENCE
-            && proposal.dkg.0.len() <= MAX_DKG
-            && encoded_len(proposal) <= MAX_PROPOSAL_BYTES;
-        let empty = proposal.txs.0.is_empty()
-            && proposal.evidence.0.is_empty()
-            && proposal.dkg.0.is_empty();
-        let fits = !self.is_suffix(proposal) || empty;
         if proposal.view == self.s.view
             && extends_tip
             && timely
-            && bounded
-            && fits
+            && self.bounded(proposal)
             && !self.s.voted
             && !self.s.timed_out
             && !self.guarded(proposal.view)
