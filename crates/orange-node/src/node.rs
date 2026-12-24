@@ -1047,7 +1047,9 @@ impl Node {
         let at = |prefix: &[u8]| [prefix, &height[..]].concat();
         let final_key = at(b"final/");
         let held = self.services.borrow().persisted.contains_key(&final_key);
-        let logged = self.state_get(&at(orange_store::snapshot::LOG_PROPOSAL));
+        let logged = orange_abi::pieces::read(&at(orange_store::snapshot::LOG_PROPOSAL), |key| {
+            self.state_get(key)
+        });
         let Some(proposal) = logged.filter(|_| !held) else {
             return;
         };

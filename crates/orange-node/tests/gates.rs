@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use k256::ecdsa::SigningKey;
 use orange_abi::types::Genesis;
+use orange_abi::{Decode, Encode};
 use orange_host::hash::keccak256;
 use orange_host::{Executor, Flags, ModuleCache};
 use orange_node::ChainState;
@@ -425,6 +426,25 @@ fn a_validator_signals_and_its_gate_activates_an_epoch_after_locking_in() {
     // Locked in stays locked in.
     let gates = node.upgrade_status().unwrap().gates;
     assert_eq!(gates.record(gate::SECP256K1_VERIFY), Some(&record));
+}
+
+/// The tally weighs all the stake there is, past what a `u64` counts (spec
+/// 13 §8.3): the one of two validators behind the gates, with 90% of a total
+/// that a saturated sum would make 100%, does not lock them in.
+#[test]
+fn a_gate_needs_its_share_of_stake_that_adds_up_past_u64() {
+    let keys = keys(2);
+    let mut genesis = genesis(&keys, governed(1, 3), 8);
+    let mut set = orange_abi::chain::ValidatorSet::from_bytes(&genesis.validators).unwrap();
+    set.validators.0[0].weight = u64::MAX;
+    set.validators.0[1].weight = u64::MAX / 9;
+    genesis.validators = set.to_bytes();
+    let mut node = start(&genesis);
+    run_until(&mut node, 30, &mut |n| signal_features(n).is_some());
+    run_until(&mut node, 30, &mut |n| n.block_number().unwrap() >= 12);
+    let status = node.upgrade_status().unwrap();
+    assert_eq!(status.gates.next_epoch, 4);
+    assert_eq!(status.gates.gates.0, []);
 }
 
 #[test]

@@ -60,10 +60,13 @@ pub fn activate(record: &KeySetRecord, height: u64) {
 }
 
 /// Records an adopted key set as the newest; the first one ever adopted
-/// becomes active at once, every later one waits for its handoff.
+/// becomes active at once, every later one waits for its handoff. So does
+/// one adopted while the active key set has no record, which a kernel before
+/// records were stored in pieces left when the record outgrew one value: no
+/// one can sign with such a key, a handoff out of it included (spec 15 §6.3).
 pub fn adopted(record: &KeySetRecord, height: u64) {
     state::set(keys::ADOPTED, &record.id);
-    if state::get_raw(skeys::ACTIVE).is_none() {
+    if staking::active().is_none() {
         activate(record, height);
     }
 }

@@ -1595,17 +1595,19 @@ impl Ctx {
     }
 
     /// Writes the block log entry of `p` (spec 22 §5) and drops the one
-    /// `LOG_WINDOW` heights behind it.
+    /// `LOG_WINDOW` heights behind it. A proposal can be longer than one
+    /// storage value, and is then logged in pieces.
     fn log_block(p: &Proposal, certificate: &Certificate, threshold: Option<&[u8]>) {
         let height = p.height.to_le_bytes();
-        state::set_raw(&key(LOG_PROPOSAL, &[&height]), &p.to_bytes());
+        state::set_long(&key(LOG_PROPOSAL, &[&height]), &p.to_bytes());
         state::set(&key(LOG_CERTIFICATE, &[&height]), certificate);
         if let Some(bytes) = threshold {
             state::set_raw(&key(LOG_THRESHOLD, &[&height]), bytes);
         }
         if p.height > LOG_WINDOW {
             let old = (p.height - LOG_WINDOW).to_le_bytes();
-            for prefix in [LOG_PROPOSAL, LOG_CERTIFICATE, LOG_THRESHOLD] {
+            state::delete_long(&key(LOG_PROPOSAL, &[&old]));
+            for prefix in [LOG_CERTIFICATE, LOG_THRESHOLD] {
                 state::delete(&key(prefix, &[&old]));
             }
         }
@@ -1618,7 +1620,7 @@ impl Ctx {
     fn recover_log(&mut self, from: u64, to: u64) {
         for height in from..=to {
             let h = height.to_le_bytes();
-            let Some(bytes) = state::get_raw(&key(LOG_PROPOSAL, &[&h])) else {
+            let Some(bytes) = state::get_long(&key(LOG_PROPOSAL, &[&h])) else {
                 continue;
             };
             let hash = state::keccak256(&bytes);

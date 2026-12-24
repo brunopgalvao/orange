@@ -1302,9 +1302,9 @@ pub fn end_block(height: u64, block: BlockFields) -> Vec<Log> {
     let p = params();
     if let Some(epoch) = ended_epoch(height, p.epoch_blocks) {
         let mut signals = Vec::new();
-        let mut total = 0u64;
+        let mut total = 0u128;
         for (id, weight) in validators() {
-            total = total.saturating_add(weight);
+            total += u128::from(weight);
             if let Some(signal) = state::get::<Signal>(&keys::signal(&id))
                 && signal.epoch == epoch
             {
