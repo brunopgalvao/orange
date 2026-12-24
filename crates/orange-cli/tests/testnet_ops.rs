@@ -259,6 +259,22 @@ fn a_failed_key_backup_keeps_the_earlier_one() {
     std::fs::write(hosts.host("a").join("opt/orange/bin/orange-host"), "").unwrap();
     assert!(!hosts.ops(&["backup-keys", &out]).0);
     assert_eq!(tar("a"), kept);
+    // Nor does the empty key directory of a host installed again.
+    hosts.install("v1");
+    let network = hosts.path("network");
+    let (ok, text) = hosts.ops(&["--hosts", "a", "configure", "--network", &network]);
+    assert!(ok, "{text}");
+    let keys = hosts.host("a").join("etc/orange/keys");
+    std::fs::create_dir_all(&keys).unwrap();
+    let (ok, text) = hosts.ops(&["backup-keys", &out]);
+    assert!(!ok && text.contains("a: no backup taken"), "{text}");
+    assert_eq!(tar("a"), kept, "an empty backup replaced a key");
+    // Without an earlier key it is what the host has, run again too.
+    let other = hosts.path("other");
+    for _ in 0..2 {
+        let (ok, text) = hosts.ops(&["--hosts", "a", "backup-keys", &other]);
+        assert!(ok, "{text}");
+    }
     assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2, "litter left");
 }
 

@@ -379,12 +379,18 @@ rolling_restart() {
     done
 }
 
+# Whether tar $1 is whole and holds a key directory and, with $2, a file in it.
+holds_keys() { tar -tf "$1" 2>/dev/null | grep "^keys/${2:+.}" >/dev/null; }
+
 # Writes a tar of host $1's key directory to file $2, whole or not at all:
-# an earlier backup there may be the last copy of a dead host's key.
+# an earlier backup there may be the last copy of a dead host's key, and the
+# key directory of a host installed again in its place is empty. Where no
+# backup holds a key, an empty one is no loss: an observer may have none.
 backup_keys() {
     local tmp
     tmp=$(mktemp "$2.XXXXXX") || return 1 # mode 0600
-    if on "$1" backup-keys >"$tmp" && tar -tf "$tmp" 2>/dev/null | grep '^keys/' >/dev/null && mv -f "$tmp" "$2"; then
+    if on "$1" backup-keys >"$tmp" && holds_keys "$tmp" &&
+        { holds_keys "$tmp" key || ! holds_keys "$2" key; } && mv -f "$tmp" "$2"; then
         return 0
     fi
     rm -f "$tmp"
