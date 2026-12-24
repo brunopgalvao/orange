@@ -581,6 +581,11 @@ fn every_ceremony_mistake_is_named() {
             )
         );
     }
+    // Without its amount the flag would leave every validator at 1 gwei.
+    assert_eq!(
+        with(&["--out", &out, "--operator", &card, "--operator-weight"]),
+        "--operator-weight names no stake: give it in whole gwei"
+    );
     assert_eq!(
         with(&["--out", &out, "--operator", &card, "--bootnode", "x"]),
         "--bootnode x: expected an ip:port peers can dial or a host:port"

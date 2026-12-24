@@ -444,6 +444,9 @@ fn assemble_command(args: &[String]) -> Result<String, String> {
     crate::parse_balance(&json!(funding)).map_err(|_| {
         format!("--operator-funding {funding}: expected an amount in wei, decimal or 0x hex")
     })?;
+    if args.last().is_some_and(|a| a == "--operator-weight") {
+        return Err("--operator-weight names no stake: give it in whole gwei".to_owned());
+    }
     let weight = arg(args, "--operator-weight")
         .map(|text| {
             crate::parse_gwei(&json!(text)).filter(|w| *w != 0).ok_or(format!(
