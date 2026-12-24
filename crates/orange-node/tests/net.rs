@@ -18,8 +18,8 @@ use orange_abi::types::Genesis;
 use orange_abi::{Decode, Encode};
 use orange_host::hash::keccak256;
 use orange_node::net::{
-    AUTH_LEN, Frame, HELLO_LEN, IDLE_MS, Limits, MAX_FRAME, MAX_SERVING, READ_FRAMES, SERVE_MS,
-    Transport, frame_bytes, fresh_key, hello_digest, take_frames,
+    AUTH_LEN, Frame, HELLO_LEN, IDLE_MS, Limits, MAX_ACCEPTS, MAX_FRAME, MAX_SERVING, READ_FRAMES,
+    SERVE_MS, Transport, frame_bytes, fresh_key, hello_digest, take_frames,
 };
 use orange_node::peers::recover_id;
 use orange_node::session::{Side, TAG, VERSION};
@@ -1739,4 +1739,56 @@ fn a_request_the_driver_leaves_unanswered_is_answered_with_nothing() {
     let early: Vec<u64> = (1..=MAX_SERVING as u64).collect();
     assert_eq!(answered(&got), early);
     assert_eq!(transport.connected().len(), 1);
+}
+
+/// One poll accepts at most [`MAX_ACCEPTS`] connections and leaves the rest
+/// to the next (spec 09 §5b): a flood of connections cannot hold the thread
+/// that drives consensus in the accept loop.
+#[test]
+fn a_poll_accepts_a_bounded_number_of_connections() {
+    let (mut node, chain) = one_node();
+    let mut transport =
+        Transport::bind("127.0.0.1:0", peer_key(1), CHAIN_ID, chain.genesis, vec![]).unwrap();
+    transport.set_limits(Limits {
+        max_peers: 1_000,
+        ..Limits::default()
+    });
+    let addr = transport.local_addr().unwrap();
+    let waiting: Vec<TcpStream> = (0..MAX_ACCEPTS + 6)
+        .map(|_| TcpStream::connect(addr).unwrap())
+        .collect();
+    transport.poll(&mut node, 0).unwrap();
+    assert_eq!(transport.backlog().len(), MAX_ACCEPTS);
+    transport.poll(&mut node, 0).unwrap();
+    assert_eq!(transport.backlog().len(), waiting.len());
+}
+
+/// A frame the driver faults on ends neither the poll nor the connection:
+/// the frames after it are handled and what the node queued goes out, and
+/// the poll reports the fault (spec 06 §6). A peer whose every frame faults
+/// could otherwise keep the node from sending anything.
+#[test]
+fn a_frame_that_faults_does_not_end_the_poll() {
+    let (mut node, mut transport, mut w) = limited(Limits::default());
+    let message = |payload: &[u8]| Frame::Message {
+        topic: 9,
+        payload: payload.to_vec(),
+    };
+    node.apply_effect(orange_abi::types::Effect::Broadcast {
+        topic: 9,
+        payload: vec![7],
+    })
+    .unwrap();
+    node.starve_driver(&[Some(1), Some(1)]);
+    let before = frames_in(&node, "message");
+    let bytes = [w.seal(&message(&[1])), w.seal(&message(&[2]))].concat();
+    w.write(&bytes);
+    std::thread::sleep(Duration::from_millis(200));
+    let fault = transport.poll(&mut node, 0).unwrap_err();
+    assert!(fault.is_out_of_gas(), "{fault}");
+    assert_eq!(frames_in(&node, "message"), before + 2);
+    assert_eq!(node.upgrades().halted(), None);
+    let mut poll = || transport.poll(&mut node, 0).unwrap();
+    let (got, _) = w.read_until(&mut poll, |f| f.contains(&message(&[7])));
+    assert!(got.contains(&message(&[7])));
 }

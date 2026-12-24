@@ -50,6 +50,16 @@ pub const MAX_REGISTERED: usize = 256;
 /// work of an epoch end, which pays every one of them, stays bounded.
 pub const MAX_DELEGATORS: usize = 64;
 
+/// The least stake a delegation holds after a `delegate`, or after an
+/// `undelegate` that leaves any (spec 15 §10.1): a [`MAX_DELEGATORS`]th of the
+/// minimum stake, so that taking all of a validator's places costs as much
+/// stake as a registration, and at least one gwei.
+#[must_use]
+pub const fn min_delegation(min_stake: u128) -> u128 {
+    let part = min_stake / MAX_DELEGATORS as u128;
+    if part > GWEI { part } else { GWEI }
+}
+
 /// Most validators one account delegates to at once, so that `withdraw`
 /// looks at a bounded number of delegations.
 pub const MAX_DELEGATIONS: usize = 16;
@@ -217,7 +227,8 @@ pub mod keys {
     pub const SET: &[u8] = b"stake/set/";
     /// `dkg/run/` + epoch → `DkgRun`.
     pub const RUN: &[u8] = b"dkg/run/";
-    /// `dkg/msg/` + epoch ‖ phase ‖ sender index (big-endian u32) → DKG message.
+    /// `dkg/msg/` + epoch ‖ phase ‖ sender index (big-endian u32) → DKG message,
+    /// in [`pieces`](crate::pieces) when it is longer than one value.
     pub const MESSAGE: &[u8] = b"dkg/msg/";
     /// `dkg/progress/` + epoch → `DkgProgress`, where the run stands
     /// (spec 15 §6.1); absent for a run an earlier kernel scheduled.
@@ -226,7 +237,8 @@ pub mod keys {
     pub const VOTE: &[u8] = b"dkg/vote/";
     /// `dkg/tally/` + epoch ‖ vote hash → u128 weight behind it.
     pub const TALLY: &[u8] = b"dkg/tally/";
-    /// `dkg/keyset/` + id (big-endian u64) → `KeySetRecord`.
+    /// `dkg/keyset/` + id (big-endian u64) → `KeySetRecord`, in
+    /// [`pieces`](crate::pieces) when it is longer than one value.
     pub const KEY_SET: &[u8] = b"dkg/keyset/";
     /// `dkg/active` → u64, the id of the key set validators sign with.
     pub const ACTIVE: &[u8] = b"dkg/active";
@@ -393,6 +405,59 @@ impl Decode for DkgRun {
             d.get()?
         };
         Ok(run)
+    }
+}
+
+/// Bytes of the ULEB128 length prefix of `n` (spec 06 §2).
+fn len_prefix(n: usize) -> usize {
+    (n.max(1).ilog2() / 7 + 1) as usize
+}
+
+impl DkgRun {
+    /// The number of shares of the key it makes, `M`.
+    #[must_use]
+    pub fn share_count(&self) -> usize {
+        self.shares.0.iter().map(|&m| m as usize).sum()
+    }
+
+    /// Whether a DKG message of `len` bytes can be the one `phase` of this
+    /// run asks for (spec 15 §6.2): a dealing has exactly the length of `t`
+    /// commitment points and `M` shares, complaints name each dealer at most
+    /// once and a justification reveals each share at most once.
+    #[must_use]
+    pub fn admits_message(&self, phase: u8, len: usize) -> bool {
+        const HEADER: usize = 37;
+        let (t, m, dealers) = (
+            self.threshold as usize,
+            self.share_count(),
+            self.dealers.0.len(),
+        );
+        match phase {
+            0 => {
+                let commitment = len_prefix(t) + t * G2_LENGTH;
+                len == HEADER + commitment + G1_LENGTH + len_prefix(m) + m * 32
+            }
+            1 => len <= HEADER + len_prefix(dealers) + dealers * 4,
+            _ => len <= HEADER + len_prefix(m) + m * 36,
+        }
+    }
+
+    /// The [`KeySetVote`] in `body` when it has the shape of this run's
+    /// outcome: `t` points and one public key share per share index. The
+    /// length alone refuses most of what is not, before anything is decoded.
+    #[must_use]
+    pub fn vote(&self, body: &[u8]) -> Option<KeySetVote> {
+        let (key_set, m) = (self.threshold as usize * G2_LENGTH, self.share_count());
+        let len =
+            len_prefix(key_set) + key_set + len_prefix(m) + m * (len_prefix(G2_LENGTH) + G2_LENGTH);
+        if body.len() != len {
+            return None;
+        }
+        KeySetVote::from_bytes(body).ok().filter(|v| {
+            v.key_set.len() == key_set
+                && v.public_shares.0.len() == m
+                && v.public_shares.0.iter().all(|s| s.len() == G2_LENGTH)
+        })
     }
 }
 
@@ -1403,5 +1468,52 @@ mod tests {
             Err(DecodeError::BadTag(9))
         );
         assert_eq!(DkgReply::from_bytes(&[9]), Err(DecodeError::BadTag(9)));
+    }
+
+    #[test]
+    fn a_place_among_delegators_costs_a_part_of_the_minimum_stake() {
+        assert_eq!(min_delegation(0), GWEI);
+        assert_eq!(min_delegation(64 * GWEI), GWEI);
+        assert_eq!(min_delegation(6_400 * GWEI), 100 * GWEI);
+        assert_eq!(min_delegation(u128::MAX), u128::MAX / 64);
+    }
+
+    #[test]
+    fn a_run_bounds_its_messages_and_its_vote() {
+        // Lengths of the largest run (spec 15 §6.8) and of a small one.
+        for (members, t, m, dealing) in [(256u32, 683u32, 1_024usize, 98_425), (1, 3, 4, 503)] {
+            let run = DkgRun {
+                threshold: t,
+                dealers: Seq(vec![[0; 32]; members as usize]),
+                shares: Seq(vec![4; members as usize]),
+                ..DkgRun::default()
+            };
+            assert_eq!(run.share_count(), m);
+            assert!(run.admits_message(0, dealing));
+            assert!(!run.admits_message(0, dealing - 1));
+            assert!(!run.admits_message(0, dealing + 1));
+            // The header, then the encoded list.
+            let complaints = 37 + Seq(vec![0u32; members as usize]).to_bytes().len();
+            assert!(run.admits_message(1, 38) && run.admits_message(1, complaints));
+            assert!(!run.admits_message(1, complaints + 1));
+            let shares = 37 + Seq(vec![(0u32, [0u8; 32]); m]).0.len() * 36 + 1 + m / 1_024;
+            assert!(run.admits_message(2, 38) && run.admits_message(2, shares));
+            assert!(!run.admits_message(2, shares + 1));
+            let vote = KeySetVote {
+                key_set: vec![1; t as usize * G2_LENGTH],
+                public_shares: Seq(vec![vec![2; G2_LENGTH]; m]),
+            };
+            assert_eq!(run.vote(&vote.to_bytes()), Some(vote.clone()));
+            let mut long = vote.to_bytes();
+            long.push(0);
+            assert_eq!(run.vote(&long), None);
+            // The right length in the wrong shape, and what does not decode.
+            let mut uneven = vote.clone();
+            uneven.public_shares.0[0].pop();
+            uneven.public_shares.0[1].push(2);
+            assert_eq!(uneven.to_bytes().len(), vote.to_bytes().len());
+            assert_eq!(run.vote(&uneven.to_bytes()), None);
+            assert_eq!(run.vote(&vec![0xFF; vote.to_bytes().len()]), None);
+        }
     }
 }

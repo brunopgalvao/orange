@@ -10,7 +10,8 @@
 //! transactions of one chunk each, waits for every receipt, and sends
 //! `propose` with an activation height `delay` blocks after the head it
 //! then sees, plus [`SLACK`] blocks for the proposal's own inclusion;
-//! `delay` defaults to the chain's `upgradeDelay`. The kernel takes a
+//! `delay` defaults to the chain's `upgradeDelay`, and a smaller one is
+//! refused before anything is sent. The kernel takes a
 //! proposal only from a block at least `upgradeDelay` (one at the least)
 //! before its activation height (spec 13 §3), so a proposal that lands
 //! later than the slack allowed reverts; the command then proposes again
@@ -131,6 +132,12 @@ pub fn submit(
         ));
     }
     let min_delay = status["params"]["minDelay"].as_u64().unwrap_or(0);
+    // Every such proposal would revert, and look like one that landed too late.
+    if let Some(delay) = delay.filter(|d| *d < min_delay) {
+        return Err(format!(
+            "--delay {delay} is below the chain's upgradeDelay of {min_delay} blocks: the kernel refuses such a proposal"
+        ));
+    }
     let chain_id = quantity(&call(rpc, "eth_chainId", &json!([]))?)?;
     let gas_price = u128::from(quantity(&call(rpc, "eth_gasPrice", &json!([]))?)?);
     let account = json!([data(&sender), "pending"]);

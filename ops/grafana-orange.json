@@ -830,7 +830,7 @@
       "type": "timeseries",
       "id": 16,
       "title": "Kernel faults",
-      "description": "Calls that ended in anything but halt; a kernel_driver_ entrypoint is a driver fault (spec 06 section 6).",
+      "description": "Calls that ended in anything but halt; a kernel_driver_ entrypoint is a driver fault (spec 06 section 6). Queries that ran out of their own gas budget are no fault and are drawn apart.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -871,6 +871,16 @@
           "refId": "A",
           "expr": "sum by (entrypoint, status) (increase(orange_kernel_faults_total{instance=~\"$instance\"}[$__rate_interval]))",
           "legendFormat": "{{entrypoint}} {{status}}",
+          "range": true
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "refId": "B",
+          "expr": "sum(increase(orange_queries_aborted_total{instance=~\"$instance\"}[$__rate_interval]))",
+          "legendFormat": "queries aborted (own budget)",
           "range": true
         }
       ]

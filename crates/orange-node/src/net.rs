@@ -70,6 +70,12 @@ pub const READ_BYTES: usize = 1 << 20;
 /// costs an opening and a step of its own however short it is.
 pub const READ_FRAMES: usize = 256;
 
+/// Most connections accepted in one poll (spec 09 §5b); the rest wait in the
+/// operating system's queue for the next. Accepting until none waited let a
+/// flood of connections hold the thread that also drives consensus for as
+/// long as it lasted, however few of them were kept.
+pub const MAX_ACCEPTS: usize = 64;
+
 /// Bytes queued for a connection at or above which none of its frames are
 /// read (spec 09 §5b): a peer that does not take what it asked for is not
 /// served more.
@@ -750,9 +756,11 @@ impl Exchange {
 
     /// Writes the table's seen entries to the peer file when they changed
     /// since the last write (spec 09 §5a.7); a failed write is tried again
-    /// at the next turn.
+    /// at the next turn. Nothing before the file was read: the table does not
+    /// hold its peers yet, and a transport dropped before its first poll
+    /// would write them away.
     fn save(&mut self) {
-        let Some(path) = &self.peer_file else {
+        let Some(path) = self.peer_file.as_ref().filter(|_| self.restored) else {
             return;
         };
         let bytes = Seq(self.table.saved(self.max_peers)).to_bytes();
@@ -1043,8 +1051,12 @@ impl Transport {
         self.conns.iter().filter_map(|c| c.peer).collect()
     }
 
+    /// Takes up to [`MAX_ACCEPTS`] of the connections that wait.
     fn accept(&mut self, now_ms: u64) {
-        while let Ok((stream, remote)) = self.listener.accept() {
+        for _ in 0..MAX_ACCEPTS {
+            let Ok((stream, remote)) = self.listener.accept() else {
+                break;
+            };
             // A connection beyond the limits is closed as it is dropped.
             if self.admits(&remote) {
                 let mut conn = self.open(stream, now_ms);
@@ -1765,13 +1777,17 @@ impl Transport {
         self.accept(now_ms);
         self.redial(now_ms);
         self.discover(now_ms);
+        let mut handled = Ok(());
         for i in 0..self.conns.len() {
             self.read_in(i, now_ms);
             for _ in 0..self.limits.read_frames {
                 let Some(frame) = self.next_frame(i) else {
                     break;
                 };
-                self.handle(i, frame, node, now_ms)?;
+                // The poll goes on past a frame that failed, and reports the
+                // first: a peer whose frames fail holds up nobody else's, nor
+                // what the node has to send.
+                handled = handled.and(self.handle(i, frame, node, now_ms));
                 self.owe(node);
             }
         }
@@ -1836,7 +1852,7 @@ impl Transport {
         peers.sort_unstable();
         peers.dedup();
         node.telemetry.p2p(peers.len(), &mut self.traffic);
-        Ok(())
+        handled
     }
 }
 

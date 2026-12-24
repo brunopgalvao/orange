@@ -20,8 +20,8 @@ use orange_abi::rotation::{
     offence, rotation_message, threshold_certificate,
 };
 use orange_abi::staking::{
-    DkgEnvelope, DkgReply, DkgRequest, DkgRun, KEY_ROLE_THRESHOLD, KIND_DKG, KeySetRecord,
-    KeystoreRequest, MAX_DKG, PartialShare, dkg_header, envelope, epoch_of,
+    DkgEnvelope, DkgReply, DkgRequest, DkgRun, G1_LENGTH, KEY_ROLE_THRESHOLD, KIND_DKG,
+    KeySetRecord, KeystoreRequest, MAX_DKG, PartialShare, dkg_header, envelope, epoch_of,
 };
 use orange_abi::types::Hash;
 use orange_abi::{Decode, Encode};
@@ -33,6 +33,10 @@ use crate::{persist, rotation, staking, state, tx};
 const POOL_KEY: &[u8] = b"dkg/pool";
 /// Most envelopes the pool keeps.
 const POOL_CAP: usize = 64;
+/// Most pieces of evidence among them. One shareholder can make evidence
+/// against itself with each of its shares, so without a bound of their own
+/// they could keep the run's messages out of the pool.
+const POOL_EVIDENCE: usize = MAX_DKG;
 /// What this node sends in a phase, once computed: `dkg/out/` ‖ epoch ‖ phase.
 const OUT_KEY: &[u8] = b"dkg/out/";
 /// This node's validator id, once learned.
@@ -231,7 +235,7 @@ fn duty(chain_id: u64, me: &Hash, run: &DkgRun, phase: u8) -> Option<Vec<u8>> {
         0 | 2 => dealer != 0 && !staking::has_message(epoch, phase, dealer),
         1 => recipient != 0 && !staking::has_message(epoch, 1, recipient),
         _ => {
-            staking::key_set(epoch).is_none()
+            !staking::has_key_set(epoch)
                 && !staking::has_vote(epoch, me)
                 && staking::set_entries(epoch).is_some_and(|set| set.iter().any(|v| v.0 == *me))
         }
@@ -295,22 +299,26 @@ fn slot(env: &DkgEnvelope, signer: &Hash) -> Option<(u8, u32, Hash)> {
             .map(|c| (4, 0, state::keccak256(&c.to.to_be_bytes()))),
         _ => ThresholdEvidence::from_bytes(&env.body)
             .ok()
-            .map(|e| (5, 0, state::keccak256(&e.id()))),
+            .map(|e| (EVIDENCE_SLOT, 0, state::keccak256(&e.id()))),
     }
 }
+
+/// The first part of an evidence envelope's [`slot`].
+const EVIDENCE_SLOT: u8 = 5;
 
 const ZERO: Hash = [0; 32];
 
 /// Whether the envelope `env`, signed by `signer`, can still be recorded
 /// in a block after the one at `executed` (spec 15 §6.2): it names the
 /// epoch of the next block, whose run exists; a DKG message is of the run's
-/// session, of the current phase or a later one, and from the sender its
-/// index names, with nothing recorded for that sender and phase; a
-/// confirmation is from a member of the epoch's set that has not
-/// confirmed, while no key set of the epoch is adopted; a handoff is from
-/// the active key set to the target, the newest adopted one; evidence is of an offence not
-/// on record. The signatures of handoffs and evidence are checked once, when
-/// they arrive ([`pool_add`]).
+/// session and of the phase of that block, and from the sender its index
+/// names, with nothing recorded for that sender and phase; a confirmation
+/// comes in the confirmation phase, from a member of the epoch's set that has
+/// not confirmed, while no key set of the epoch is adopted; a handoff is from
+/// the active key set to the target, the newest adopted one; evidence is of
+/// an offence not on record. An envelope early for its phase is left out,
+/// since its sender repeats it after every block ([`duties`]). What the body
+/// of an envelope holds is checked once, when it arrives ([`sound`]).
 fn wanted(env: &DkgEnvelope, signer: &Hash, executed: u64) -> bool {
     let p = staking::params();
     if p.epoch_blocks == 0 || p.dkg_phase_blocks == 0 {
@@ -344,36 +352,49 @@ fn wanted(env: &DkgEnvelope, signer: &Hash, executed: u64) -> bool {
             &run.dealers.0
         };
         session == run.session
-            && at >= phase
+            && at == phase
             && index != 0
             && roster.get(index as usize - 1) == Some(signer)
             && !staking::has_message(epoch, at, index)
     } else {
         env.kind == envelope::CONFIRM
-            && staking::key_set(epoch).is_none()
+            && phase == 3
+            && !staking::has_key_set(epoch)
             && !staking::has_vote(epoch, signer)
             && staking::set_entries(epoch).is_some_and(|set| set.iter().any(|v| v.0 == *signer))
     }
 }
 
-/// Whether a handoff or evidence envelope is valid as the block after the
-/// executed head would record it: its group or partial signature verifies.
-fn proven(env: &DkgEnvelope) -> bool {
+/// Whether the body of an envelope that is [`wanted`] is one the block after
+/// the executed head would record: a DKG message of a length its phase
+/// allows, a confirmation with the shape of the run's outcome, a handoff or
+/// evidence whose group or partial signature verifies.
+fn sound(env: &DkgEnvelope) -> bool {
     let next = state::height().unwrap_or(0) + 1;
     match env.kind {
         envelope::HANDOFF => RotationCertificate::from_bytes(&env.body)
             .is_ok_and(|c| rotation::handoff_target(&c).is_some()),
         envelope::EVIDENCE => ThresholdEvidence::from_bytes(&env.body)
             .is_ok_and(|e| rotation::offender(&e, next).is_some()),
-        _ => true,
+        kind => staking::dkg_run(env.epoch).is_some_and(|run| {
+            if kind == envelope::MESSAGE {
+                env.body
+                    .first()
+                    .is_some_and(|&phase| run.admits_message(phase, env.body.len()))
+            } else {
+                run.vote(&env.body).is_some()
+            }
+        }),
     }
 }
 
 /// Handles an envelope from a peer: a rotation share goes to the shares of
 /// the pending handoff (or, if no honest shareholder signs it, becomes
 /// evidence), anything else to the pool. Answers the envelopes this node
-/// now has to broadcast: a handoff it combined, or evidence it found.
-pub fn receive(chain_id: u64, raw: Vec<u8>) -> Vec<Vec<u8>> {
+/// now has to broadcast: a handoff it combined, or evidence it found. A
+/// node that `sends` nothing yet (spec 08 §7b) only keeps what it is given:
+/// it combines the shares once it does, and a fraudulent one comes again.
+pub fn receive(chain_id: u64, raw: Vec<u8>, sends: bool) -> Vec<Vec<u8>> {
     let Ok(env) = DkgEnvelope::from_bytes(&raw) else {
         return Vec::new();
     };
@@ -388,11 +409,13 @@ pub fn receive(chain_id: u64, raw: Vec<u8>) -> Vec<Vec<u8>> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    if let Some(evidence) = rotation_fraud(&share, &signer) {
+    if sends && let Some(evidence) = rotation_fraud(&share, &signer) {
         out.extend(report(chain_id, evidence));
     }
     add_share(&share, &signer);
-    out.extend(combine(chain_id));
+    if sends {
+        out.extend(combine(chain_id));
+    }
     out
 }
 
@@ -400,8 +423,9 @@ pub fn receive(chain_id: u64, raw: Vec<u8>) -> Vec<Vec<u8>> {
 /// recorded after the executed head, it fills a slot the pool does not hold
 /// yet, and the pool has room. Every envelope is checked before it is
 /// kept, so a peer can fill the pool only with what the run's own
-/// participants signed, one envelope per participant and phase, and with
-/// handoffs and evidence whose signatures verify.
+/// participants signed, one envelope per participant in the current phase,
+/// none longer than an honest one can be, and with handoffs and at most
+/// [`POOL_EVIDENCE`] pieces of evidence whose signatures verify.
 pub fn pool_add(chain_id: u64, raw: Vec<u8>) {
     let Ok(env) = DkgEnvelope::from_bytes(&raw) else {
         return;
@@ -417,14 +441,23 @@ pub fn pool_add(chain_id: u64, raw: Vec<u8>) {
         return;
     }
     let taken = slot(&env, &signer);
-    let occupied = pool.iter().any(|e| {
-        let held: Hash = e[..32].try_into().expect("32 bytes");
-        DkgEnvelope::from_bytes(&e[32..])
-            .ok()
-            .and_then(|other| slot(&other, &held))
-            == taken
-    });
-    if occupied || !proven(&env) {
+    let slots: Vec<_> = pool
+        .iter()
+        .map(|e| {
+            let held: Hash = e[..32].try_into().expect("32 bytes");
+            DkgEnvelope::from_bytes(&e[32..])
+                .ok()
+                .and_then(|other| slot(&other, &held))
+        })
+        .collect();
+    let crowded = env.kind == envelope::EVIDENCE
+        && slots
+            .iter()
+            .flatten()
+            .filter(|s| s.0 == EVIDENCE_SLOT)
+            .count()
+            >= POOL_EVIDENCE;
+    if crowded || slots.contains(&taken) || !sound(&env) {
         return;
     }
     pool.push([&signer[..], &raw].concat());
@@ -464,6 +497,7 @@ fn add_share(share: &RotationShare, signer: &Hash) {
         let fits = for_target
             && p.key_set == active.id
             && p.index != 0
+            && p.signature.len() == G1_LENGTH
             && active.shareholders.0.get(p.index as usize - 1) == Some(signer)
             && !held
                 .iter()
@@ -779,10 +813,17 @@ pub fn pool_prune(executed: u64) {
 }
 
 /// The envelopes a proposal with `room` bytes left carries: the first
-/// `MAX_DKG` of the pool, leaving out each that no longer fits (spec 08 §5).
+/// `MAX_DKG` of the pool, leaving out each that no longer fits (spec 08 §5),
+/// evidence after all others. Evidence holds the whole proposal its offender
+/// signed, which can be as long as this one, while the run's messages have
+/// bounded lengths and a deadline.
 pub fn for_proposal(mut room: usize) -> Seq<Vec<u8>> {
     let mut chosen = Vec::new();
-    for envelope in pool() {
+    let mut pool = pool();
+    pool.sort_by_cached_key(|raw| {
+        DkgEnvelope::from_bytes(raw).is_ok_and(|env| env.kind == envelope::EVIDENCE)
+    });
+    for envelope in pool {
         let len = crate::driver::bytes_len(envelope.len());
         if chosen.len() < MAX_DKG && len <= room {
             room -= len;
@@ -813,8 +854,9 @@ pub fn partials(chain_id: u64, me: &Hash, height: u64, hash: &Hash) -> Vec<Parti
 
 /// The partials of a finalize vote of validator `signer` that are looked
 /// at: in order, each of a key set `keys` inspects that the chain adopted,
-/// naming one of the signer's own shares of it, up to the first that is
-/// not or that repeats a share; the rest are dropped. An honest vote
+/// naming one of the signer's own shares of it, with a signature of a
+/// partial's length, up to the first that is not or that repeats a share;
+/// the rest are dropped. An honest vote
 /// carries one partial per share its voter holds of one key set, so none
 /// of its partials is dropped, and however many a vote carries, each key
 /// set's record is read once and no state is read for a partial after the
@@ -840,6 +882,7 @@ pub fn own_partials(
             }
         };
         let fits = partial.index != 0
+            && partial.signature.len() == G1_LENGTH
             && record.shareholders.0.get(partial.index as usize - 1) == Some(signer)
             && !own
                 .iter()

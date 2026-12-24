@@ -31,7 +31,7 @@ use orange_abi::staking::{
     StakingParams, StakingStatus, ValidatorKey, epoch_of, epoch_start, keys as skeys, query,
 };
 use orange_abi::types::Genesis;
-use orange_abi::{Decode, Encode};
+use orange_abi::{Decode, Encode, pieces};
 use orange_fuzz::Rng;
 use orange_host::hash::keccak256;
 use orange_node::keystore::encryption_key;
@@ -152,8 +152,8 @@ fn status(node: &mut Node) -> StakingStatus {
 }
 
 fn key_set(node: &Node, id: u64) -> Option<KeySetRecord> {
-    node.state_get(&[skeys::KEY_SET, &id.to_be_bytes()].concat())
-        .map(|b| KeySetRecord::from_bytes(&b).unwrap())
+    let key = [skeys::KEY_SET, &id.to_be_bytes()].concat();
+    pieces::read(&key, |k| node.state_get(k)).map(|b| KeySetRecord::from_bytes(&b).unwrap())
 }
 
 /// A chain-state `u64` of key set `id` under `prefix`.

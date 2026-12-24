@@ -3,9 +3,10 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use orange_abi::types::Effect;
 use orange_host::{Executor, Flags, ModuleCache, Overlay};
 use orange_node::ChainState;
-use orange_node::extension::commitment;
+use orange_node::extension::{NET_REQUEST_IDS, commitment};
 use orange_node::{NodeExtension, NodeServices};
 use orange_trie::{Proof, Trie, keccak256};
 use orange_vm::builder::ModuleBuilder;
@@ -220,12 +221,12 @@ fn network_functions_queue_outbound_messages() {
         (
             "net_request",
             vec![li(Reg::A0, 0x1_0000), li(Reg::A1, 0x1_0000), li(Reg::A2, 3)],
-            1,
+            NET_REQUEST_IDS + 1,
         ),
         (
             "net_request",
             vec![li(Reg::A0, 0x1_0000), li(Reg::A1, 0x1_0000), li(Reg::A2, 3)],
-            2,
+            NET_REQUEST_IDS + 2,
         ),
         (
             "net_respond",
@@ -262,16 +263,6 @@ fn network_functions_queue_outbound_messages() {
                 blob_id: [0xAB; 32],
                 payload: vec![0xAB; 3]
             },
-            Outbound::Request {
-                peer: [0xAB; 32],
-                request_id: 1,
-                payload: vec![0xAB; 3]
-            },
-            Outbound::Request {
-                peer: [0xAB; 32],
-                request_id: 2,
-                payload: vec![0xAB; 3]
-            },
             Outbound::Respond {
                 request_id: 9,
                 payload: vec![0xAB; 3]
@@ -281,6 +272,16 @@ fn network_functions_queue_outbound_messages() {
                 delta: -5
             },
         ]
+    );
+    // Requests go to the node, which binds each to its peer.
+    let request = |request_id| Effect::Request {
+        peer: [0xAB; 32],
+        request_id,
+        payload: vec![0xAB; 3],
+    };
+    assert_eq!(
+        std::mem::take(&mut services.borrow_mut().requests),
+        [request(NET_REQUEST_IDS + 1), request(NET_REQUEST_IDS + 2)]
     );
     // A peer id that is not readable faults.
     let body = vec![

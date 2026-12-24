@@ -69,7 +69,7 @@ impl Default for Filters {
 
 /// A numeric block bound of a filter range: a tag that moves with the head
 /// bounds nothing.
-fn bound(tag: Option<&str>) -> Result<Option<u64>, RpcError> {
+pub(crate) fn bound(tag: Option<&str>) -> Result<Option<u64>, RpcError> {
     match tag {
         None | Some("latest" | "pending" | "safe" | "finalized") => Ok(None),
         Some("earliest") => Ok(Some(0)),
@@ -167,6 +167,7 @@ impl Rpc {
     /// poll, at most [`Rpc::max_log_range`] blocks of it, and for a log
     /// filter up to the block that takes it past [`Rpc::max_logs`] logs or
     /// [`Rpc::max_response_bytes`] bytes; a later poll reports the rest.
+    /// A poll that fails moves nothing: the next one starts where it did.
     pub(crate) fn filter_changes(&mut self, params: &[Value]) -> Result<Value, RpcError> {
         let id = param_str(params, 0)?.to_owned();
         let now = Instant::now();
@@ -182,21 +183,23 @@ impl Rpc {
         let start = installed.next;
         let head = self.block_number()?;
         let end = head.min(start.saturating_add(self.max_log_range.saturating_sub(1)));
-        installed.next = installed.next.max(end + 1);
-        match &mut installed.kind {
+        // The first height the next poll reports, once this one succeeds.
+        let mut next = start.max(end + 1);
+        let out = match &mut installed.kind {
             Kind::Logs { filter, from, to } => {
                 let lo = start.max(from.unwrap_or(0));
                 let hi = end.min(to.unwrap_or(u64::MAX));
                 if matches!(filter.blocks, Blocks::Hash(_)) || lo > hi {
-                    return Ok(Vec::new());
+                    Vec::new()
+                } else {
+                    let (logs, _, last) = self.scan_logs(filter, lo, hi)?;
+                    // A scan cut short at `max_logs` or `max_response_bytes`
+                    // leaves the rest to the next poll.
+                    if last < hi {
+                        next = last + 1;
+                    }
+                    logs
                 }
-                let (logs, _, last) = self.scan_logs(filter, lo, hi)?;
-                // A scan cut short at `max_logs` or `max_response_bytes`
-                // leaves the rest to the next poll.
-                if last < hi {
-                    installed.next = last + 1;
-                }
-                Ok(logs)
             }
             Kind::Blocks => {
                 let mut out = Vec::new();
@@ -205,7 +208,7 @@ impl Rpc {
                     let (_, hash) = self.header_at(height)?.unwrap_or_default();
                     out.push(json!(data(&hash)));
                 }
-                Ok(out)
+                out
             }
             Kind::Pending { seen } => {
                 let mut candidates = Vec::new();
@@ -223,8 +226,10 @@ impl Rpc {
                     }
                 }
                 *seen = now_seen;
-                Ok(out)
+                out
             }
-        }
+        };
+        installed.next = next;
+        Ok(out)
     }
 }

@@ -22,6 +22,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use crate::durable::replace;
+
 /// The latest `PersistState`.
 pub const STATE_FILE: &str = "driver.state";
 
@@ -107,20 +109,6 @@ fn serialize(tables: &Tables) -> Vec<u8> {
     out
 }
 
-/// Writes `bytes` to `name` in `dir` so that a reader sees the old file or
-/// the new one, never a mix: a temporary beside it, synced, then renamed
-/// over it, and the directory synced, without which the rename itself can
-/// be lost to a power cut and the old file come back.
-fn replace(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
-    let path = dir.join(name);
-    let tmp = path.with_extension("tmp");
-    let mut file = File::create(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_data()?;
-    fs::rename(&tmp, &path)?;
-    File::open(dir)?.sync_all()
-}
-
 fn open_journal(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
@@ -193,7 +181,7 @@ impl DriverStore {
         if let Some(state) = state
             && self.last_state.as_deref() != Some(state)
         {
-            replace(&self.dir, STATE_FILE, state)?;
+            replace(&self.dir.join(STATE_FILE), state)?;
             self.last_state = Some(state.to_vec());
         }
         if !self.pending.is_empty() {
@@ -214,7 +202,7 @@ impl DriverStore {
         }
         if self.journal_len > 2 * serialized_len(live) + COMPACTION_SLACK {
             let live_bytes = serialize(live);
-            replace(&self.dir, JOURNAL_FILE, &live_bytes)?;
+            replace(&self.dir.join(JOURNAL_FILE), &live_bytes)?;
             self.journal = open_journal(&self.dir.join(JOURNAL_FILE))?;
             self.journal_len = live_bytes.len() as u64;
         }
@@ -265,8 +253,11 @@ fn le64(bytes: &[u8], at: usize) -> Option<u64> {
 /// Deletes from `tables` what consensus no longer needs below `cutoff`, a
 /// finalized height (spec 22 §8.1): the proposals of heights below it, the
 /// hash and certificates of every finalized height below it, and the
-/// votes, partials, notarizations and first signatures of the views below
-/// the view of the proposal finalized at `cutoff`; and the records of the
+/// proposals, votes, partials, notarizations and first signatures of the
+/// views below the view of the proposal finalized at `cutoff`, whatever
+/// height such a proposal claims: a faulty leader chooses it, and the views
+/// of the proposals finalized from `cutoff` up rise with their heights; and
+/// the records of the
 /// DKG runs more than [`DKG_RETENTION`] epochs older than the newest.
 /// Everything else (the driver state, the entry and tip certificates,
 /// evidence, the DKG pool) stays. Returns how many entries went.
@@ -278,19 +269,21 @@ pub fn prune_tables(tables: &mut Tables, cutoff: u64) -> usize {
         .and_then(|proposal| le64(proposal, 0));
     let before = tables.len();
     tables.retain(|key, value| {
-        let below_view = |at: usize| view_at.is_some_and(|v| le64(key, at).is_some_and(|w| w < v));
+        let below = |bytes: &[u8], at: usize| {
+            view_at.is_some_and(|v| le64(bytes, at).is_some_and(|w| w < v))
+        };
         if let Some(prefix) = BY_HEIGHT.iter().find(|p| key.starts_with(p)) {
             return le64(key, prefix.len()).is_none_or(|h| h >= cutoff);
         }
         if key.starts_with(b"prop/") {
             // A proposal's encoding starts with its view and its height.
-            return le64(value, 8).is_none_or(|h| h >= cutoff);
+            return le64(value, 8).is_none_or(|h| h >= cutoff) && !below(value, 0);
         }
         if let Some(prefix) = BY_VIEW.iter().find(|p| key.starts_with(p)) {
-            return !below_view(prefix.len());
+            return !below(key, prefix.len());
         }
         if key.starts_with(SIGNED) {
-            return !below_view(SIGNED.len() + 1);
+            return !below(key, SIGNED.len() + 1);
         }
         if let (Some(epoch), Some(newest)) = (run_epoch(key), newest_run) {
             return epoch + DKG_RETENTION >= newest;
@@ -339,6 +332,10 @@ mod tests {
         // A proposal that lost its view at height 2, the driver's own keys,
         // evidence, and keys too short to carry a height or a view.
         t.insert(b"prop/fork".to_vec(), proposal(21, 2));
+        // Two that a faulty leader gave a height no chain reaches: the one of a
+        // view left behind goes, whatever its height.
+        t.insert(b"prop/high".to_vec(), proposal(39, u64::MAX));
+        t.insert(b"prop/ahead".to_vec(), proposal(41, u64::MAX));
         t.insert(b"simplex/state".to_vec(), vec![5]);
         t.insert(b"evidence/x".to_vec(), vec![6]);
         t.insert(b"final/x".to_vec(), vec![7]);
@@ -363,10 +360,11 @@ mod tests {
         t.insert(b"dkg/pool".to_vec(), vec![12]);
         let all = t.len();
         // Below height 4 and view 40 everything goes: three heights of nine
-        // entries each and the fork's proposal; and the three records of
-        // the old DKG run.
-        assert_eq!(prune_tables(&mut t, 4), 3 * 9 + 1 + 3);
-        assert_eq!(t.len(), all - 31);
+        // entries each, the fork's proposal and the high one; and the three
+        // records of the old DKG run.
+        assert_eq!(prune_tables(&mut t, 4), 3 * 9 + 2 + 3);
+        assert_eq!(t.len(), all - 32);
+        assert!(t.contains_key(b"prop/ahead".as_slice()));
         for kept in [
             run(b"dkg/out/", 300, 0),
             run(b"dkg/rshare2/", 300, 8),

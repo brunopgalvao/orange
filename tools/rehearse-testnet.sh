@@ -237,6 +237,10 @@ pass "upgrade: every node runs kernel version 2 ($(tail -n 1 "$WORK/upgrade.txt"
 # --- 6. a rolling restart -----------------------------------------------------------
 
 ops rolling-restart >"$WORK/rolling.txt" 2>&1 || fail "rolling restart: $(tail -n 5 "$WORK/rolling.txt")"
+# A node counts the equivocations it sees in memory: what each had counted
+# when its turn came, then, below, what all have counted since.
+[ "$(grep -c 'restarting, equivocations counted: 0$' "$WORK/rolling.txt")" = $((N + 2)) ] ||
+    fail "rolling restart: an equivocation, or a node that did not say: $(grep 'equivocations counted' "$WORK/rolling.txt")"
 ops wait-healthy 300 >"$WORK/health-2.txt" || fail "rolling restart: $(cat "$WORK/health-2.txt")"
 "$ORANGE" devnet wait --rpc "$ALL_RPCS" --no-equivocations --caught-up --kernel-version 2 --timeout 120 >/dev/null ||
     fail "rolling restart: an equivocation, or a node behind"
