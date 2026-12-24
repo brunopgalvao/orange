@@ -2032,6 +2032,8 @@ version = "0.0.1"
 dependencies = [
  "orange-fuzz",
  "proptest",
+ "serde_json",
+ "tiny-keccak",
 ]
 
 [[package]]
