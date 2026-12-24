@@ -1346,23 +1346,47 @@ fn a_block_that_stays_unreadable_closes_the_sockets_that_need_it() {
     };
     send_raw(&mut rpc, &large_log(&alice, 0, 20_000));
     mine(&mut rpc);
-    mine(&mut rpc);
-    // Without the first block's logs, its head and its transaction come,
-    // and the block after it once the `logs` socket is closed.
-    let budget = std::mem::replace(&mut rpc.node_mut().query_gas, NO_LARGE_RECEIPTS);
+    // A `logs` subscription made after the block does not need it. Its
+    // connection is opened with a budget that reads no header, so that
+    // nothing of the block is announced meanwhile.
     let start = Instant::now();
+    let budget = std::mem::replace(&mut rpc.node_mut().query_gas, NO_HEADERS);
+    let (mut late, _) = subscribed(s, &mut rpc, addr, "logs");
+    rpc.node_mut().query_gas = budget;
+    send_raw(&mut rpc, &large_log(&alice, 1, 32));
+    mine(&mut rpc);
+    // Without the first block's logs, one turn still announces its head and
+    // the next block's, to `newHeads` and to a `logs` socket opened between
+    // the two, and the first `logs` socket is closed a second later.
+    let budget = std::mem::replace(&mut rpc.node_mut().query_gas, NO_LARGE_RECEIPTS);
+    s.turn(&mut rpc, Duration::from_millis(1));
+    let sent = |client: &mut Client| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some((_, payload)) = client.frame() {
+                let sent: Value = serde_json::from_slice(&payload).unwrap();
+                return sent["params"]["result"].clone();
+            }
+            assert!(Instant::now() < deadline, "held by the block's logs");
+        }
+    };
+    for number in ["0x1", "0x2"] {
+        assert_eq!(sent(&mut heads)["number"], number);
+    }
+    assert_eq!(sent(&mut late)["blockNumber"], "0x2");
     closed(&mut rpc, &mut logs);
     assert!(start.elapsed() >= Duration::from_millis(READ_RETRY_MS));
-    for number in ["0x1", "0x2"] {
-        let head = message(s, &mut rpc, &mut heads);
-        assert_eq!(head["params"]["result"]["number"], number);
+    turn_for(s, &mut rpc, 2 * PENDING_MS);
+    assert!(late.frame().is_none() && !late.eof);
+    for _ in 0..2 {
+        assert!(message(s, &mut rpc, &mut pending)["params"]["result"].is_string());
     }
-    assert!(message(s, &mut rpc, &mut pending)["params"]["result"].is_string());
-    // Without its header, neither of the others can go on.
+    // Without its header, none of the others can go on.
     mine(&mut rpc);
     rpc.node_mut().query_gas = NO_HEADERS;
-    closed(&mut rpc, &mut heads);
-    closed(&mut rpc, &mut pending);
+    for client in [&mut heads, &mut pending, &mut late] {
+        closed(&mut rpc, client);
+    }
     // Nor is anything announced without the head's number; a client that
     // connects again is served from the new head.
     rpc.node_mut().query_gas = budget;

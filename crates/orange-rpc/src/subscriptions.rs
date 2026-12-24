@@ -71,8 +71,9 @@ pub(crate) struct Subscriptions {
     /// The logs of the block being announced, kept while a turn's matches
     /// run out before every subscription has read them.
     read: Option<Read>,
-    /// The block `newHeads` or `logs` could not read, while it cannot be.
-    unread: Option<Unread>,
+    /// The blocks `newHeads` or `logs` could not read at the last turn, by
+    /// height, and since when.
+    unread: BTreeMap<u64, Instant>,
     /// Random per server, so that ids cannot be guessed.
     seed: u64,
     count: u64,
@@ -88,31 +89,14 @@ struct Look {
     seen: BTreeSet<[u8; 32]>,
     at: Instant,
     next: u64,
-    /// The block at `next`, while it cannot be read.
-    unread: Option<Unread>,
+    /// Since when the block at `next` cannot be read, while it cannot be.
+    unread: Option<Instant>,
 }
 
-/// A block that could not be read, and since when.
-#[derive(Clone, Copy)]
-struct Unread {
-    height: u64,
-    since: Instant,
-}
-
-impl Unread {
-    /// The block at `height` could not be read; `last` is the block that
-    /// could not be read before, if any.
-    fn again(last: Option<Unread>, height: u64) -> Unread {
-        last.filter(|u| u.height == height).unwrap_or(Unread {
-            height,
-            since: Instant::now(),
-        })
-    }
-
-    /// Whether the block has been tried for [`READ_RETRY_MS`].
-    fn given_up(&self) -> bool {
-        self.since.elapsed() >= Duration::from_millis(READ_RETRY_MS)
-    }
+/// Whether a block that cannot be read since `since` has been tried for
+/// [`READ_RETRY_MS`].
+fn given_up(since: Instant) -> bool {
+    since.elapsed() >= Duration::from_millis(READ_RETRY_MS)
 }
 
 /// The logs of the block at `height`, each with its view, as JSON text,
@@ -154,7 +138,7 @@ impl Subscriptions {
             matches,
             bytes,
             read: None,
-            unread: None,
+            unread: BTreeMap::new(),
             seed: RandomState::new().hash_one(1u8),
             count: 0,
             pool: None,
@@ -277,20 +261,27 @@ impl Subscriptions {
         self.sweep();
         let subs = || self.sockets.values().flat_map(|o| o.subscriptions.values());
         let pending = subs().any(|s| matches!(s.kind, Kind::Pending));
-        let first = subs()
-            .filter(|s| !matches!(s.kind, Kind::Pending))
-            .map(|s| s.next)
-            .min();
         if !pending {
             self.pool = None;
         }
-        if let Some(first) = first {
-            self.blocks(rpc, first);
+        if self.waits_from(0).is_some() {
+            self.blocks(rpc);
         }
         self.pending(rpc);
     }
 
-    /// Announces the blocks from `first` to the head, at most
+    /// The first block from `from` on that a `newHeads` or `logs`
+    /// subscription announces next.
+    fn waits_from(&self, from: u64) -> Option<u64> {
+        self.sockets
+            .values()
+            .flat_map(|o| o.subscriptions.values())
+            .filter(|s| !matches!(s.kind, Kind::Pending) && s.next >= from)
+            .map(|s| s.next)
+            .min()
+    }
+
+    /// Announces the blocks subscriptions wait for up to the head, at most
     /// [`BLOCKS_PER_TURN`] of them, running the node's background work
     /// before each. Each `logs` subscription matches every log of the block
     /// once, and a log's view is written once for all of them; once a turn
@@ -298,22 +289,27 @@ impl Subscriptions {
     /// [`Subscriptions::bytes`] bytes of their notifications, the
     /// subscriptions that have not read the block yet read it next turn.
     /// A socket closed, as one whose queue overflowed is, is skipped.
-    /// Subscriptions whose block cannot be read stay at it, and the turn
-    /// ends there: the next tries it again, until after [`READ_RETRY_MS`]
+    /// Subscriptions whose block cannot be read stay at it while the others
+    /// go on: the next turn tries it again, until after [`READ_RETRY_MS`]
     /// their sockets are closed.
     #[allow(clippy::too_many_lines)]
-    fn blocks(&mut self, rpc: &mut Rpc, first: u64) {
+    fn blocks(&mut self, rpc: &mut Rpc) {
         let Ok(head) = rpc.block_number() else { return };
-        let last = head.min(first.saturating_add(BLOCKS_PER_TURN - 1));
+        let unread = std::mem::take(&mut self.unread);
         let mut spent = 0;
         let mut written = 0;
-        for height in first..=last {
+        let mut from = 0;
+        for _ in 0..BLOCKS_PER_TURN {
+            let Some(height) = self.waits_from(from).filter(|h| *h <= head) else {
+                return;
+            };
+            from = height + 1;
             rpc.run_background();
             let subs = || {
                 self.sockets
                     .values()
                     .flat_map(|o| o.subscriptions.values())
-                    .filter(|s| s.next <= height)
+                    .filter(|s| s.next == height)
             };
             let heads = subs().any(|s| matches!(s.kind, Kind::Heads));
             let logs = subs().any(|s| matches!(s.kind, Kind::Logs(_)));
@@ -327,8 +323,12 @@ impl Subscriptions {
                 });
             }
             let no_logs = logs && self.read.is_none();
-            self.unread = (no_head || no_logs).then(|| Unread::again(self.unread, height));
-            let given_up = self.unread.is_some_and(|u| u.given_up());
+            let mut give_up = false;
+            if no_head || no_logs {
+                let since = unread.get(&height).copied().unwrap_or_else(Instant::now);
+                self.unread.insert(height, since);
+                give_up = given_up(since);
+            }
             let mut cut = false;
             for open in self.sockets.values_mut() {
                 let mut missed = false;
@@ -336,7 +336,7 @@ impl Subscriptions {
                 for (id, sub) in open
                     .subscriptions
                     .iter_mut()
-                    .filter(|(_, s)| s.next <= height && socket.is_alive())
+                    .filter(|(_, s)| s.next == height && socket.is_alive())
                 {
                     match &sub.kind {
                         Kind::Heads if no_head => {
@@ -374,11 +374,11 @@ impl Subscriptions {
                     }
                     sub.next = height + 1;
                 }
-                if missed && given_up {
+                if missed && give_up {
                     open.fail();
                 }
             }
-            if cut || self.unread.is_some() {
+            if cut {
                 return;
             }
             self.read = None;
@@ -409,7 +409,11 @@ impl Subscriptions {
                 candidates.extend(found.unwrap_or_default().0.tx_hashes.0);
                 next += 1;
             } else {
-                unread = Some(Unread::again(look.unread, next));
+                unread = Some(
+                    look.unread
+                        .filter(|_| next == look.next)
+                        .unwrap_or_else(Instant::now),
+                );
             }
         }
         let now = pool_hashes(rpc);
@@ -421,7 +425,7 @@ impl Subscriptions {
                 new.push(json!(data(&hash)));
             }
         }
-        let given_up = unread.is_some_and(|u| u.given_up());
+        let give_up = unread.is_some_and(given_up);
         for open in self.sockets.values_mut() {
             let pending = open
                 .subscriptions
@@ -429,7 +433,7 @@ impl Subscriptions {
                 .filter(|(_, s)| matches!(s.kind, Kind::Pending));
             let mut missed = false;
             for (id, _) in pending {
-                missed = given_up;
+                missed = give_up;
                 for hash in &new {
                     open.socket.send(notification(id, &hash.to_string()));
                 }
