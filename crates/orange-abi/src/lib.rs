@@ -13,6 +13,7 @@ pub mod chain;
 pub mod codec;
 pub mod conformance;
 pub mod fees;
+pub mod files;
 pub mod governance;
 pub mod modules;
 pub mod pieces;
