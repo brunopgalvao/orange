@@ -183,7 +183,7 @@ A validator's host signals by sending a `signal(features)` transaction from the 
 
 ### 8.3 Epochs and tallies
 
-With `L = epoch_blocks`, epoch `e` holds the heights `e·L + 1` to `(e + 1)·L`, so `epoch(h) = (h − 1) / L`. At the end of the last block of epoch `e`, before the state commitment, the kernel tallies the epoch: the *support* of a gate is the summed weight (stake) of the validators whose latest signal is for epoch `e` and names the gate. A gate *qualifies* in `e` if `support · 10 000 ≥ total · 9 500`, where `total` is the weight of the whole validator set; with no stake nothing qualifies.
+With `L = epoch_blocks`, epoch `e` holds the heights `e·L + 1` to `(e + 1)·L`, so `epoch(h) = (h − 1) / L`. At the end of the last block of epoch `e`, before the state commitment, the kernel tallies the epoch: the *support* of a gate is the summed weight (stake) of the validators whose latest signal is for epoch `e` and names the gate. A gate *qualifies* in `e` if `support · 10 000 ≥ total · 9 500`, where `total` is the weight of the whole validator set; with no stake nothing qualifies. Both sums are exact: weights are 64-bit, and a set of them can add up to more.
 
 `GateBook::next_epoch` is the epoch expected next. For each gate not yet locked in: if it qualifies, its `streak` becomes one more than before when `e` is the expected epoch, or 1 otherwise; if it does not qualify, its record is removed (streak 0). `next_epoch` becomes `e + 1`. Records are kept in ascending gate order, and only for gates with a streak or a lock-in.
 

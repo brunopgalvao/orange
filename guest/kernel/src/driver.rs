@@ -15,8 +15,9 @@ use alloc::vec::Vec;
 use orange_abi::bridge::FinalityProof;
 use orange_abi::chain::consensus::{
     EQUIVOCATION_PENALTY, KEY_ROLE, KIND_FETCH, KIND_FINALIZE, KIND_PROPOSE, KIND_VOTE,
-    MAX_BACKOFF, MAX_DRIFT_MS, MAX_EVIDENCE, MAX_PROPOSAL_BYTES, TOPIC, identity_preimage, leader,
-    propose_timer, signing_preimage, timeout_timer, timer_view, view_timeout_ms,
+    MAX_BACKOFF, MAX_DRIFT_MS, MAX_EVIDENCE, MAX_PROPOSAL_BYTES, MAX_VIEWS_AHEAD, TOPIC,
+    identity_preimage, leader, propose_timer, signing_preimage, timeout_timer, timer_view,
+    view_timeout_ms,
 };
 use orange_abi::chain::{
     BLOCK_GAS_LIMIT, BlockHeader, Certificate, ConsensusMessage, Evidence, GenesisParams,
@@ -45,6 +46,13 @@ const FUTURE_KEY: &[u8] = b"simplex/future";
 const FUTURE_CAP: usize = 64;
 /// Most messages kept for a later epoch from one signer.
 const FUTURE_PER_SIGNER: usize = 4;
+/// Most bytes of messages kept for a later epoch from one signer: a proposal
+/// of the longest that gets votes, with its signature or a certificate.
+const FUTURE_SIGNER_BYTES: usize = MAX_PROPOSAL_BYTES + (1 << 16);
+/// Most bytes of messages kept for a later epoch: as many signers' as fill
+/// `FUTURE_CAP`. A step reads and writes them all at once, and one that ran
+/// out of memory on them would keep this node out of the epoch for good.
+const FUTURE_BYTES: usize = FUTURE_CAP / FUTURE_PER_SIGNER * FUTURE_SIGNER_BYTES;
 /// Whether the outstanding sync request was sent for a message nobody
 /// known signed, so any verified trigger may replace it.
 const WEAK_SYNC_KEY: &[u8] = b"simplex/weak_sync";
@@ -578,8 +586,8 @@ impl Ctx {
     /// `epoch`. Its set is not known yet, so the most this node can check is
     /// that a registered validator that is not jailed signed it (for a
     /// certificate, its first vote). Such a message is kept when `epoch` is
-    /// the next one, at most `FUTURE_PER_SIGNER` per signer, and its peer
-    /// is asked for the blocks that lead there. Any other one only asks,
+    /// the next one, at most `FUTURE_PER_SIGNER` and `FUTURE_SIGNER_BYTES`
+    /// per signer, and its peer is asked for the blocks that lead there. Any other one only asks,
     /// and never in place of a request a verified message sent (spec 08 §3a).
     fn keep_for_later(&mut self, m: &ConsensusMessage, epoch: u64) {
         let Some(peer) = self.peer else { return };
@@ -591,15 +599,22 @@ impl Ctx {
             return;
         };
         let mut future: Seq<Vec<u8>> = persist::get(FUTURE_KEY).unwrap_or_default();
-        let held = future
-            .0
-            .iter()
-            .filter(|e| e.get(32..64) == Some(&signer[..]))
-            .count();
-        if epoch == self.epoch + 1 && future.0.len() < FUTURE_CAP && held < FUTURE_PER_SIGNER {
-            future
-                .0
-                .push([&peer[..], &signer[..], &m.to_bytes()].concat());
+        let entry = [&peer[..], &signer[..], &m.to_bytes()].concat();
+        let (mut held, mut held_bytes, mut bytes) = (0, entry.len(), entry.len());
+        for e in &future.0 {
+            bytes += e.len();
+            if e.get(32..64) == Some(&signer[..]) {
+                held += 1;
+                held_bytes += e.len();
+            }
+        }
+        if epoch == self.epoch + 1
+            && future.0.len() < FUTURE_CAP
+            && held < FUTURE_PER_SIGNER
+            && held_bytes <= FUTURE_SIGNER_BYTES
+            && bytes <= FUTURE_BYTES
+        {
+            future.0.push(entry);
             persist::set(FUTURE_KEY, &future);
         }
         self.request_sync();
@@ -884,7 +899,12 @@ impl Ctx {
                     if proposal.height <= self.s.tip_height {
                         self.forward_certificates(view, proposer);
                     }
-                    self.handle_proposal(proposal, hash);
+                    if proposal.height > self.s.tip_height + 1 {
+                        self.request_sync();
+                    }
+                    if self.keeps(&proposal, &hash, proposer) {
+                        self.handle_proposal(proposal, hash);
+                    }
                 }
             }
             ConsensusMessage::Vote {
@@ -932,7 +952,7 @@ impl Ctx {
                 proposal,
             } => self.on_certificate(certificate, proposal),
             ConsensusMessage::Dkg { envelope } => {
-                for envelope in dkg::receive(self.chain_id, envelope) {
+                for envelope in dkg::receive(self.chain_id, envelope, self.sends_dkg()) {
                     self.broadcast(&ConsensusMessage::Dkg { envelope });
                 }
             }
@@ -1033,6 +1053,7 @@ impl Ctx {
         // have put garbage in their place, which, kept first, would keep out
         // the voter's own partials and with them the certificate (spec 08 §6a).
         let direct = self.peer == Some(voter);
+        let sends = self.sends_dkg();
         let mut kept = Vec::new();
         for partial in keys
             .as_ref()
@@ -1041,7 +1062,10 @@ impl Ctx {
         {
             // A partial no honest shareholder signs is evidence (spec 15
             // §5.1); one piece per vote is enough.
-            if !reported && let Some(p) = &proposal {
+            if sends
+                && !reported
+                && let Some(p) = &proposal
+            {
                 for envelope in dkg::inspect(self.chain_id, &partial, p, &hash) {
                     reported = true;
                     self.broadcast(&ConsensusMessage::Dkg { envelope });
@@ -1064,11 +1088,44 @@ impl Ctx {
         self.check_finalization(view, &hash);
     }
 
+    /// Whether this node keeps `proposal`, signed by `proposer`, the leader
+    /// of its view, which is the current view or a later one (spec 08 §5):
+    /// it is within the size bounds, at most `MAX_VIEWS_AHEAD` views ahead,
+    /// and the first one that leader signed for the view. What a leader can
+    /// make this node store is then one proposal per view it leads, as an
+    /// honest leader does. A proposal this refuses that a quorum votes for
+    /// all the same comes with its certificate (§5a), by catch-up (§7a) or
+    /// as a late proposal, all of which ask for the quorum first.
+    fn keeps(&self, proposal: &Proposal, hash: &Hash, proposer: u32) -> bool {
+        let view = proposal.view;
+        let first = key(
+            b"sig/",
+            &[
+                &[KIND_PROPOSE],
+                &view.to_le_bytes(),
+                &proposer.to_le_bytes(),
+            ],
+        );
+        view <= self.s.view + MAX_VIEWS_AHEAD
+            && self.bounded(proposal)
+            && persist::get::<SignedHash>(&first).is_some_and(|s| s.hash == *hash)
+    }
+
+    /// Whether `proposal` is within the size bounds (spec 08 §5), and empty
+    /// if it is a suffix proposal.
+    fn bounded(&self, proposal: &Proposal) -> bool {
+        let empty = proposal.txs.0.is_empty()
+            && proposal.evidence.0.is_empty()
+            && proposal.dkg.0.is_empty();
+        proposal.txs.0.len() <= self.params.max_txs as usize
+            && proposal.evidence.0.len() <= MAX_EVIDENCE
+            && proposal.dkg.0.len() <= MAX_DKG
+            && encoded_len(proposal) <= MAX_PROPOSAL_BYTES
+            && (empty || !self.is_suffix(proposal))
+    }
+
     fn handle_proposal(&mut self, proposal: Proposal, hash: Hash) {
         Self::store_proposal(&hash, &proposal);
-        if proposal.height > self.s.tip_height + 1 {
-            self.request_sync();
-        }
         self.try_vote(&proposal, hash);
         self.fetch_tip(&proposal);
         self.check_notarization(proposal.view, &hash);
@@ -1091,19 +1148,10 @@ impl Ctx {
         };
         let timely = proposal.timestamp_ms > parent_ms
             && proposal.timestamp_ms <= self.s.now_ms.saturating_add(MAX_DRIFT_MS);
-        let bounded = proposal.txs.0.len() <= self.params.max_txs as usize
-            && proposal.evidence.0.len() <= MAX_EVIDENCE
-            && proposal.dkg.0.len() <= MAX_DKG
-            && encoded_len(proposal) <= MAX_PROPOSAL_BYTES;
-        let empty = proposal.txs.0.is_empty()
-            && proposal.evidence.0.is_empty()
-            && proposal.dkg.0.is_empty();
-        let fits = !self.is_suffix(proposal) || empty;
         if proposal.view == self.s.view
             && extends_tip
             && timely
-            && bounded
-            && fits
+            && self.bounded(proposal)
             && !self.s.voted
             && !self.s.timed_out
             && !self.guarded(proposal.view)
@@ -1595,17 +1643,19 @@ impl Ctx {
     }
 
     /// Writes the block log entry of `p` (spec 22 §5) and drops the one
-    /// `LOG_WINDOW` heights behind it.
+    /// `LOG_WINDOW` heights behind it. A proposal can be longer than one
+    /// storage value, and is then logged in pieces.
     fn log_block(p: &Proposal, certificate: &Certificate, threshold: Option<&[u8]>) {
         let height = p.height.to_le_bytes();
-        state::set_raw(&key(LOG_PROPOSAL, &[&height]), &p.to_bytes());
+        state::set_long(&key(LOG_PROPOSAL, &[&height]), &p.to_bytes());
         state::set(&key(LOG_CERTIFICATE, &[&height]), certificate);
         if let Some(bytes) = threshold {
             state::set_raw(&key(LOG_THRESHOLD, &[&height]), bytes);
         }
         if p.height > LOG_WINDOW {
             let old = (p.height - LOG_WINDOW).to_le_bytes();
-            for prefix in [LOG_PROPOSAL, LOG_CERTIFICATE, LOG_THRESHOLD] {
+            state::delete_long(&key(LOG_PROPOSAL, &[&old]));
+            for prefix in [LOG_CERTIFICATE, LOG_THRESHOLD] {
                 state::delete(&key(prefix, &[&old]));
             }
         }
@@ -1614,11 +1664,14 @@ impl Ctx {
     /// Takes the heights `from` to `to` from the block log into the tables
     /// (spec 22 §5): chain state holds them executed, so they were
     /// finalized, whatever the tables remember. The last one becomes the
-    /// tip when the tip is behind it.
+    /// tip when the tip is behind it. Its certificate can name a descendant,
+    /// when one certificate finalized both and the host stopped between
+    /// them, so the tip is taken from the block itself; its view is then
+    /// below the certificate's, which can still make the descendant the tip.
     fn recover_log(&mut self, from: u64, to: u64) {
         for height in from..=to {
             let h = height.to_le_bytes();
-            let Some(bytes) = state::get_raw(&key(LOG_PROPOSAL, &[&h])) else {
+            let Some(bytes) = state::get_long(&key(LOG_PROPOSAL, &[&h])) else {
                 continue;
             };
             let hash = state::keccak256(&bytes);
@@ -1636,8 +1689,12 @@ impl Ctx {
                 && let Ok(p) = Proposal::from_bytes(&bytes)
                 && let Some(certificate) = certificate
             {
-                self.set_tip(&certificate, &p);
+                persist::set(TIP_KEY, &certificate);
                 persist::set(ENTRY_KEY, &certificate);
+                self.s.tip_view = self.s.tip_view.max(p.view);
+                self.s.tip_height = p.height;
+                self.s.tip_hash = hash;
+                self.s.tip_timestamp_ms = p.timestamp_ms;
                 // Views only increase: a node behind the certificate's view
                 // enters the one after it, as the certificate would have moved
                 // it (§5a); a tip from a higher view would otherwise never move.
@@ -1934,6 +1991,13 @@ impl Ctx {
         }
     }
 
+    /// Whether this node signs and sends DKG envelopes. Catching up is
+    /// verification only (spec 08 §7b): none while chain state is behind the
+    /// node's view, or while the signing guard has witnessed no view.
+    fn sends_dkg(&self) -> bool {
+        self.view_epoch(self.s.view) == self.epoch && Self::guard().is_none_or(|g| g.witnessed != 0)
+    }
+
     /// Prunes the envelope pool and sends this node's DKG message for the
     /// phase after the block at `executed`, if it has one, and what it has
     /// for key rotation: its rotation share, a handoff, evidence.
@@ -1942,12 +2006,7 @@ impl Ctx {
             return;
         }
         dkg::pool_prune(executed);
-        // Catching up is verification only (spec 08 §7b): no DKG message
-        // while chain state is behind the node's view, or while the signing
-        // guard has witnessed no view.
-        if self.view_epoch(self.s.view) != self.epoch
-            || Self::guard().is_some_and(|g| g.witnessed == 0)
-        {
+        if !self.sends_dkg() {
             return;
         }
         let Some(me) = dkg::my_id(self.chain_id) else {
@@ -1971,12 +2030,15 @@ pub fn step(input: &Input) -> Seq<Effect> {
             now_ms,
             resumed_state,
         } => {
-            let mut recorded = persist::get_raw(STATE_KEY).is_some();
+            // The host's driver store writes the state before the tables, so a
+            // crash in its first sync leaves a state made under a guard that is
+            // lost: only a record in the tables, written after the guard, says
+            // that this node knows what it signed (spec 08 §7b).
+            let recorded = persist::get_raw(STATE_KEY).is_some();
             if let Some(bytes) = resumed_state
                 && let Ok(restored) = SimplexState::from_bytes(bytes)
             {
                 c.s = restored;
-                recorded = true;
             }
             c.s.now_ms = *now_ms;
             // Chain state is the truth about what has been executed. A node that
@@ -2004,7 +2066,7 @@ pub fn step(input: &Input) -> Seq<Effect> {
                 c.s.tip_timestamp_ms = (*now_ms).max(c.params.genesis_time_ms());
             }
             c.s.me = c.identify();
-            // A node with no driver state record (a fresh or wiped data
+            // A node with no signing record in its tables (a fresh or wiped data
             // directory, or a snapshot) cannot know what it signed: it starts
             // under the signing guard, unless it is at height 0 and its own
             // stake is a quorum of the genesis set, when no quorum it could
@@ -2021,7 +2083,7 @@ pub fn step(input: &Input) -> Seq<Effect> {
             c.catch_up_epoch();
             c.arm();
             if guarded && executed == 0 && c.s.me.is_some() {
-                // At genesis it times view 1 out at once: what it signed
+                // At genesis it times its view out at once: what it signed
                 // there, if this chain is older than its record, it cannot
                 // know, and its peers learn that it is here (spec 08 §7b).
                 c.s.timed_out = true;

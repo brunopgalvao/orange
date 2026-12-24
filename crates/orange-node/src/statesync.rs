@@ -406,6 +406,32 @@ fn write_entry(out: &mut BufWriter<Box<dyn Write>>, key: &[u8], value: &[u8]) ->
     Ok(())
 }
 
+/// A verified slice on disk: how many entries its file holds, and its length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Part {
+    count: u64,
+    bytes: u64,
+}
+
+impl Part {
+    /// The name of the file of `slice`, which says what it must hold.
+    fn file(self, slice: u32) -> String {
+        format!("{slice}-{}-{}", self.count, self.bytes)
+    }
+
+    /// The slice and the part that `name` names, if it names one.
+    fn named(name: &str) -> Option<(u32, Part)> {
+        let mut fields = name.split('-');
+        let slice = fields.next()?.parse().ok()?;
+        let count = fields.next()?.parse().ok()?;
+        let bytes = fields.next()?.parse().ok()?;
+        fields
+            .next()
+            .is_none()
+            .then_some((slice, Part { count, bytes }))
+    }
+}
+
 /// A snapshot a node serves: the file, its manifest, where each slice
 /// starts in the file with how many entries it holds, and the marks of its
 /// pages.
@@ -844,10 +870,8 @@ struct Fetch {
     slices: Vec<Summary>,
     todo: VecDeque<u32>,
     active: BTreeMap<u32, Active>,
-    /// Verified slices and their entry counts.
-    done: BTreeMap<u32, u64>,
-    /// The bytes of the verified slices' part files.
-    done_bytes: u64,
+    /// Verified slices and their part files.
+    done: BTreeMap<u32, Part>,
     genesis_slice: u32,
 }
 
@@ -1290,9 +1314,10 @@ impl StateSync {
         }
     }
 
-    /// The verified slices an earlier run left, by their file names
-    /// (`slice-count`); anything else there goes.
-    fn parts_on_disk(&self) -> BTreeMap<u32, u64> {
+    /// The verified slices an earlier run left, by their file names (see
+    /// [`Part::file`]); anything else there goes, a part file of another
+    /// length than its name says included.
+    fn parts_on_disk(&self) -> BTreeMap<u32, Part> {
         let mut done = BTreeMap::new();
         for entry in fs::read_dir(self.config.dir.join("parts"))
             .into_iter()
@@ -1300,12 +1325,10 @@ impl StateSync {
             .flatten()
         {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let parsed = name
-                .split_once('-')
-                .and_then(|(s, c)| Some((s.parse().ok()?, c.parse().ok()?)));
-            match parsed {
-                Some((slice, count)) => {
-                    done.insert(slice, count);
+            let length = entry.metadata().map_or(0, |m| m.len());
+            match Part::named(&name).filter(|(_, part)| part.bytes == length) {
+                Some((slice, part)) => {
+                    done.insert(slice, part);
                 }
                 None => {
                     let _ = fs::remove_file(entry.path());
@@ -1462,7 +1485,7 @@ impl StateSync {
         offer: Offer,
         header: SnapshotHeader,
         manifest: Manifest,
-        done: BTreeMap<u32, u64>,
+        done: BTreeMap<u32, Part>,
     ) {
         let genesis_slice = slice_of(&keccak256(&genesis_key()), manifest.depth);
         let mut todo: VecDeque<u32> = (0..)
@@ -1475,12 +1498,6 @@ impl StateSync {
             todo.push_front(genesis_slice);
         }
         let empty_genesis = manifest.slices[genesis_slice as usize] == Summary::Empty;
-        let parts = self.config.dir.join("parts");
-        let done_bytes = done
-            .iter()
-            .filter_map(|(slice, count)| fs::metadata(parts.join(format!("{slice}-{count}"))).ok())
-            .map(|m| m.len())
-            .sum();
         self.phase = Phase::Fetch(Box::new(Fetch {
             offer,
             header,
@@ -1489,7 +1506,6 @@ impl StateSync {
             todo,
             active: BTreeMap::new(),
             done,
-            done_bytes,
             genesis_slice,
         }));
         if empty_genesis {
@@ -1601,8 +1617,8 @@ impl StateSync {
         let summary = f.slices[slice as usize];
         let depth = f.depth;
         let target = f.offer;
-        let verified: u64 = f.done.values().sum();
-        let verified_bytes = f.done_bytes;
+        let verified: u64 = f.done.values().map(|p| p.count).sum();
+        let verified_bytes: u64 = f.done.values().map(|p| p.bytes).sum();
         let active = f
             .active
             .get_mut(&slice)
@@ -1637,10 +1653,9 @@ impl StateSync {
         };
         match ingested {
             Ok(None) => active.waiting = false,
-            Ok(Some(count)) => {
+            Ok(Some(part)) => {
                 let active = f.active.remove(&slice).expect("active");
-                f.done.insert(slice, count);
-                f.done_bytes += active.bytes;
+                f.done.insert(slice, part);
                 if slice == f.genesis_slice {
                     self.check_genesis(active.genesis.as_ref());
                 }
@@ -1674,7 +1689,7 @@ impl StateSync {
         }
     }
 
-    /// Takes a page of `slice` into `active`: `Some(count)` when the slice
+    /// Takes a page of `slice` into `active`: its part file when the slice
     /// is complete and verified.
     fn ingest(
         active: &mut Active,
@@ -1684,7 +1699,7 @@ impl StateSync {
         summary: &Summary,
         entries: &[Entry],
         more: bool,
-    ) -> Result<Option<u64>, Fault> {
+    ) -> Result<Option<Part>, Fault> {
         if entries.is_empty() && more {
             return Err(Fault::Peer("a page with no entry that says more follow"));
         }
@@ -1719,12 +1734,17 @@ impl StateSync {
         if root.finish_at(usize::from(depth), &mut none) != summary_hash(summary) {
             return Err(Fault::Peer("a slice that does not hash to its summary"));
         }
-        // Verified: the part file is flushed and renamed into place.
+        // Verified: the part file is synced and renamed into place, since a
+        // sync started again takes it for verified by its name. A rename
+        // lost to a power cut only has the slice fetched again.
         active.file.flush()?;
-        let count = active.count;
+        let part = Part {
+            count: active.count,
+            bytes: active.bytes,
+        };
         let tmp = parts.join(format!("{slice}.tmp"));
-        fs::rename(tmp, parts.join(format!("{slice}-{count}")))?;
-        Ok(Some(count))
+        crate::durable::place(&tmp, &parts.join(part.file(slice)))?;
+        Ok(Some(part))
     }
 
     /// Puts the snapshot file together once every slice is verified.
@@ -1740,10 +1760,10 @@ impl StateSync {
         let files: Vec<PathBuf> = f
             .done
             .iter()
-            .map(|(slice, count)| parts.join(format!("{slice}-{count}")))
+            .map(|(slice, part)| parts.join(part.file(*slice)))
             .collect();
         let header = SnapshotHeader {
-            entries: f.done.values().sum(),
+            entries: f.done.values().map(|p| p.count).sum(),
             ..f.header.clone()
         };
         self.phase = match Snapshot::assemble(&path, &header, &files) {
@@ -2103,6 +2123,51 @@ mod tests {
         };
         s.on_response([1; 32], 9, &late.to_bytes(), 1);
         assert_eq!(s.failed(), Some("stopped"));
+    }
+
+    /// A verified slice is on disk before it has the name a restarted sync
+    /// takes it for verified by, and that name says what the file holds.
+    #[test]
+    fn a_verified_slice_is_synced_before_it_is_named() {
+        let dir = orange_scratch::Scratch::dir("statesync-unit", "synced");
+        let entry = Entry {
+            key: b"k".to_vec(),
+            value: b"value".to_vec(),
+        };
+        let tmp = dir.join("0.tmp");
+        let mut active = Active {
+            peer: [1; 32],
+            root: Some(SortedRoot::new(keccak256)),
+            last: None,
+            count: 0,
+            bytes: 0,
+            offered: offer(),
+            file: BufWriter::new(Box::new(File::create(&tmp).unwrap())),
+            waiting: true,
+            genesis: None,
+        };
+        let summary = Summary::Leaf {
+            path: keccak256(&entry.key),
+            value_hash: keccak256(&entry.value),
+        };
+        crate::durable::tests::steps();
+        let page = [entry];
+        let taken = StateSync::ingest(&mut active, &dir, 0, 0, &summary, &page, false);
+        let part = Part {
+            count: 1,
+            bytes: 14,
+        };
+        assert!(matches!(taken, Ok(Some(p)) if p == part));
+        let named = dir.join("0-1-14");
+        assert_eq!(fs::metadata(&named).unwrap().len(), 14);
+        assert_eq!(
+            crate::durable::tests::steps(),
+            [("sync", tmp), ("rename", named)]
+        );
+        assert_eq!(Part::named("0-1-14"), Some((0, part)));
+        for other in ["stray", "0", "0-1", "0-1-x", "0-1-14-2"] {
+            assert_eq!(Part::named(other), None, "{other}");
+        }
     }
 
     /// A page after a mark is read from the mark (spec 22 §7.4): before, every

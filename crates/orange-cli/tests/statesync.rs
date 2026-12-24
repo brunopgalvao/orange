@@ -42,6 +42,45 @@ fn a_sync_without_peers_stops() {
     );
 }
 
+/// A first start that stops at its state sync leaves a chain store at the
+/// genesis but no driver state, by which `orange-host` knows to ask for a
+/// snapshot again.
+#[test]
+fn a_failed_sync_leaves_no_driver_state() {
+    let dir = orange_scratch::Scratch::dir("orange-cli", "failed-sync");
+    let genesis = dir.join("genesis.json");
+    std::fs::write(
+        &genesis,
+        r#"{"chainId": 1337, "staking": {"epochBlocks": 20}}"#,
+    )
+    .unwrap();
+    let kernel = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../orange-node/tests/fixtures/kernel.elf"
+    );
+    let data = dir.join("data");
+    let args = [
+        "orange",
+        "node",
+        "--kernel",
+        kernel,
+        "--genesis",
+        genesis.to_str().unwrap(),
+        "--data-dir",
+        data.to_str().unwrap(),
+        "--listen",
+        "127.0.0.1:0",
+        "--rpc",
+        "127.0.0.1:0",
+        "--sync-from-peers",
+    ]
+    .map(str::to_owned);
+    let why = orange_cli::run(&args).unwrap_err();
+    assert!(why.contains("needs --trust-key"), "{why}");
+    assert!(data.join("chain.redb").exists());
+    assert!(!data.join("driver.state").exists());
+}
+
 /// A node too far behind to catch up from its peers' blocks says so once
 /// when that starts, and once when it ends (spec 09 §6a, step 6).
 #[test]

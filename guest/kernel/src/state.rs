@@ -5,7 +5,7 @@ use alloc::vec::Vec;
 use orange_abi::chain::consensus::EVIDENCE_PAGE;
 use orange_abi::chain::{Account, BlockHeader, Evidence, GenesisParams, Receipt, keys};
 use orange_abi::types::{Address, Genesis, Hash};
-use orange_abi::{Decode, Encode};
+use orange_abi::{Decode, Encode, pieces};
 use orange_guest::host;
 
 /// Reads a raw value.
@@ -40,7 +40,9 @@ pub fn get_raw(key: &[u8]) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// Writes a raw value.
+/// Writes a raw value of at most 65 536 bytes. The host stores nothing longer
+/// (spec 05 §4.2) and nothing here says so: a record that can be longer goes
+/// through [`set_long`].
 pub fn set_raw(key: &[u8], value: &[u8]) {
     // SAFETY: valid pointers into our own buffers.
     unsafe {
@@ -55,8 +57,13 @@ pub fn set_raw(key: &[u8], value: &[u8]) {
 
 /// Deletes a value.
 pub fn delete(key: &[u8]) {
+    remove(key);
+}
+
+/// Deletes a value; whether there was one.
+fn remove(key: &[u8]) -> bool {
     // SAFETY: a valid pointer into our own buffer.
-    unsafe { host::__orange_import_storage_delete(key.as_ptr(), key.len() as u32) };
+    unsafe { host::__orange_import_storage_delete(key.as_ptr(), key.len() as u32) == 0 }
 }
 
 /// Reads a decoded value, trapping on a corrupt encoding.
@@ -67,6 +74,28 @@ pub fn get<T: Decode>(key: &[u8]) -> Option<T> {
 /// Writes an encoded value.
 pub fn set<T: Encode>(key: &[u8], value: &T) {
     set_raw(key, &value.to_bytes());
+}
+
+/// Writes a raw record of any length, in pieces when it is longer than one
+/// value (spec 15 §7.1). For a record written once: a shorter one written
+/// over it would leave its last pieces behind.
+pub fn set_long(key: &[u8], value: &[u8]) {
+    for (key, piece) in pieces::split(key, value) {
+        set_raw(&key, piece);
+    }
+}
+
+/// Reads a raw record that [`set_long`] wrote, or that was stored whole.
+pub fn get_long(key: &[u8]) -> Option<Vec<u8>> {
+    pieces::read(key, get_raw)
+}
+
+/// Deletes a record that [`set_long`] wrote, with all its pieces.
+pub fn delete_long(key: &[u8]) {
+    let mut index = 0;
+    while remove(&pieces::piece_key(key, index)) {
+        index += 1;
+    }
 }
 
 fn concat(prefix: &[u8], suffix: &[u8]) -> Vec<u8> {

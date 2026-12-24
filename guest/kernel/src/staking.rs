@@ -21,7 +21,7 @@ use orange_abi::staking::{
     KIND_DKG, KeySetRecord, KeySetVote, MAX_DELEGATIONS, MAX_DELEGATORS, MAX_DKG, MAX_REGISTERED,
     SLASH_BPS, STAKING_ADDRESS, StakeEntry, StakeRecord, StakingAction, StakingParams,
     StakingStatus, address_word, complaint_dealers, dkg_header, envelope, epoch_of, epoch_start,
-    event, keys, query, session_preimage, stake_shares, view_epoch, word,
+    event, keys, min_delegation, query, session_preimage, stake_shares, view_epoch, word,
 };
 use orange_abi::types::{Address, Genesis, Hash, QueryResult};
 use orange_abi::{Decode, Encode};
@@ -272,6 +272,7 @@ fn advance_phase(height: u64, p: &StakingParams) {
 }
 
 /// Whether chain state holds the DKG message of `index` in `phase` of `epoch`.
+/// The first of its pieces tells.
 pub fn has_message(epoch: u64, phase: u8, index: u32) -> bool {
     state::get_raw(&message_key(epoch, phase, index)).is_some()
 }
@@ -292,7 +293,7 @@ pub fn transcript(run: &DkgRun, upto: u8) -> Vec<Vec<u8>> {
             run.dealers.0.len()
         };
         for index in 1..=senders as u32 {
-            if let Some(m) = state::get_raw(&message_key(run.epoch, phase, index)) {
+            if let Some(m) = state::get_long(&message_key(run.epoch, phase, index)) {
                 out.push(m);
             }
         }
@@ -302,7 +303,13 @@ pub fn transcript(run: &DkgRun, upto: u8) -> Vec<Vec<u8>> {
 
 /// The key set with id `id`, if it was adopted.
 pub fn key_set(id: u64) -> Option<KeySetRecord> {
-    state::get(&key_set_key(id))
+    state::get_long(&key_set_key(id))
+        .map(|b| KeySetRecord::from_bytes(&b).unwrap_or_else(|_| orange_guest::trap()))
+}
+
+/// Whether a key set with id `id` was adopted, without decoding its record.
+pub fn has_key_set(id: u64) -> bool {
+    state::get_raw(&key_set_key(id)).is_some()
 }
 
 /// The key set validators sign with, if any.
@@ -515,14 +522,18 @@ fn action_of(s: &Signed, height: u64, charge: bool) -> Option<(StakingAction, Ha
         StakingAction::Delegate { validator } => {
             // Behind a registered validator that is not jailed, whole gwei, never
             // behind oneself (a validator bonds), within both bounds for a first
-            // delegation (spec 15 §10.1).
+            // delegation, and holding at least the least delegation after it, so
+            // that a place among the delegators is never cheap (spec 15 §10.1).
             let id = id_of(validator)?;
             let r = record(&id)?;
             if r.jailed || s.from == *validator || value == 0 || value % GWEI != 0 {
                 return None;
             }
-            let first = delegation(&id, &s.from).is_none();
-            if first
+            let held = delegation(&id, &s.from);
+            if held.as_ref().map_or(0, |d| d.stake) + value < min_delegation(p.min_stake) {
+                return None;
+            }
+            if held.is_none()
                 && (delegators(&id).len() >= MAX_DELEGATORS
                     || delegated_to(&s.from).len() >= MAX_DELEGATIONS)
             {
@@ -533,11 +544,12 @@ fn action_of(s: &Signed, height: u64, charge: bool) -> Option<(StakingAction, Ha
         StakingAction::Undelegate { validator, amount } => {
             let id = id_of(validator)?;
             let d = delegation(&id, &s.from)?;
+            // The whole stake, or whole gwei that leave a least delegation.
+            let rest = d.stake.checked_sub(*amount)?;
             (value == 0
                 && *amount > 0
-                && (amount % GWEI == 0 || *amount == d.stake)
-                && *amount <= d.stake)
-                .then_some(id)?
+                && (rest == 0 || (amount % GWEI == 0 && rest >= min_delegation(p.min_stake))))
+            .then_some(id)?
         }
         StakingAction::Report { evidence } => {
             if value != 0 || s.tx.gas_limit < s.tx.min_gas_limit().saturating_add(REPORT_GAS) {
@@ -630,6 +642,12 @@ fn withdraw(s: &Signed, epoch: u64) -> Vec<Log> {
     vec![log(event::WITHDRAWN, &s.from, word(total).to_vec())]
 }
 
+/// The epoch from which stake unbonded in `epoch` can be withdrawn; an
+/// unbonding period past the last epoch there is never ends (spec 15 §3.4).
+fn release_epoch(epoch: u64, p: &StakingParams) -> u64 {
+    (epoch + 1).saturating_add(p.unbonding_epochs)
+}
+
 /// Applies a `delegate` or `undelegate` to the delegation behind `id`.
 fn delegate(action: &StakingAction, id: &Hash, s: &Signed, epoch: u64) -> Vec<Log> {
     let mut r = record(id).unwrap_or_default();
@@ -657,7 +675,7 @@ fn delegate(action: &StakingAction, id: &Hash, s: &Signed, epoch: u64) -> Vec<Lo
         StakingAction::Undelegate { validator, amount } => {
             d.stake -= amount;
             d.unbonding += amount;
-            d.release_epoch = epoch + 1 + params().unbonding_epochs;
+            d.release_epoch = release_epoch(epoch, &params());
             r.delegated -= amount;
             vec![log2(
                 event::UNDELEGATED,
@@ -716,7 +734,7 @@ fn apply(
         StakingAction::Unbond { amount } => {
             r.stake -= amount;
             r.unbonding += amount;
-            r.release_epoch = epoch + 1 + p.unbonding_epochs;
+            r.release_epoch = release_epoch(epoch, &p);
             vec![log(
                 event::UNBONDED,
                 &s.from,
@@ -1071,14 +1089,14 @@ fn record_message(run: &DkgRun, body: &[u8], signer: &Hash, now: u64) {
     } else {
         &run.dealers.0
     };
-    if index == 0 || roster.get(index as usize - 1) != Some(signer) {
+    if index == 0
+        || roster.get(index as usize - 1) != Some(signer)
+        || !run.admits_message(phase, body.len())
+        || has_message(run.epoch, phase, index)
+    {
         return;
     }
-    let k = message_key(run.epoch, phase, index);
-    if state::get_raw(&k).is_some() {
-        return;
-    }
-    state::set_raw(&k, body);
+    state::set_long(&message_key(run.epoch, phase, index), body);
     let Some(mut p) = progress(run.epoch) else {
         return;
     };
@@ -1103,10 +1121,10 @@ fn record_message(run: &DkgRun, body: &[u8], signer: &Hash, now: u64) {
 
 fn confirm(run: &DkgRun, body: &[u8], signer: &Hash, height: u64) {
     let epoch = run.epoch;
-    if key_set(epoch).is_some() || has_vote(epoch, signer) {
+    if has_key_set(epoch) || has_vote(epoch, signer) {
         return;
     }
-    let Ok(vote) = KeySetVote::from_bytes(body) else {
+    let Some(vote) = run.vote(body) else {
         return;
     };
     let Some(set) = set_of(epoch) else { return };
@@ -1130,11 +1148,11 @@ fn confirm(run: &DkgRun, body: &[u8], signer: &Hash, height: u64) {
     }
 }
 
-/// Adopts a confirmed key set when its shape fits the run: one public key
-/// share per share index. Share `x` is held by `shareholders[x − 1]`, each
-/// recipient repeated once per share it holds. The first key set becomes
-/// active at once; a later one waits for the active key to hand off to it
-/// (spec 15 §6.6).
+/// Adopts a confirmed key set, whose vote has the run's shape: one public key
+/// share per share index ([`DkgRun::vote`]). Share `x` is held by
+/// `shareholders[x − 1]`, each recipient repeated once per share it holds.
+/// The first key set becomes active at once; a later one waits for the
+/// active key to hand off to it (spec 15 §6.6).
 fn adopt(run: &DkgRun, vote: KeySetVote, height: u64) {
     let shareholders: Vec<Hash> = run
         .recipients
@@ -1143,19 +1161,13 @@ fn adopt(run: &DkgRun, vote: KeySetVote, height: u64) {
         .zip(&run.shares.0)
         .flat_map(|(id, &m)| core::iter::repeat_n(*id, m as usize))
         .collect();
-    let shaped = vote.key_set.len() == run.threshold as usize * G2_LENGTH
-        && vote.public_shares.0.len() == shareholders.len()
-        && vote.public_shares.0.iter().all(|s| s.len() == G2_LENGTH);
-    if !shaped {
-        return;
-    }
     let record = KeySetRecord {
         id: run.epoch,
         key_set: vote.key_set,
         public_shares: vote.public_shares,
         shareholders: Seq(shareholders),
     };
-    state::set(&key_set_key(run.epoch), &record);
+    state::set_long(&key_set_key(run.epoch), &record.to_bytes());
     rotation::adopted(&record, height);
 }
 

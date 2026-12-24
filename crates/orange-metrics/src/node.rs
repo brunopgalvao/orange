@@ -184,6 +184,13 @@ pub const KERNEL_FAULTS: Desc = desc(
     &["entrypoint", "status"],
     "Kernel calls that ended in anything but halt (spec 06 section 6); driver faults have a kernel_driver_ entrypoint.",
 );
+/// `orange_queries_aborted_total`.
+pub const QUERIES_ABORTED: Desc = desc(
+    "orange_queries_aborted_total",
+    Kind::Counter,
+    &[],
+    "Queries and traces that ran out of the gas budget the host gives them (spec 06 section 6): the asker's doing, not a kernel fault.",
+);
 /// `orange_kernel_logs_total`.
 pub const KERNEL_LOGS: Desc = desc(
     "orange_kernel_logs_total",
@@ -329,6 +336,7 @@ pub const ALL: &[Desc] = &[
     KERNEL_CALL_SECONDS,
     KERNEL_GAS,
     KERNEL_FAULTS,
+    QUERIES_ABORTED,
     KERNEL_LOGS,
     EMITTED_COUNTER,
     EMITTED_GAUGE,
@@ -556,6 +564,7 @@ impl NodeMetrics {
         for reason in DROP_REASONS {
             registry.set(&EMITTED_DROPPED, &[reason], 0.0);
         }
+        registry.set(&QUERIES_ABORTED, &[], 0.0);
         registry.set(&BUILD_INFO, &[VERSION], 1.0);
         let unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -597,6 +606,11 @@ impl NodeMetrics {
             self.registry
                 .inc(&KERNEL_FAULTS, &[entrypoint, status], 1.0);
         }
+    }
+
+    /// Counts a query or trace that ran out of its own gas budget.
+    pub fn query_aborted(&mut self) {
+        self.registry.inc(&QUERIES_ABORTED, &[], 1.0);
     }
 
     /// Counts the `(level, line)` entries of `logs`; the node passes the

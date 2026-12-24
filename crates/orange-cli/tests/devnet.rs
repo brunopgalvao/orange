@@ -614,6 +614,13 @@ fn a_proposal_that_lands_too_late_is_sent_again_with_more_slack() {
         r#"{{"pending":null,"params":{{"governance":"{}","minDelay":2}}}}"#,
         data(&client::address(&key))
     ));
+    // A delay the chain refuses is named before anything is sent: the node
+    // answers the status and nothing more.
+    let node = fake_node(vec![status], None);
+    assert_eq!(
+        orange_cli::upgrade::submit(&node, &key, b"a kernel", Some(1), 0, Duration::from_secs(30)),
+        Err("--delay 1 is below the chain's upgradeDelay of 2 blocks: the kernel refuses such a proposal".to_owned())
+    );
     let preamble = [
         status,
         quantity(1337),

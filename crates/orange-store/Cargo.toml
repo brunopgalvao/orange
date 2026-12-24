@@ -11,6 +11,7 @@ orange-abi = { path = "../orange-abi" }
 orange-bls = { path = "../orange-bls" }
 orange-host = { path = "../orange-host" }
 orange-trie = { path = "../orange-trie" }
+orange-upgrade = { path = "../orange-upgrade" }
 # The embedded key-value store: pure Rust, one file, ACID transactions with
 # copy-on-write B-trees, range scans over tuple keys (codex ADR 0037).
 redb = "4.4"

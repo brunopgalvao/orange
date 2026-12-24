@@ -19,11 +19,14 @@
 #   finalized               "<height> <hash>" of the latest finalized block
 #   block-hash <height>     the hash of a block
 #   install-binary <file>   install a new `orange` beside the old, switch to it
-#   rollback                switch back to the binary before
+#   rollback                switch to the binary before the last installed;
+#                           again, it changes nothing (install-binary goes
+#                           forward)
 #   trust-key <rpc,...>     the group key those nodes agree on
 #   logs [lines]            the node's recent log
 #   backup-keys             a tar of the key directory on stdout
 #   resources               pid, RSS, CPU time, data size, p2p bytes in/out
+#   equivocations           how many the node has counted since it started
 #
 # Layout (every path under ORANGE_ROOT, empty on a real host):
 #   /opt/orange/bin/orange, orange-<hash>   the binaries, `orange` a symlink
@@ -35,7 +38,8 @@
 #   /etc/orange/keys/node.key           an observer's lasting node key (0600)
 #   /var/lib/orange/                    the data directory: driver.state,
 #                                     persist.log, chain.redb, peers.records,
-#                                     snapshots/
+#                                     snapshots/, joining (orange-host's, on a
+#                                     host with ORANGE_JOIN=sync)
 #   /var/log/orange/node.log            the log in process mode (systemd: journald)
 #   /run/orange/node.pid                the pid in process mode
 #
@@ -45,11 +49,14 @@
 #   ORANGE_RPC=<private ip:port of JSON-RPC, /metrics, /status>
 #   ORANGE_BOOTSTRAP="<ip:port|host:port> ..."  beyond the genesis bootnodes;
 #                                     a name is resolved at every dial
-#   ORANGE_GENESIS_HASH=0x...           the published hash check-config checks
+#   ORANGE_GENESIS_HASH=0x...           the published hash check-config checks,
+#                                     and fails without
 #   ORANGE_PUBLIC_RPC=1                 the RPC faces the public: no orange_stop
 #                                       (without it the node gets --rpc-stop)
-#   ORANGE_JOIN=sync                    an empty data directory joins from the
-#                                     peers' snapshots (spec 22 §7.4) ...
+#   ORANGE_JOIN=sync                    a data directory without a chain joins
+#                                     from the peers' snapshots (spec 22
+#                                     §7.4), asking at every start until
+#                                     it has one ...
 #   ORANGE_TRUST_FROM=<rpc,...>         ... trusting the group key these nodes
 #                                     agree on, or ORANGE_TRUST_KEY=0x...
 #   ORANGE_SERVE_SNAPSHOTS=1            serve snapshots to joining nodes (default 1)
@@ -64,6 +71,8 @@
 set -euo pipefail
 
 ROOT=${ORANGE_ROOT:-}
+# One spelling of it, since a running node is known by its --data-dir.
+[ ! -d "$ROOT" ] || ROOT=$(cd "$ROOT" >/dev/null && pwd -P)
 ETC=$ROOT/etc/orange
 DATA=$ROOT/var/lib/orange
 OPT=$ROOT/opt/orange
@@ -118,7 +127,16 @@ rpc() {
 # The value of "field":"0x..." in JSON on stdin.
 field() { sed -n "s/.*\"$1\":\"\\(0x[0-9a-fA-F]*\\)\".*/\\1/p" | head -n 1; }
 
-chain_exists() { [ -f "$DATA/chain.redb" ]; }
+# Whether a node has run here with its state loaded: its driver state, which
+# it first writes then. A node lays chain.redb out before it asks its peers
+# for a snapshot, so that file is there after a first start that failed too.
+# A host that lost its chain.redb and kept its driver state (spec 08 §7) joins
+# again: `run` leaves the file `joining` then, and the driver state counts once
+# it was written after it.
+state_loaded() {
+    [ -f "$DATA/chain.redb" ] && [ -f "$DATA/driver.state" ] &&
+        { [ ! -f "$DATA/joining" ] || [ "$DATA/driver.state" -nt "$DATA/joining" ]; }
+}
 
 # The `orange node` command line, one word per line.
 node_args() {
@@ -146,8 +164,9 @@ node_args() {
     elif [ -n "${ORANGE_STATE_HISTORY:-}" ]; then
         printf '%s\n' --state-history "$ORANGE_STATE_HISTORY"
     fi
-    # A node with nothing on disk yet joins from its peers' snapshots.
-    if [ "${ORANGE_JOIN:-}" = sync ] && ! chain_exists; then
+    # A node joins from its peers' snapshots, at every start until one of them
+    # loaded a state (the node ignores the flag over a chain it holds).
+    if [ "${ORANGE_JOIN:-}" = sync ] && ! state_loaded; then
         printf '%s\n' --sync-from-peers
         local trust=${ORANGE_TRUST_KEY:-}
         if [ -z "$trust" ] && [ -n "${ORANGE_TRUST_FROM:-}" ]; then
@@ -161,10 +180,22 @@ node_args() {
     done
 }
 
+# Whether process $1 is this host's node, by its command line: `orange node`
+# over this data directory, or the `run` that execs it.
+is_node() {
+    case "$(ps -ww -o command= -p "$1" 2>/dev/null) " in
+        *" node "*" --data-dir $DATA "* | *" run --data-dir $DATA "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# The node's pid in process mode. The pid file outlives a crash and a
+# reboot, after which its number may be any other process's.
 pid_of() {
     local pid
     pid=$(cat "$RUNDIR/node.pid" 2>/dev/null) || return 1
     kill -0 "$pid" 2>/dev/null || return 1
+    is_node "$pid" || return 1
     echo "$pid"
 }
 
@@ -187,7 +218,10 @@ wait_gone() {
 graceful_stop() {
     # The process, in process mode; systemd's MAINPID for ExecStop.
     local pid=${MAINPID:-}
-    [ -n "$pid" ] || pid=$(pid_of) || return 0
+    [ -n "$pid" ] || pid=$(pid_of) || {
+        rm -f "$RUNDIR/node.pid"
+        return 0
+    }
     if rpc orange_stop | grep -q '"result":true'; then
         local deadline=$((SECONDS + 60))
         while kill -0 "$pid" 2>/dev/null; do
@@ -223,8 +257,16 @@ start() {
         if [ -f "$log" ] && [ "$(wc -c <"$log")" -gt 104857600 ]; then
             mv "$log" "$log.1"
         fi
-        nohup "$0" run >>"$log" 2>&1 </dev/null &
-        echo $! >"$RUNDIR/node.pid"
+        # `run` takes no argument: this one names the host in its command line.
+        nohup "$0" run --data-dir "$DATA" >>"$log" 2>&1 </dev/null &
+        local pid=$! tries=0
+        echo "$pid" >"$RUNDIR/node.pid"
+        # Until the child is past its exec, its command line is this one's and
+        # another orange-host would not take it for the node.
+        while [ "$tries" -lt 50 ] && kill -0 "$pid" 2>/dev/null && ! is_node "$pid"; do
+            tries=$((tries + 1))
+            sleep 0.1
+        done
     fi
     echo "$ORANGE_NAME: started"
 }
@@ -265,9 +307,10 @@ check_config() {
         owner=$(stat -c %u "$key" 2>/dev/null || stat -f %u "$key")
         [ "$owner" = "$uid" ] || die "$key: owned by uid $owner, not by ${user:-uid $uid}, the user the node runs as"
     fi
+    [ -n "${ORANGE_GENESIS_HASH:-}" ] || die "$ENV_FILE: ORANGE_GENESIS_HASH missing: nothing says this genesis is the published one"
     local hash
     hash=$("$ORANGE_BIN" genesis hash --genesis "$ETC/genesis.json" --kernel "$ETC/kernel.elf")
-    if [ -n "${ORANGE_GENESIS_HASH:-}" ] && [ "$hash" != "$ORANGE_GENESIS_HASH" ]; then
+    if [ "$hash" != "$ORANGE_GENESIS_HASH" ]; then
         die "genesis hash $hash is not the published $ORANGE_GENESIS_HASH"
     fi
     echo "$ORANGE_NAME: configuration ok, $ORANGE_ROLE, genesis $hash"
@@ -293,6 +336,14 @@ resources() {
     echo "name=$ORANGE_NAME pid=${pid:-0} rss_kib=${rss:-0} cpu=${cpu:-0} data_kib=${data:-0} p2p_in_bytes=${in:-0} p2p_out_bytes=${out:-0}"
 }
 
+# How many equivocations the node has counted since it started (spec 08 §9).
+equivocations() {
+    local metrics
+    metrics=$(curl -sf -m 10 "http://$ORANGE_RPC/metrics") || die "$ORANGE_RPC does not answer"
+    awk '$1 ~ /^orange_emitted_counter_total/ && $1 ~ /origin="driver"/ && $1 ~ /name="equivocations"/ { n += $2 }
+        END { printf "%d\n", n }' <<<"$metrics"
+}
+
 command=${1:-}
 [ -n "$command" ] || die "usage: orange-host <command> (see the header of this script)"
 shift
@@ -314,9 +365,10 @@ case "$command" in
     rollback)
         [ -L "$OPT/bin/orange.previous" ] || die "no previous binary"
         prev=$(readlink "$OPT/bin/orange.previous")
-        cur=$(readlink "$OPT/bin/orange")
+        # orange.previous stays: rolled back again, as when orange-ops stopped
+        # at another host and is run again, this host stays where it is.
+        # install-binary is the way forward.
         ln -sfn "$prev" "$OPT/bin/orange"
-        ln -sfn "$cur" "$OPT/bin/orange.previous"
         echo "back to $prev (restart the node)"
         exit 0
         ;;
@@ -331,6 +383,10 @@ case "$command" in
     args) node_args ;;
     check-config) check_config ;;
     run)
+        if [ "${ORANGE_JOIN:-}" = sync ] && [ ! -f "$DATA/chain.redb" ]; then
+            mkdir -p "$DATA"
+            : >"$DATA/joining"
+        fi
         args=()
         while IFS= read -r word; do args+=("$word"); done < <(node_args)
         exec "${args[@]}"
@@ -373,5 +429,6 @@ case "$command" in
         ;;
     backup-keys) tar -C "$ETC" -cf - keys ;;
     resources) resources ;;
+    equivocations) equivocations ;;
     *) die "unknown command $command" ;;
 esac

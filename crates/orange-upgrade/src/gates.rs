@@ -64,24 +64,26 @@ pub fn ended_epoch(height: u64, epoch_blocks: u64) -> Option<u64> {
 }
 
 /// The stake behind each gate: the weights of the signals naming it, summed.
-/// `signals` holds `(weight, features)` per validator.
+/// `signals` holds `(weight, features)` per validator. The sums are exact:
+/// weights are `u64`, and a set of them can add up to more.
 #[must_use]
-pub fn tally(signals: &[(u64, u64)]) -> [u64; GATES as usize] {
-    let mut support = [0u64; GATES as usize];
+pub fn tally(signals: &[(u64, u64)]) -> [u128; GATES as usize] {
+    let mut support = [0u128; GATES as usize];
     for &(weight, features) in signals {
         for (gate, total) in support.iter_mut().enumerate() {
             if features >> gate & 1 == 1 {
-                *total = total.saturating_add(weight);
+                *total += u128::from(weight);
             }
         }
     }
     support
 }
 
-/// Whether `support` out of `total` stake meets the threshold. No stake, no gate.
+/// Whether `support` out of `total` stake meets the threshold. No stake, no
+/// gate. Sums of fewer than `2^50` weights leave the products room in `u128`.
 #[must_use]
-pub fn qualifies(support: u64, total: u64) -> bool {
-    total != 0 && u128::from(support) * 10_000 >= u128::from(total) * u128::from(THRESHOLD_BPS)
+pub fn qualifies(support: u128, total: u128) -> bool {
+    total != 0 && support * 10_000 >= total * u128::from(THRESHOLD_BPS)
 }
 
 impl GateBook {
@@ -101,7 +103,7 @@ impl GateBook {
         epoch: u64,
         epoch_blocks: u64,
         signals: &[(u64, u64)],
-        total: u64,
+        total: u128,
     ) -> GateBook {
         let support = tally(signals);
         let consecutive = epoch == self.next_epoch;
@@ -183,7 +185,10 @@ mod tests {
     #[test]
     fn tallies_and_threshold() {
         let support = tally(&[(3, 0b11), (1, 0b10), (u64::MAX, 0b10), (5, 0)]);
-        assert_eq!((support[0], support[1], support[2]), (3, u64::MAX, 0));
+        assert_eq!(
+            (support[0], support[1], support[2]),
+            (3, u128::from(u64::MAX) + 4, 0)
+        );
         assert_eq!(tally(&[(1, 1 << 63)])[63], 1);
         assert!(qualifies(95, 100));
         assert!(!qualifies(94, 100));
@@ -191,7 +196,25 @@ mod tests {
         assert!(!qualifies(3, 4));
         assert!(qualifies(4, 4));
         assert!(!qualifies(0, 0));
-        assert!(qualifies(u64::MAX, u64::MAX));
+        assert!(qualifies(u128::from(u64::MAX), u128::from(u64::MAX)));
+    }
+
+    /// Weights that add up to more than a `u64` count in full: two of three
+    /// equal validators are two thirds of the stake, however large it is.
+    #[test]
+    fn stake_past_u64_is_summed_in_full() {
+        let w = 9_000_000_000_000_000_000u64;
+        let total = 3 * u128::from(w);
+        let two = [(w, 0b1), (w, 0b1)];
+        let book = GateBook::default()
+            .end_epoch(0, L, &two, total)
+            .end_epoch(1, L, &two, total);
+        assert_eq!(book.locked_in(), 0);
+        let three = [(w, 0b1), (w, 0b1), (w, 0b1)];
+        let book = GateBook::default()
+            .end_epoch(0, L, &three, total)
+            .end_epoch(1, L, &three, total);
+        assert_eq!(book.locked_in(), 0b1);
     }
 
     #[test]
@@ -287,7 +310,7 @@ mod tests {
             let mut book = GateBook::default();
             let mut locked: Vec<GateRecord> = Vec::new();
             for (epoch, signals) in rounds.iter().enumerate() {
-                let total = signals.iter().map(|s| s.0).sum::<u64>().max(1);
+                let total = signals.iter().map(|s| u128::from(s.0)).sum::<u128>().max(1);
                 book = book.end_epoch(epoch as u64, L, signals, total);
                 for r in &locked {
                     prop_assert_eq!(book.record(r.gate), Some(r));

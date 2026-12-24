@@ -15,6 +15,7 @@ pub mod conformance;
 pub mod fees;
 pub mod governance;
 pub mod modules;
+pub mod pieces;
 pub mod rotation;
 pub mod staking;
 pub mod trace;

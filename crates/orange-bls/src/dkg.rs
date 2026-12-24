@@ -615,7 +615,16 @@ impl Dkg {
         else {
             return Ok(());
         };
+        // An honest dealer reveals ascending by index, each share once. An
+        // entry that is not above the one before is ignored unchecked, so a
+        // message costs one Feldman check per share index at most, however
+        // many entries it repeats.
+        let mut last = 0;
         for revealed in &j.shares {
+            if revealed.index <= last {
+                continue;
+            }
+            last = revealed.index;
             let share = point::scalar(&revealed.share);
             let accused =
                 owner_of(&self.shares, revealed.index).is_some_and(|o| accusers.contains(&o));

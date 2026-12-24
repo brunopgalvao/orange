@@ -8,10 +8,12 @@ use common::{
     CHAIN_ID, ETHER, Fields, GAS_PRICE, SLOT_MS, Wallet, err, err_code, kernel_module, node_key, ok,
 };
 use orange_abi::Encode;
-use orange_abi::chain::{Allocation, GenesisParams, UpgradeParams, Validator, ValidatorSet};
+use orange_abi::chain::{
+    Allocation, BlockHeader, GenesisParams, UpgradeParams, Validator, ValidatorSet,
+};
 use orange_abi::codec::Seq;
 use orange_abi::governance::{Call, GOVERNANCE_ADDRESS, GOVERNANCE_GAS, GovernanceParams, mode};
-use orange_abi::types::Genesis;
+use orange_abi::types::{Block, Effect, Genesis};
 use orange_host::hash::keccak256;
 use orange_node::{Node, NodeConfig, validator_id};
 use orange_rpc::Rpc;
@@ -547,4 +549,76 @@ fn a_development_chain_reads_as_the_key_track() {
     assert_eq!(status["params"]["votingBlocks"], "0x0");
     assert_eq!(status["proposals"], json!([]));
     assert_eq!(ok(&mut rpc, "orange_getProposals", json!([])), json!([]));
+}
+
+/// An `execute(id)` that a block records but could not run, ahead of the one
+/// that executed the proposal there, is not what executed it, also once a
+/// later block records it again (spec 13 §9.8).
+#[test]
+fn an_execution_that_did_not_run_is_not_named() {
+    let alice = Wallet::new(1);
+    let mut rpc = Rpc::new(stake_node(&alice));
+    let next = |rpc: &mut Rpc| rpc.node_mut().block_number().unwrap() + 1;
+    let tick = |rpc: &mut Rpc| {
+        let now = 1_000 + next(rpc) * SLOT_MS;
+        rpc.node_mut().tick(now).unwrap();
+    };
+    let action = Call::SetGuardian {
+        guardian: [0xAB; 20],
+    }
+    .encode();
+    let submit = Call::Submit {
+        target: GOVERNANCE_ADDRESS,
+        data: action,
+    };
+    send(&mut rpc, &alice, 0, ETHER, &submit);
+    tick(&mut rpc);
+    let vote = Call::Vote {
+        id: 1,
+        support: true,
+    }
+    .encode();
+    let fields = Fields {
+        nonce: 0,
+        to: Some(GOVERNANCE_ADDRESS),
+        value: 0,
+        gas_limit: GAS,
+        data: &vote,
+    };
+    let raw = validator().legacy_on(&fields, 0, CHAIN_ID);
+    ok(&mut rpc, "eth_sendRawTransaction", json!([data(&raw)]));
+    let p = ok(&mut rpc, "orange_getProposal", json!(["0x1"]));
+    while u128::from(next(&mut rpc)) < number(&p["executableAt"]) {
+        tick(&mut rpc);
+    }
+    // Nonce 2 before nonce 1: only the second of them runs.
+    let execute = Call::Execute { id: 1 }.encode();
+    let raw = |nonce| {
+        alice.legacy(&Fields {
+            nonce,
+            to: Some(GOVERNANCE_ADDRESS),
+            value: 0,
+            gas_limit: GAS,
+            data: &execute,
+        })
+    };
+    let height = next(&mut rpc);
+    for txs in [vec![raw(2), raw(1)], vec![raw(2)]] {
+        let header = BlockHeader {
+            height: next(&mut rpc),
+            timestamp_ms: 1_000 + next(&mut rpc) * SLOT_MS,
+            ..BlockHeader::default()
+        };
+        let block = Block {
+            header: header.to_bytes(),
+            txs: Seq(txs),
+            participation: vec![],
+        };
+        rpc.node_mut()
+            .apply_effect(Effect::ExecuteBlock { block })
+            .unwrap();
+        let executed = ok(&mut rpc, "orange_getProposal", json!(["0x1"]));
+        assert_eq!(executed["executedAt"], format!("{height:#x}"));
+        assert_eq!(executed["transactionHash"], data(&keccak256(&raw(1))));
+    }
 }

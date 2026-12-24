@@ -3,7 +3,7 @@
 //! live tallies and votes, for explorers, voters and the `orange` command.
 
 use orange_abi::Decode;
-use orange_abi::chain::system_receipt_preimage;
+use orange_abi::chain::{Receipt, system_receipt_preimage};
 use orange_abi::governance::{
     Call, Execution, GOVERNANCE_ADDRESS, GovernanceStatus, ProposalView, mode, query, status,
 };
@@ -130,6 +130,19 @@ pub fn proposals(node: &mut Node) -> Result<Value, RpcError> {
     ))
 }
 
+/// Whether the transaction `raw`, whose receipt is `receipt`, is an
+/// `execute(id)` that ran in block `height`. A transaction the block records
+/// but could not run has the receipt of the later block that ran it, if one
+/// did (spec 20 §3.2), which says nothing of this block.
+fn executes(receipt: &Receipt, raw: &[u8], id: u64, height: u64) -> bool {
+    receipt.height == height
+        && receipt.gas_used > 0
+        && orange_eth::decode(raw).is_ok_and(|tx| {
+            tx.to == Some(GOVERNANCE_ADDRESS)
+                && Call::decode(&tx.input) == Some(Call::Execute { id })
+        })
+}
+
 /// The hash whose receipt carries what executing proposal `id` in block
 /// `height` logged: the block's system receipt for an execution at its end,
 /// else the first `execute(id)` of the block that ran (spec 13 §9.7).
@@ -141,16 +154,10 @@ fn execution_receipt(node: &mut Node, id: u64, e: &Execution) -> Result<Value, R
             &block_hash
         )))));
     }
-    let execute = Some(Call::Execute { id });
     let found = header.tx_hashes.0.iter().find(|hash| {
-        let ran = node
-            .receipt(hash)
-            .ok()
-            .flatten()
-            .is_some_and(|r| r.gas_used > 0);
+        let receipt = node.receipt(hash).ok().flatten().unwrap_or_default();
         let raw = node.transaction(hash).ok().flatten().unwrap_or_default();
-        ran && orange_eth::decode(&raw)
-            .is_ok_and(|tx| tx.to == Some(GOVERNANCE_ADDRESS) && Call::decode(&tx.input) == execute)
+        executes(&receipt, &raw, id, e.height)
     });
     // A block a node no longer keeps has no transactions to show.
     Ok(found.map_or(Value::Null, |hash| json!(data(hash))))
@@ -194,6 +201,7 @@ pub fn proposal(node: &mut Node, params: &[Value]) -> Result<Value, RpcError> {
 mod tests {
     use orange_abi::codec::Seq;
     use orange_abi::governance::{DelegatorBallot, Proposal};
+    use orange_rlp::{encode_bytes, encode_list, encode_uint};
 
     use super::*;
 
@@ -222,5 +230,37 @@ mod tests {
             json["delegators"],
             json!([{"delegator": data(&[9; 20]), "support": false, "weight": "0x3"}])
         );
+    }
+
+    #[test]
+    fn an_execution_ran_in_the_block_of_its_receipt() {
+        let mut fields = Vec::new();
+        encode_uint(0, &mut fields);
+        encode_uint(1, &mut fields);
+        encode_uint(100_000, &mut fields);
+        encode_bytes(&GOVERNANCE_ADDRESS, &mut fields);
+        encode_uint(0, &mut fields);
+        encode_bytes(&Call::Execute { id: 3 }.encode(), &mut fields);
+        for signature in [37, 1, 1] {
+            encode_uint(signature, &mut fields);
+        }
+        let mut raw = Vec::new();
+        encode_list(&fields, &mut raw);
+        let ran = Receipt {
+            height: 8,
+            gas_used: 90_000,
+            ..Receipt::default()
+        };
+        assert!(executes(&ran, &raw, 3, 8));
+        // Another proposal's, a transaction that did not run, one that a
+        // later block ran, and bytes that are no transaction.
+        assert!(!executes(&ran, &raw, 4, 8));
+        let failed = Receipt {
+            gas_used: 0,
+            ..ran.clone()
+        };
+        assert!(!executes(&failed, &raw, 3, 8));
+        assert!(!executes(&ran, &raw, 3, 7));
+        assert!(!executes(&ran, &[], 3, 8));
     }
 }

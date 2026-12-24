@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod catchup;
+mod durable;
 pub mod extension;
 pub mod keystore;
 pub mod mempool;

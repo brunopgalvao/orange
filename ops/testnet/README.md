@@ -58,10 +58,10 @@ Roles: **operators** (one per validator) and one **coordinator**, who may also b
 
    ```sh
    orange genesis verify --genesis genesis.json --kernel kernel.elf --hash 0x<published> \
-       --key-file validator.key [--operator op-b.json ...]
+       --key-file validator.key --operator op-a.json --operator op-b.json ...   # every published card
    ```
 
-   It recomputes the genesis hash under the kernel, checks the operator's own validator is in the set with the DKG key its key derives (a wrong DKG key would leave that validator without a share), checks any cards given, and prints the parameters for a human to read: name, chain id, genesis time, slot, epochs, governance, fees, bootnodes. The genesis hash covers every chain parameter, the name included (spec 20 §3.4); it does not cover `bootnodes`, which are only first addresses to dial: a peer of another chain fails the handshake (spec 09 §3).
+   It recomputes the genesis hash under the kernel, checks the operator's own validator is in the set with the DKG key its key derives (a wrong DKG key would leave that validator without a share), checks that the cards given are in the set and that the set holds nobody else (so give every published card: without them only the number of validators printed shows one that the coordinator added), and prints the parameters for a human to read: name, chain id, genesis time, slot, epochs, governance, fees, bootnodes. The genesis hash covers every chain parameter, the name included (spec 20 §3.4); it does not cover `bootnodes`, which are only first addresses to dial: a peer of another chain fails the handshake (spec 09 §3).
 
 ## 3. What to provision per host
 
@@ -97,6 +97,7 @@ Disk grows with state and with the snapshots a serving node keeps (two epochs' w
     chain.redb                                the chain store (spec 22)
     peers.records                             the persisted peer table (spec 09 §5a.7)
     snapshots/                                snapshots served to joining nodes
+    joining                                   when a `join=sync` host last started without a chain.redb
 ```
 
 `node.env` (rendered from the inventory; every variable is documented at the top of `orange-host`):
@@ -120,7 +121,7 @@ ORANGE_TRUST_FROM=10.0.0.10:8545,10.0.0.11:8545
 
 **Logs.** Under systemd the node logs to journald (`SyslogIdentifier=orange-node`); cap it with `SystemMaxUse=2G` in `/etc/systemd/journald.conf`. In the container, the json-file driver rotates at 5 × 50 MB. `orange-ops logs <host>` and `orange-ops collect-logs <dir>` read either.
 
-**Key backups.** `orange-ops backup-keys <dir>` pulls a tar of each host's key directory (mode 0600) to move offline. Never run one consensus key on two hosts at once: both would vote, which is equivocation, and the chain slashes it (spec 15). A validator restored on a new host from its key alone, without its old `driver.state` and `persist.log`, starts under the signing guard (spec 08 §7b): it replays or syncs the chain signing nothing but timeout votes, and signs again two views after it has seen a quorum of the stake sign in one, past any view its old host can have signed in. That covers a host that is gone, not one that still runs: restore only once the old host is certainly dead, or move the whole data directory with the key.
+**Key backups.** `orange-ops backup-keys <dir>` pulls a tar of each host's key directory (mode 0600) to move offline; a host that fails, or whose key directory is now empty, keeps the backup taken of it before, and the command names it and exits non-zero. Never run one consensus key on two hosts at once: both would vote, which is equivocation, and the chain slashes it (spec 15). A validator restored on a new host from its key alone, without its old `driver.state` and `persist.log`, starts under the signing guard (spec 08 §7b): it replays or syncs the chain signing nothing but timeout votes, and signs again two views after it has seen a quorum of the stake sign in one, past any view its old host can have signed in. That covers a host that is gone, not one that still runs: restore only once the old host is certainly dead, or move the whole data directory with the key.
 
 ## 5. Deploy
 
@@ -154,7 +155,7 @@ orange devnet wait --rpc <all rpcs> --caught-up --no-equivocations
 
 `health` passes when every host's `orange doctor` passes (head advancing, finality close behind, peers, mempool, kernel calls within bounds: spec 11 §7, the same thresholds as `alerts.yml`) and every host has the same hash at the lowest finalized height among them.
 
-**A node joining later** (a new RPC node, a replaced host) starts from a snapshot its peers serve instead of replaying the chain: give it `join=sync` and `trust=<rpc,...>` in the inventory, naming nodes the operator trusts. On its first start, with an empty data directory, `orange-host` asks those nodes for the chain's current key set (`orange snapshot trust-key`, which prints `<id>:<group key>` and fails unless they all report the same one), and the node fetches the snapshot its peers serve, following the chain's key handoffs from that key set to the one that certified the snapshot and verifying each (`--sync-from-peers --trust-key`, spec 22 §7.4 and §7.5), then syncs the blocks after it. Once it holds a chain it starts normally. A key that rotates between asking and fetching is followed; a key set older than the chain's unbonding period reaches no snapshot (its horizon, spec 22 §7.5), so the node stops and says so, and systemd starts it again, which asks again.
+**A node joining later** (a new RPC node, a replaced host) starts from a snapshot its peers serve instead of replaying the chain: give it `join=sync` and `trust=<rpc,...>` in the inventory, naming nodes the operator trusts. On its first start, with an empty data directory, `orange-host` asks those nodes for the chain's current key set (`orange snapshot trust-key`, which prints `<id>:<group key>` and fails unless they all report the same one), and the node fetches the snapshot its peers serve, following the chain's key handoffs from that key set to the one that certified the snapshot and verifying each (`--sync-from-peers --trust-key`, spec 22 §7.4 and §7.5), then syncs the blocks after it. Once it holds a chain it starts normally; a first start that failed or was interrupted, whatever files it left, is followed by one that asks again, and so does a host whose `chain.redb` was lost or deleted: keep its `driver.state` and `persist.log`, which hold what a validator has signed. A key that rotates between asking and fetching is followed; a key set older than the chain's unbonding period reaches no snapshot (its horizon, spec 22 §7.5), so the node stops and says so, and systemd starts it again, which asks again.
 
 **Rolling restart and binary upgrades.**
 
@@ -164,7 +165,7 @@ orange devnet wait --rpc <all rpcs> --caught-up --no-equivocations
 ./orange-ops --inventory inv rollback                                # previous binary everywhere, then roll
 ```
 
-Each host is restarted and must be healthy and finalized as far as the others were before the next one goes. A restarted validator resumes the view it left from its driver state and never votes twice in it (spec 08 §7). Operators coordinate so that no more than one validator of the network restarts at a time: below a quorum of stake the chain stops finalizing until they return.
+Before each restart the command says how many equivocations that node had counted (`equivocations counted: 0`): the count is the process's own (spec 08 §9), so the restart resets it, and `orange devnet wait --no-equivocations` afterwards only speaks of what came after. Each host is restarted and must be healthy and finalized as far as the others were before the next one goes. A restarted validator resumes the view it left from its driver state and never votes twice in it (spec 08 §7). Operators coordinate so that no more than one validator of the network restarts at a time: below a quorum of stake the chain stops finalizing until they return.
 
 ## 7. Kernel upgrades and governance
 
@@ -230,7 +231,7 @@ What it means for a testnet at the template's 1 s slots, four validators:
 
 **A key compromise or a lost host.** Stop the node holding the key if it still runs (`orange-ops --hosts <host> stop`, or cut the host off). The key's stake is at risk of being slashed if anyone signs twice with it, so never start a second copy while the first may still run. Unbond the validator (`unbond` at the staking address, spec 15) and, for a new key, register a new validator with a new card; under the key track the coordinator can also act through governance. A compromised observer node key only lets someone impersonate that observer: generate a new one and restart.
 
-**A bad binary.** `orange-ops rollback` puts the previous binary back everywhere with a rolling restart.
+**A bad binary.** `orange-ops rollback` puts the previous binary back everywhere with a rolling restart. If it stops at a host, run it again: the hosts already rolled back stay on the previous binary. Each host goes back to the one before its own last installed, so after an `upgrade-binary` that stopped while installing, name with `--hosts` the hosts it reached: the others would go back a release further. `upgrade-binary` goes forward again.
 
 ## 10. What the owner decides
 
