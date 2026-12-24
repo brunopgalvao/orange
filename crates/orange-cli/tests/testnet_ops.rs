@@ -15,6 +15,9 @@ const ORANGE_OPS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ops/testnet
 /// The genesis hash the stand-in binary computes for any genesis.
 const HASH: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
 
+/// The status `orange-host run` exits with when `check-config` fails.
+const CONFIG_ERROR: i32 = 78;
+
 /// A stand-in for `orange`: a node that waits for a signal (a minute at
 /// most, should a test fail to send one), and one answer per command.
 fn stand_in(version: &str) -> String {
@@ -102,6 +105,25 @@ impl Hosts {
         said(&mut command)
     }
 
+    /// `orange-host run` on `host`, as systemd and the container start it:
+    /// its exit status, and what it said.
+    fn run(&self, host: &str) -> (Option<i32>, String) {
+        let root = self.host(host);
+        let out = Command::new("bash")
+            .arg(root.join("opt/orange/bin/orange-host"))
+            .arg("run")
+            .env("ORANGE_ROOT", &root)
+            .env("ORANGE_SERVICE", "process")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&text).into_owned(),
+        )
+    }
+
     /// The binary `orange` names on `host`, by what it holds.
     fn runs(&self, host: &str, version: &str) -> bool {
         std::fs::read_to_string(self.host(host).join("opt/orange/bin/orange")).unwrap()
@@ -177,7 +199,8 @@ fn a_host_that_lost_its_chain_store_syncs_again() {
     std::fs::write(
         hosts.host("late").join("opt/orange/bin/orange"),
         format!(
-            "#!/bin/sh\n[ \"$1\" = node ] || {{ echo 1:0xaa; exit 0; }}\necho \"$@\"\n: >'{}'\nexit 1\n",
+            "#!/bin/sh\n[ \"$1\" != genesis ] || {{ echo {HASH}; exit 0; }}\n\
+             [ \"$1\" = node ] || {{ echo 1:0xaa; exit 0; }}\necho \"$@\"\n: >'{}'\nexit 1\n",
             data.join("chain.redb").display()
         ),
     )
@@ -364,6 +387,47 @@ fn a_genesis_without_a_published_hash_is_refused() {
     assert!(!ok && text.contains("ORANGE_GENESIS_HASH"), "{text}");
     hosts.publish(&format!("{HASH}\n"));
     assert!(hosts.configure().0);
+}
+
+/// Every way to start a node checks its configuration first: `run`, which
+/// systemd and the container start and which says by its status that
+/// starting again is no use, and `start`, which says it to the operator.
+#[test]
+fn no_start_skips_the_configuration_check() {
+    let hosts = Hosts::new("start-check", "a rpc local 127.0.0.1:1 127.0.0.1:2\n");
+    let etc = hosts.host("a").join("etc/orange");
+    let env = std::fs::read_to_string(etc.join("node.env")).unwrap();
+    let other = env.replace(HASH, &HASH.replace("0x1", "0x2"));
+    for (text, message) in [
+        (Some(other.as_str()), "is not the published"),
+        (Some("ORANGE_ROLE=miner\n"), "ORANGE_ROLE must be"),
+        (Some("no-such-command-here\n"), "no-such-command-here"),
+        (None, "node.env: missing"),
+    ] {
+        std::fs::remove_file(etc.join("node.env")).unwrap();
+        if let Some(text) = text {
+            std::fs::write(etc.join("node.env"), text).unwrap();
+        }
+        let (status, said) = hosts.run("a");
+        assert_eq!(status, Some(CONFIG_ERROR), "{said}");
+        assert!(said.contains(message), "{said}");
+        let (ok, said) = hosts.on("a", &["start"]);
+        assert!(!ok && said.contains(message), "{said}");
+        assert!(!said.contains("started"), "{said}");
+        assert!(!hosts.host("a").join("run/orange/node.pid").exists());
+        std::fs::write(etc.join("node.env"), &env).unwrap();
+    }
+    // A node's own failure keeps its status, and so does a check that was
+    // killed: starting again may mend either.
+    let binary = hosts.host("a").join("opt/orange/bin/orange");
+    for (script, expected) in [
+        (format!("[ \"$1\" != node ] || exit 2\necho {HASH}\n"), 2),
+        ("kill -KILL $$\n".to_owned(), 137),
+    ] {
+        std::fs::write(&binary, format!("#!/bin/sh\n{script}")).unwrap();
+        let (status, said) = hosts.run("a");
+        assert_eq!(status, Some(expected), "{said}");
+    }
 }
 
 /// A node's JSON-RPC address: `metrics` at `/metrics`, block 5 to any call.
