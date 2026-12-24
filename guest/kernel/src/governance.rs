@@ -216,18 +216,24 @@ fn voters(id: u64) -> Vec<Hash> {
         .unwrap_or_default()
 }
 
-fn gwei(wei: u128) -> u64 {
-    u64::try_from(wei / GWEI).unwrap_or(u64::MAX)
+/// Whole gwei, not capped at `2^64 − 1` as a weight in the validator set
+/// is: 18.4 billion coins of 18 decimals reach that, and a tally counts all
+/// of them.
+fn gwei(wei: u128) -> u128 {
+    wei / GWEI
 }
 
 /// The members of the current validator set whose stake counts in a tally,
 /// with their weights now (spec 13 §9.3): with staking, each member whose
 /// record is there and not jailed, weighing its own and its delegators'
 /// bonded stake in gwei; without, every member at its weight in the set.
-fn members() -> Vec<(Hash, u64)> {
+fn members() -> Vec<(Hash, u128)> {
     let set = validators();
     if !crate::staking::enabled() {
-        return set;
+        return set
+            .into_iter()
+            .map(|(id, weight)| (id, u128::from(weight)))
+            .collect();
     }
     set.into_iter()
         .filter_map(|(id, _)| {
@@ -238,7 +244,7 @@ fn members() -> Vec<(Hash, u64)> {
 }
 
 /// Positions of `members` by validator id.
-fn positions(members: &[(Hash, u64)]) -> BTreeMap<Hash, usize> {
+fn positions(members: &[(Hash, u128)]) -> BTreeMap<Hash, usize> {
     members
         .iter()
         .enumerate()
@@ -248,7 +254,7 @@ fn positions(members: &[(Hash, u64)]) -> BTreeMap<Hash, usize> {
 
 /// `delegator`'s bonded stake, in gwei, behind each member that counts, by
 /// the member's position.
-fn behind(delegator: &Address, at: &BTreeMap<Hash, usize>) -> Vec<(usize, u64)> {
+fn behind(delegator: &Address, at: &BTreeMap<Hash, usize>) -> Vec<(usize, u128)> {
     crate::staking::delegated_to(delegator)
         .into_iter()
         .filter_map(|v| {
@@ -278,7 +284,7 @@ fn ballots(id: u64) -> Vec<(Address, bool)> {
 
 /// A live tally of `id` with what went into it.
 struct Count {
-    members: Vec<(Hash, u64)>,
+    members: Vec<(Hash, u128)>,
     votes: Vec<Option<bool>>,
     ballots: Vec<(Address, bool)>,
     tally: gov::Tally,
@@ -323,7 +329,7 @@ fn moved(id: u64, validator: &Hash) -> Moved {
 
 /// Replaces `old` gwei with `new` in the sums of proposal `id` behind
 /// `validator` on the side `support` names.
-fn shift(id: u64, validator: &Hash, support: bool, old: u64, new: u64) {
+fn shift(id: u64, validator: &Hash, support: bool, old: u128, new: u128) {
     let mut m = moved(id, validator);
     m.shift(support, old, new);
     let key = gov::keys::moved(id, validator);
@@ -353,7 +359,7 @@ pub fn delegation_changed(validator: &Hash, delegator: &Address, old: u128, new:
 /// The tally of `id` from its running sums (spec 13 §9.3): one vote and one
 /// sum per member of `members`, whatever the number of delegators' votes.
 /// Equal to [`count`]'s from scratch.
-fn tally_with(id: u64, members: &[(Hash, u64)]) -> (u64, u64, u64) {
+fn tally_with(id: u64, members: &[(Hash, u128)]) -> (u128, u128, u128) {
     let staking = crate::staking::enabled();
     let list: Vec<(Member, Moved)> = members
         .iter()
@@ -468,7 +474,7 @@ fn record_execution(id: u64, height: u64, system: bool) {
 /// Records the tally of a proposal whose voting ended: passed, it waits for
 /// its timelock; otherwise it is pruned, its deposit returned only if the
 /// vote reached quorum.
-fn close_voting(mut p: Proposal, members: &[(Hash, u64)]) {
+fn close_voting(mut p: Proposal, members: &[(Hash, u128)]) {
     let (yes, no, total) = tally_with(p.id, members);
     let rules = rules();
     if !p.fast_track && gov::passes(yes, no, total, rules.quorum_bps) {
@@ -1193,7 +1199,8 @@ fn apply_call(call: Call, s: &Signed, block: BlockFields, called: &mut u64) -> O
                     state::set(&gov::keys::ballot_at(id, at), &entry);
                     behind(&s.from, &positions(&members()))
                         .iter()
-                        .fold(0u64, |sum, (_, w)| sum.saturating_add(*w))
+                        .map(|(_, w)| w)
+                        .sum()
                 }
             };
             if p.fast_track {
@@ -1263,7 +1270,7 @@ pub fn end_block(height: u64, block: BlockFields) -> Vec<Log> {
     sweep();
     let mut logs = Vec::new();
     // The members that count, read once for every tally of the block.
-    let mut counted: Option<Vec<(Hash, u64)>> = None;
+    let mut counted: Option<Vec<(Hash, u128)>> = None;
     // Proposals whose voting ends here are tallied, and fast-track ones that
     // took a vote in this block; passed ones left unexecuted through their
     // window expire (spec 13 §9.3).

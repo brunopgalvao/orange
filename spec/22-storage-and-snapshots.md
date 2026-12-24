@@ -21,7 +21,7 @@ The chain store holds, for one chain:
 
 A *version* is a sealed block height: the genesis state is version 0, and each executed block seals its height. The *span* of version `v` is everything written since version `v − 1` was sealed: the block's execution, the finalization and kernel-switch writes before it, and nothing after it. History and tries keep the semantics of spec 20 §5.1: reading as version `v` yields the committed entries as they were when `v` was sealed, and the trie of `v` is the one behind the root of block `v`'s header, which the kernel asked for before its bookkeeping writes (06 §5).
 
-Receipts, transactions and block headers are chain state (`receipt/`, `txraw/`, `block/`, `bnum/`, `bhash/`, spec 20 §3) and live in the flat state like every other key; the store adds nothing for them.
+Receipts, transactions and block headers are chain state (`receipt/`, `txraw/`, `block/`, `bnum/`, `bhash/`, spec 20 §3) and live in the flat state like every other key, one longer than a storage value as its pieces (20 §3.6); the store adds nothing for them.
 
 ## 3. Trie nodes
 

@@ -691,6 +691,35 @@ fn a_fresh_node_imports_a_snapshot_serves_it_and_syncs_forward() {
     assert!(again.executed.is_empty());
 }
 
+/// A transaction longer than one storage value is whole in a snapshot, all
+/// its pieces with it.
+#[test]
+fn a_snapshot_carries_records_longer_than_one_value() {
+    let source = scratch("long-source");
+    let validators = keys(1);
+    let genesis = genesis(&validators, epochs_of_four(), 10);
+    let config = |dir: &Path| NodeConfig {
+        key: Some(validators[0].clone()),
+        now_ms: 1_000,
+        store: StoreConfig::Disk(dir.to_path_buf()),
+        ..NodeConfig::default()
+    };
+    let mut node = Node::open(v1(), &genesis, config(&source)).unwrap();
+    node.start(None).unwrap();
+    let long = alice().tx(0, [9; 20], 0, 1_100_000, &vec![0; 100_000]);
+    include(&mut node, &long);
+    for nonce in 1..10u64 {
+        include(&mut node, &alice().tx(nonce, [9; 20], 1, 21_000, &[]));
+    }
+    let snapshot = node
+        .export_snapshot(None, &source.join("long.snap"))
+        .unwrap();
+    let target = scratch("long-target");
+    let mut fresh = Node::open(v1(), &genesis, config(&target)).unwrap();
+    fresh.import_snapshot(&snapshot).unwrap();
+    assert_eq!(fresh.transaction(&keccak256(&long)).unwrap(), Some(long));
+}
+
 #[test]
 fn a_validator_joins_a_network_from_a_snapshot() {
     let validators = keys(4);

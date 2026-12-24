@@ -415,7 +415,7 @@ fn execute_with(args: &ExecuteArgs, mut traced: Option<&mut Traced>) -> Option<E
         let traces = tracing.is_some();
         let (receipt, trace) = match run_tx(raw, chain_id, block, index, cumulative, tracing) {
             Some(ran) => ran,
-            None if state::receipt(&hash).is_some() => continue,
+            None if state::has_receipt(&hash) => continue,
             None => (failed(height, index, cumulative), None),
         };
         if let Some(t) = traced.as_mut()
@@ -431,7 +431,8 @@ fn execute_with(args: &ExecuteArgs, mut traced: Option<&mut Traced>) -> Option<E
         }
         cumulative = receipt.cumulative_gas_used;
         log_offset += receipt.logs.0.len() as u32;
-        state::put_receipt(&hash, &receipt, raw);
+        state::put_receipt(&hash, &receipt);
+        state::put_transaction(&hash, raw);
         let bloom = header::receipt_bloom(&receipt, state::keccak256);
         header::accrue(&mut logs_bloom, &bloom);
         envelopes.push(header::receipt_envelope(&receipt, &bloom));
@@ -488,7 +489,7 @@ fn execute_with(args: &ExecuteArgs, mut traced: Option<&mut Traced>) -> Option<E
     state::put_block(&header, &block_hash);
     if let Some(receipt) = system {
         let hash = state::keccak256(&orange_abi::chain::system_receipt_preimage(&block_hash));
-        state::set(&[keys::RECEIPT, &hash[..]].concat(), &receipt);
+        state::put_receipt(&hash, &receipt);
     }
     Some(ExecuteResult {
         state_root,
@@ -559,11 +560,13 @@ pub fn finalize(args: &FinalizeArgs) {
 }
 
 fn found<T: Encode>(v: Option<T>) -> QueryResult {
-    match v {
-        Some(v) => QueryResult {
-            status: 0,
-            body: v.to_bytes(),
-        },
+    found_bytes(v.map(|v| v.to_bytes()))
+}
+
+/// [`found`] of a value already encoded.
+fn found_bytes(body: Option<Vec<u8>>) -> QueryResult {
+    match body {
+        Some(body) => QueryResult { status: 0, body },
         None => QueryResult {
             status: 1,
             body: Vec::new(),
@@ -703,7 +706,7 @@ pub fn query(args: &QueryArgs) -> QueryResult {
             Err(_) => bad_params(),
         },
         query::RECEIPT => match Hash::from_bytes(&args.params) {
-            Ok(hash) => found(state::receipt(&hash)),
+            Ok(hash) => found_bytes(state::receipt_bytes(&hash)),
             Err(_) => bad_params(),
         },
         query::TRANSACTION => match Hash::from_bytes(&args.params) {

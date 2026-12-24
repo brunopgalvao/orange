@@ -2246,6 +2246,78 @@ fn any_delegator_votes_and_the_tally_follows_its_stake() {
 }
 
 #[test]
+fn stake_past_two_to_the_64_gwei_is_tallied_whole() {
+    // 2^64 - 1 gwei is 18.4 billion coins of 18 decimals. The validator
+    // holds that many, Dave delegates three times as many and Erin 1.2
+    // times.
+    const MAX: u128 = u64::MAX as u128;
+    let (yes, no, total) = (3 * MAX, MAX / 5 * 6, MAX + 3 * MAX + MAX / 5 * 6);
+    let validators = keys(1);
+    let mut dave = Sender::new(Wallet::new(0x64));
+    let mut erin = Sender::new(Wallet::new(0x65));
+    let mut genesis = staked_with(
+        u64::MAX,
+        single(12),
+        &[dave.address(), erin.address()],
+        true,
+    );
+    let mut params = GenesisParams::from_bytes(&genesis.params).unwrap();
+    for a in &mut params.allocations.0 {
+        if a.address == dave.address() || a.address == erin.address() {
+            a.balance = 4 * MAX * GWEI;
+        }
+    }
+    genesis.params = params.to_bytes();
+    let mut node = start(&genesis);
+    let mut v0 = Sender::new(Wallet::from_key(validators[0].clone()));
+    let validator = v0.address();
+    for (who, gwei) in [(&mut dave, yes), (&mut erin, no)] {
+        let raw = who.tx(
+            STAKING_ADDRESS,
+            gwei * GWEI,
+            200_000,
+            &StakingAction::Delegate { validator }.encode(),
+        );
+        assert_eq!(include(&mut node, &raw).status, 1);
+    }
+    let guardian = Call::SetGuardian {
+        guardian: [0xAB; 20],
+    }
+    .encode();
+    let submitted = include(
+        &mut node,
+        &v0.call(&submit(GOVERNANCE_ADDRESS, &guardian), 0),
+    );
+    // More than two thirds of what votes says yes. The event's uint64 holds
+    // no more than 2^64 - 1.
+    let r = include(&mut node, &dave.call(&vote(1, true), 0));
+    assert_eq!(
+        r.logs.0,
+        vec![gov::voted_log(1, &dave.address(), true, MAX)]
+    );
+    include(&mut node, &erin.call(&vote(1, false), 0));
+    let p = view(&mut node, 1).unwrap();
+    assert_eq!((p.yes, p.no, p.total), (yes, no, total));
+    assert_eq!(
+        p.delegators.0.iter().map(|b| b.weight).collect::<Vec<_>>(),
+        [yes, no]
+    );
+    // Less than a quarter of the stake does not pass a safety action.
+    let reject = Call::Reject { id: 1 }.encode();
+    include(&mut node, &v0.call(&submit(GOVERNANCE_ADDRESS, &reject), 0));
+    include(&mut node, &erin.call(&vote(2, true), 0));
+    let p = view(&mut node, 2).unwrap();
+    assert_eq!((p.yes, p.no, p.total), (no, 0, total));
+    // Voting on proposal 1 ends: passed, the running sums' tally recorded.
+    reach(&mut node, submitted.height + 12);
+    let p = view(&mut node, 1).unwrap().proposal;
+    assert_eq!(
+        (p.status, p.yes, p.no, p.total),
+        (status::PASSED, yes, no, total)
+    );
+}
+
+#[test]
 fn the_key_calls_any_account_at_once() {
     let mut node = start(&staked(rules(mode::KEY), &[], false));
     let mut key = Sender::new(governance());

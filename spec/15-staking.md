@@ -24,9 +24,11 @@ struct StakingParams {
 }
 ```
 
+Whatever `epoch_blocks` is, `kernel_init` traps, so the chain never starts, when `Genesis.validators` lists an id twice: that validator would weigh twice in every quorum, and with staking be registered twice over one record. The `orange` command refuses such a genesis by the id's name, wherever it reads one.
+
 With `epoch_blocks = 0` the genesis validator set is the only set, its weights are the ones `Genesis.validators` gives, transactions to the staking address cannot run, and no threshold key exists. Quorums are still weighed (08 §1).
 
-With `epoch_blocks = L > 0`, `kernel_init` registers every member of `Genesis.validators` as a validator (§3.4) with stake `weight × 10^9` wei, its account the last 20 bytes of its id, and its encryption key the `dkg_key` that `keys` lists for its id (none if absent). It credits the total genesis stake to the staking address's balance, stores the genesis set as the set of epoch 0, and, if `P > 0`, schedules epoch 0's DKG run (§6.1). `kernel_init` traps, so the chain never starts, when `4·P > L`, when the genesis set has more than 256 members, when any `dkg_key` that `keys` lists, for a member of the genesis set or not, is not a valid encryption key (§3.2), or, with `P > 0`, when `K = 0` or `unbonding_epochs ≤ K + HANDOFF_EPOCHS`, `HANDOFF_EPOCHS = 1` (§6.7).
+With `epoch_blocks = L > 0`, `kernel_init` registers every member of `Genesis.validators` as a validator (§3.4) with stake `weight × 10^9` wei, its account the last 20 bytes of its id, and its encryption key the `dkg_key` that `keys` lists for its id (none if absent). It credits the total genesis stake to the staking address's balance, stores the genesis set as the set of epoch 0, and, if `P > 0`, schedules epoch 0's DKG run (§6.1). `kernel_init` traps, so the chain never starts, when `4·P > L`, when the genesis set has more than 256 members, when any `dkg_key` that `keys` lists, for a member of the genesis set or not, is not a valid encryption key (§3.2), when `keys` lists an id twice, or, with `P > 0`, when `K = 0` or `unbonding_epochs ≤ K + HANDOFF_EPOCHS`, `HANDOFF_EPOCHS = 1` (§6.7).
 
 ## 3. The staking address
 
@@ -347,7 +349,7 @@ All of it is committed (10 §2).
 
 ### 7.1 Records longer than one value
 
-A storage value holds at most 65 536 bytes (05 §4.2), and the host stores nothing of a longer one. The DKG messages and the `KeySetRecord`s can be longer, so they are stored in *pieces*: the first 65 536 bytes under the record's key, and each further piece, all of 65 536 bytes but the last, under the record's key ‖ its index (big-endian u32, from 1). A reader takes the value under the record's key and, for as long as the last piece it read is exactly 65 536 bytes long and the next index has a value, appends that. A record of at most 65 536 bytes is therefore one value under its own key, exactly as kernels before pieces stored it: a kernel upgrade changes no record, and every record written before it reads as it did. These records are written once and never changed, so no piece of an earlier value is ever left behind a shorter one.
+A storage value holds at most 65 536 bytes (05 §4.2), and the host stores nothing of a longer one. The DKG messages, the `KeySetRecord`s, the threshold evidence and, of the records of other documents, the blocks of the block log (22 §5), the receipts and the raw transactions (20 §3.6) can be longer, so they are stored in *pieces*: the first 65 536 bytes under the record's key, and each further piece, all of 65 536 bytes but the last, under the record's key ‖ its index (big-endian u32, from 1). A reader takes the value under the record's key and, for as long as the last piece it read is exactly 65 536 bytes long and the next index has a value, appends that. A record of at most 65 536 bytes is therefore one value under its own key, exactly as kernels before pieces stored it: a kernel upgrade changes no record, and every record written before it reads as it did. No shorter value ever replaces one of these records, so no piece of an earlier value is left behind a later one: they are written once, but for the failed receipt of a transaction that runs in a later block (20 §3.2), which has no logs and is one short value.
 
 Whoever reads such a record from chain state directly, as the bridge relayer reads a `KeySetRecord` (spec 17) and a restarting host a logged proposal (22 §5), follows its pieces (`orange_abi::pieces::read`); a `dkg/msg/` or `dkg/keyset/` prefix scan sees pieces as entries of their own.
 
@@ -357,7 +359,7 @@ Whoever reads such a record from chain state directly, as the bridge relayer rea
 - `staking_set` takes a `u64` epoch and returns that epoch's `ValidatorSet`, status 1 if it is not decided yet, status 2 for malformed parameters.
 - `staking_delegations` takes an address and returns `vec<DelegationEntry { validator: [32], delegation: Delegation }>`, the account's delegations in the order it first made them; status 2 for malformed parameters.
 - `handoff` takes a `u64` key set id and returns the `Handoff` out of it, status 1 if none is recorded, status 2 for malformed parameters.
-- `threshold_evidence` takes a `u64` first index and returns `vec<ThresholdEvidence>`, the records from that index on, at most 64; status 2 for malformed parameters.
+- `threshold_evidence` takes a `u64` first index and returns `vec<ThresholdEvidence>`, the records from that index on, at most 64 and none after the one that takes them past 1 048 576 bytes (one record can be as long as a proposal, §5.1); a reader goes on from the index after the last it got; status 2 for malformed parameters.
 
 ## 9. Limits of this version
 
