@@ -230,7 +230,7 @@ What it means for a testnet at the template's 1 s slots, four validators:
 
 **A key compromise or a lost host.** Stop the node holding the key if it still runs (`orange-ops --hosts <host> stop`, or cut the host off). The key's stake is at risk of being slashed if anyone signs twice with it, so never start a second copy while the first may still run. Unbond the validator (`unbond` at the staking address, spec 15) and, for a new key, register a new validator with a new card; under the key track the coordinator can also act through governance. A compromised observer node key only lets someone impersonate that observer: generate a new one and restart.
 
-**A bad binary.** `orange-ops rollback` puts the previous binary back everywhere with a rolling restart.
+**A bad binary.** `orange-ops rollback` puts the previous binary back everywhere with a rolling restart. If it stops at a host, run it again: the hosts already rolled back stay on the previous binary. `upgrade-binary` goes forward again.
 
 ## 10. What the owner decides
 

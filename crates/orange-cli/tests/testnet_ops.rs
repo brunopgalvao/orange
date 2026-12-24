@@ -139,3 +139,32 @@ fn a_late_joiner_syncs_until_its_state_is_loaded() {
     std::fs::write(data.join("driver.state"), "x").unwrap();
     assert!(!args(), "a node that holds a chain asks for a snapshot");
 }
+
+/// A rollback that stopped at one host is run again: the hosts it reached
+/// stay on the binary they went back to.
+#[test]
+fn a_rollback_run_again_changes_nothing() {
+    let hosts = Hosts::new(
+        "rollback",
+        "a rpc local 127.0.0.1:1 127.0.0.1:2\nb rpc local 127.0.0.1:3 127.0.0.1:4\n",
+    );
+    hosts.install("v2");
+    assert!(hosts.runs("a", "v2") && hosts.runs("b", "v2"));
+    // Host b does not answer.
+    let script = hosts.host("b").join("opt/orange/bin/orange-host");
+    let away = hosts.path("away");
+    std::fs::rename(&script, &away).unwrap();
+    for _ in 0..2 {
+        assert!(!hosts.ops(&["rollback"]).0);
+        assert!(hosts.runs("a", "v1"), "the bad binary is back");
+    }
+    std::fs::rename(&away, &script).unwrap();
+    for _ in 0..2 {
+        let (ok, said) = hosts.on("b", &["rollback"]);
+        assert!(ok && hosts.runs("b", "v1"), "{said}");
+    }
+    // The next release goes on top, and rolls back to the same binary.
+    hosts.install("v3");
+    assert!(hosts.runs("a", "v3"));
+    assert!(hosts.on("a", &["rollback"]).0 && hosts.runs("a", "v1"));
+}

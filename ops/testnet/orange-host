@@ -19,7 +19,9 @@
 #   finalized               "<height> <hash>" of the latest finalized block
 #   block-hash <height>     the hash of a block
 #   install-binary <file>   install a new `orange` beside the old, switch to it
-#   rollback                switch back to the binary before
+#   rollback                switch to the binary before the last installed;
+#                           again, it changes nothing (install-binary goes
+#                           forward)
 #   trust-key <rpc,...>     the group key those nodes agree on
 #   logs [lines]            the node's recent log
 #   backup-keys             a tar of the key directory on stdout
@@ -320,9 +322,10 @@ case "$command" in
     rollback)
         [ -L "$OPT/bin/orange.previous" ] || die "no previous binary"
         prev=$(readlink "$OPT/bin/orange.previous")
-        cur=$(readlink "$OPT/bin/orange")
+        # orange.previous stays: rolled back again, as when orange-ops stopped
+        # at another host and is run again, this host stays where it is.
+        # install-binary is the way forward.
         ln -sfn "$prev" "$OPT/bin/orange"
-        ln -sfn "$cur" "$OPT/bin/orange.previous"
         echo "back to $prev (restart the node)"
         exit 0
         ;;
