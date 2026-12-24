@@ -70,6 +70,12 @@ pub const READ_BYTES: usize = 1 << 20;
 /// costs an opening and a step of its own however short it is.
 pub const READ_FRAMES: usize = 256;
 
+/// Most connections accepted in one poll (spec 09 §5b); the rest wait in the
+/// operating system's queue for the next. Accepting until none waited let a
+/// flood of connections hold the thread that also drives consensus for as
+/// long as it lasted, however few of them were kept.
+pub const MAX_ACCEPTS: usize = 64;
+
 /// Bytes queued for a connection at or above which none of its frames are
 /// read (spec 09 §5b): a peer that does not take what it asked for is not
 /// served more.
@@ -1043,8 +1049,12 @@ impl Transport {
         self.conns.iter().filter_map(|c| c.peer).collect()
     }
 
+    /// Takes up to [`MAX_ACCEPTS`] of the connections that wait.
     fn accept(&mut self, now_ms: u64) {
-        while let Ok((stream, remote)) = self.listener.accept() {
+        for _ in 0..MAX_ACCEPTS {
+            let Ok((stream, remote)) = self.listener.accept() else {
+                break;
+            };
             // A connection beyond the limits is closed as it is dropped.
             if self.admits(&remote) {
                 let mut conn = self.open(stream, now_ms);

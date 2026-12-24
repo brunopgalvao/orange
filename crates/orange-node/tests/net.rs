@@ -18,7 +18,7 @@ use orange_abi::types::Genesis;
 use orange_abi::{Decode, Encode};
 use orange_host::hash::keccak256;
 use orange_node::net::{
-    AUTH_LEN, Frame, HELLO_LEN, IDLE_MS, Limits, MAX_FRAME, MAX_SERVING, READ_FRAMES, SERVE_MS,
+    AUTH_LEN, Frame, HELLO_LEN, IDLE_MS, Limits, MAX_ACCEPTS, MAX_FRAME, MAX_SERVING, READ_FRAMES, SERVE_MS,
     Transport, frame_bytes, fresh_key, hello_digest, take_frames,
 };
 use orange_node::peers::recover_id;
@@ -1739,4 +1739,26 @@ fn a_request_the_driver_leaves_unanswered_is_answered_with_nothing() {
     let early: Vec<u64> = (1..=MAX_SERVING as u64).collect();
     assert_eq!(answered(&got), early);
     assert_eq!(transport.connected().len(), 1);
+}
+
+/// One poll accepts at most [`MAX_ACCEPTS`] connections and leaves the rest
+/// to the next (spec 09 §5b): a flood of connections cannot hold the thread
+/// that drives consensus in the accept loop.
+#[test]
+fn a_poll_accepts_a_bounded_number_of_connections() {
+    let (mut node, chain) = one_node();
+    let mut transport =
+        Transport::bind("127.0.0.1:0", peer_key(1), CHAIN_ID, chain.genesis, vec![]).unwrap();
+    transport.set_limits(Limits {
+        max_peers: 1_000,
+        ..Limits::default()
+    });
+    let addr = transport.local_addr().unwrap();
+    let waiting: Vec<TcpStream> = (0..MAX_ACCEPTS + 6)
+        .map(|_| TcpStream::connect(addr).unwrap())
+        .collect();
+    transport.poll(&mut node, 0).unwrap();
+    assert_eq!(transport.backlog().len(), MAX_ACCEPTS);
+    transport.poll(&mut node, 0).unwrap();
+    assert_eq!(transport.backlog().len(), waiting.len());
 }
