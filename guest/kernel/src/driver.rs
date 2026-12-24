@@ -1644,7 +1644,10 @@ impl Ctx {
     /// Takes the heights `from` to `to` from the block log into the tables
     /// (spec 22 §5): chain state holds them executed, so they were
     /// finalized, whatever the tables remember. The last one becomes the
-    /// tip when the tip is behind it.
+    /// tip when the tip is behind it. Its certificate can name a descendant,
+    /// when one certificate finalized both and the host stopped between
+    /// them, so the tip is taken from the block itself; its view is then
+    /// below the certificate's, which can still make the descendant the tip.
     fn recover_log(&mut self, from: u64, to: u64) {
         for height in from..=to {
             let h = height.to_le_bytes();
@@ -1666,8 +1669,12 @@ impl Ctx {
                 && let Ok(p) = Proposal::from_bytes(&bytes)
                 && let Some(certificate) = certificate
             {
-                self.set_tip(&certificate, &p);
+                persist::set(TIP_KEY, &certificate);
                 persist::set(ENTRY_KEY, &certificate);
+                self.s.tip_view = self.s.tip_view.max(p.view);
+                self.s.tip_height = p.height;
+                self.s.tip_hash = hash;
+                self.s.tip_timestamp_ms = p.timestamp_ms;
                 // Views only increase: a node behind the certificate's view
                 // enters the one after it, as the certificate would have moved
                 // it (§5a); a tip from a higher view would otherwise never move.

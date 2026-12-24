@@ -2406,3 +2406,83 @@ fn sync_answers_are_cut_back_to_fit_a_frame() {
     assert_eq!(heights, (15..=30).collect::<Vec<_>>());
     assert!(certified);
 }
+
+/// A node that dies part way through executing a batch finalized under one
+/// certificate comes back at the last block it executed, with that block as
+/// its tip, not the certificate's head under that block's height (spec 08
+/// §7, spec 22 §5). Before, it proposed on a parent at the wrong height and
+/// refused every honest proposal, and the head's own certificate did not
+/// move it.
+#[test]
+fn a_restart_inside_a_batch_takes_the_executed_block_as_the_tip() {
+    use orange_host::Storage;
+    use orange_node::StoreConfig;
+    let dir = orange_scratch::Scratch::new("node-consensus", "inside-batch");
+    let keys = keys(4);
+    let genesis = genesis(&keys, address(&keys[0]));
+    let config = orange_node::NodeConfig {
+        store: StoreConfig::Disk(dir.to_path_buf()),
+        ..at(10_000)
+    };
+    let mut node = Node::open(kernel_module(), &genesis, config.clone()).unwrap();
+    node.start(None).unwrap();
+    finalize_big(&mut node, &keys, 1..=2, 80, false);
+    // The driver's data as the crash leaves it, before the batch.
+    let (persisted, resumed) = (node.persisted(), node.persisted_driver_state.clone());
+    finalize_big(&mut node, &keys, 3..=3, 80, false);
+    let third = node.simplex_state().unwrap();
+    assert_eq!(third.tip_height, 3);
+    drop(node);
+    // The batch is blocks 3 and 4 under block 4's certificate, which is what
+    // the block log holds for block 3; block 4 was not executed.
+    let head = Proposal {
+        view: third.view,
+        height: 4,
+        parent: third.tip_hash,
+        timestamp_ms: third.tip_timestamp_ms + 1,
+        ..Proposal::default()
+    };
+    let hash = keccak256(&head.to_bytes());
+    let certificate = Certificate {
+        kind: KIND_FINALIZE,
+        view: head.view,
+        hash,
+        votes: Seq((0..3u32)
+            .map(|validator| SignedVote {
+                validator,
+                signature: signed(&keys[validator as usize], KIND_FINALIZE, head.view, hash)
+                    .signature,
+            })
+            .collect()),
+    };
+    let mut store = orange_store::DiskStore::open(&dir).unwrap();
+    let log = [b"local/log/cert/".as_slice(), &3u64.to_le_bytes()].concat();
+    assert!(store.get(&log).is_some());
+    store.set(&log, &certificate.to_bytes());
+    store.flush().unwrap();
+    drop(store);
+    let config = orange_node::NodeConfig {
+        persisted,
+        ..config
+    };
+    let mut node = Node::open(kernel_module(), &genesis, config).unwrap();
+    node.start(resumed).unwrap();
+    let state = node.simplex_state().unwrap();
+    assert_eq!((state.finalized_height, state.tip_height), (3, 3));
+    assert_eq!(
+        (state.tip_hash, state.tip_timestamp_ms),
+        (third.tip_hash, third.tip_timestamp_ms)
+    );
+    assert_eq!(state.view, head.view + 1);
+    // The head's certificate, from a peer, makes the head the tip and final.
+    let message = ConsensusMessage::Certificate {
+        certificate,
+        proposal: Some(head),
+    };
+    node.deliver(validator_id(&keys[1]), TOPIC, message.to_bytes())
+        .unwrap();
+    let state = node.simplex_state().unwrap();
+    assert_eq!((state.tip_height, state.tip_hash), (4, hash));
+    assert_eq!(node.finalized_height().unwrap(), 4);
+    finalize_big(&mut node, &keys, 5..=5, 80, false);
+}
