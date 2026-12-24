@@ -209,3 +209,32 @@ fn a_failed_key_backup_keeps_the_earlier_one() {
     assert_eq!(tar("a"), kept);
     assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2, "litter left");
 }
+
+/// A pid file that outlived its node, as after a crash or a reboot, may
+/// name a process that has nothing to do with it.
+#[test]
+fn a_stale_pid_file_names_no_node() {
+    let hosts = Hosts::new("pid", "a rpc local 127.0.0.1:1 127.0.0.1:2\n");
+    let run = hosts.host("a").join("run/orange");
+    std::fs::create_dir_all(&run).unwrap();
+    let mut other = Command::new("sleep").arg("60").spawn().unwrap();
+    let stale = || std::fs::write(run.join("node.pid"), other.id().to_string()).unwrap();
+    stale();
+    let stopped = hosts.on("a", &["stop"]);
+    stale();
+    let started = hosts.on("a", &["start"]);
+    let status = hosts.on("a", &["status"]).1;
+    let again = hosts.on("a", &["start"]);
+    let ended = hosts.on("a", &["stop"]);
+    let left = hosts.on("a", &["status"]).1;
+    let alive = other.try_wait().unwrap().is_none();
+    let _ = other.kill();
+    other.wait().unwrap();
+    assert!(alive, "stop ended a process that is not the node");
+    assert!(stopped.0 && ended.0, "{stopped:?} {ended:?}");
+    assert_eq!(started, (true, "a: started\n".to_owned()));
+    assert!(status.starts_with("a: running"), "{status}");
+    assert_eq!(again, (true, "a: already running\n".to_owned()));
+    assert!(left.starts_with("a: stopped"), "{left}");
+    assert!(!run.join("node.pid").exists());
+}

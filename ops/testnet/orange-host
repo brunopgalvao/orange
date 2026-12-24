@@ -68,6 +68,8 @@
 set -euo pipefail
 
 ROOT=${ORANGE_ROOT:-}
+# One spelling of it, since a running node is known by its --data-dir.
+[ ! -d "$ROOT" ] || ROOT=$(cd "$ROOT" >/dev/null && pwd -P)
 ETC=$ROOT/etc/orange
 DATA=$ROOT/var/lib/orange
 OPT=$ROOT/opt/orange
@@ -169,10 +171,22 @@ node_args() {
     done
 }
 
+# Whether process $1 is this host's node, by its command line: `orange node`
+# over this data directory, or the `run` that execs it.
+is_node() {
+    case "$(ps -ww -o command= -p "$1" 2>/dev/null) " in
+        *" node "*" --data-dir $DATA "* | *" run --data-dir $DATA "*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# The node's pid in process mode. The pid file outlives a crash and a
+# reboot, after which its number may be any other process's.
 pid_of() {
     local pid
     pid=$(cat "$RUNDIR/node.pid" 2>/dev/null) || return 1
     kill -0 "$pid" 2>/dev/null || return 1
+    is_node "$pid" || return 1
     echo "$pid"
 }
 
@@ -195,7 +209,10 @@ wait_gone() {
 graceful_stop() {
     # The process, in process mode; systemd's MAINPID for ExecStop.
     local pid=${MAINPID:-}
-    [ -n "$pid" ] || pid=$(pid_of) || return 0
+    [ -n "$pid" ] || pid=$(pid_of) || {
+        rm -f "$RUNDIR/node.pid"
+        return 0
+    }
     if rpc orange_stop | grep -q '"result":true'; then
         local deadline=$((SECONDS + 60))
         while kill -0 "$pid" 2>/dev/null; do
@@ -231,8 +248,16 @@ start() {
         if [ -f "$log" ] && [ "$(wc -c <"$log")" -gt 104857600 ]; then
             mv "$log" "$log.1"
         fi
-        nohup "$0" run >>"$log" 2>&1 </dev/null &
-        echo $! >"$RUNDIR/node.pid"
+        # `run` takes no argument: this one names the host in its command line.
+        nohup "$0" run --data-dir "$DATA" >>"$log" 2>&1 </dev/null &
+        local pid=$! tries=0
+        echo "$pid" >"$RUNDIR/node.pid"
+        # Until the child is past its exec, its command line is this one's and
+        # another orange-host would not take it for the node.
+        while [ "$tries" -lt 50 ] && kill -0 "$pid" 2>/dev/null && ! is_node "$pid"; do
+            tries=$((tries + 1))
+            sleep 0.1
+        done
     fi
     echo "$ORANGE_NAME: started"
 }
