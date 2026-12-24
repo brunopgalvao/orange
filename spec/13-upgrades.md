@@ -272,10 +272,10 @@ Under the stake track, `submit(target, data)` or `submitCall(target, value, gas,
 ```
 struct Proposal { id: u64, proposer: [20], deposit: u128, target: [20], data: bytes, submitted_at: u64,
                   voting_end: u64, executable_at: u64, expires_at: u64, fast_track: bool, status: u8,
-                  yes: u64, no: u64, total: u64, value: u128, gas: u64 }
+                  yes: u128, no: u128, total: u128, value: u128, gas: u64 }
 ```
 
-`value` and `gas` are a governed call's, zero for an action; a proposal carries a governed call exactly when its `target` is not a system address. A record a kernel before ADR 0042 stored ends after `total` and reads as an action.
+`value` and `gas` are a governed call's, zero for an action; a proposal carries a governed call exactly when its `target` is not a system address. Records earlier kernels stored stay readable, told apart by what follows `status`: 24 bytes are `yes`, `no` and `total` as `u64`s, from a kernel before ADR 0042, and read as an action; 48 bytes are the same with `value` and `gas` after them, from a kernel before 2026-12-24; the record above has 72.
 
 `voting_end = B + voting_blocks`; on the normal track `executable_at = voting_end + timelock_blocks + 1` and `expires_at = executable_at + voting_blocks − 1`, on the fast track `executable_at = 0` and `expires_at = voting_end`; `status` 0 is *voting*, 1 *passed*; `deposit` is the value the transaction carried (zero for a validator). It emits `ProposalSubmitted(id, proposer, target, data, votingEnd)`.
 
@@ -285,14 +285,16 @@ Before 2026-11-06 the sixteen slots were shared by every track and every propose
 
 A `submit` whose action runs staged code, `propose` or `install`, opens the proposal only if that code is there: the chunks of the proposer's own upload of its code hash (§3) hash to it, or, for an install, the module is already in state under its hash. The validator that staged the code is the one that proposes it; another that wants the same code proposed stages a copy of its own. Otherwise the submission reverts (§9.5). The code hash an open proposal names is frozen until the proposal leaves state (§3), so validators vote on the code that will run, and what passes is what executes.
 
-**Voting.** In any block up to and including `voting_end`, while the proposal is voting, `vote(id, support)` records a vote: a validator's account (§2.2) votes as its validator, and any other account that has bonded stake behind a member that counts (below), however little, votes as a *delegator*. Voting again replaces the vote. Nothing bounds how many delegators vote on a proposal: a tally reads running sums, not the votes (below). The vote emits `Voted(id, voter, support, weight)` with the voter's weight at that moment: a validator's member weight, a delegator's stake behind members that count.
+**Voting.** In any block up to and including `voting_end`, while the proposal is voting, `vote(id, support)` records a vote: a validator's account (§2.2) votes as its validator, and any other account that has bonded stake behind a member that counts (below), however little, votes as a *delegator*. Voting again replaces the vote. Nothing bounds how many delegators vote on a proposal: a tally reads running sums, not the votes (below). The vote emits `Voted(id, voter, support, weight)` with the voter's weight at that moment: a validator's member weight, a delegator's stake behind members that count, at most `2^64 − 1`, the most the event's `uint64` holds, whatever the tally counts.
 
 **Weights.** Stake is weighed at the tally, not at the vote, from the staking records of that moment (15 §7), in gwei, each amount rounded down (`⌊wei / 10^9⌋`):
 
-- The *members that count* are the members of the current validator set (`meta/validators`) whose stake record is there and not jailed. A member's *weight* is `min(⌊(stake + delegated) / 10^9⌋, 2^64 − 1)` of its record: its own bonded stake and the bonded stake of every delegation behind it. Unbonding stake weighs nothing, slashed stake is gone from the records, and a member slashed during the epoch is jailed and counts for nothing, with every delegation behind it. On a chain without staking (15 §2, `epoch_blocks = 0`) every member counts at its weight in the set, and nobody delegates.
+- The *members that count* are the members of the current validator set (`meta/validators`) whose stake record is there and not jailed. A member's *weight* is `⌊(stake + delegated) / 10^9⌋` of its record, not capped at `2^64 − 1` as the weight consensus counts is (15 §1): its own bonded stake and the bonded stake of every delegation behind it. Unbonding stake weighs nothing, slashed stake is gone from the records, and a member slashed during the epoch is jailed and counts for nothing, with every delegation behind it. On a chain without staking (15 §2, `epoch_blocks = 0`) every member counts at its weight in the set, and nobody delegates.
 - A delegator's vote weighs `⌊d / 10^9⌋` for each of its delegations (`stake/dv/`, 15 §7) whose validator is a member that counts, `d` the delegation's bonded stake, and takes that much out of the member's weight.
 - A validator's vote weighs its member's weight less what the delegators that voted took out of it: its own stake and every delegation behind it whose delegator did not vote. A validator that does not vote leaves that stake out of the tally; its delegators that voted still count.
-- `total` is the sum of the weights of the members that count. The weights a delegator takes out of a member never exceed its weight, since a sum of amounts rounded down is at most their sum rounded down, so `yes + no ≤ total`. Sums saturate at `2^64 − 1` (`orange_abi::governance::tally`).
+- `total` is the sum of the weights of the members that count. The weights a delegator takes out of a member never exceed its weight, since a sum of amounts rounded down is at most their sum rounded down, so `yes + no ≤ total`. Weights and sums are `u128`s and exact (`orange_abi::governance::tally`): a member weighs less than `2^99` gwei, a `u128` of wei, and the set has at most 256 members, or without staking fewer than `2^32` of less than `2^64` each, so `total` stays below `2^107` and every product below fits.
+
+Before 2026-12-24 each weight and sum stopped at `2^64 − 1` gwei, 18.4 billion coins of 18 decimals. A few such stakes, or a few validators whose weights sum past it, made `yes`, `no` and `total` all read the same: a fast-track action passed with less than a quarter of the stake, and a normal-track proposal with more than two thirds of the votes failed.
 
 Weighing at the tally rather than at a snapshot taken when the proposal opened costs nothing to store, and the stake that counts cannot leave: whatever is bonded at a tally stays slashable for `unbonding_epochs` after an `unbond` or `undelegate` (15 §3.4), longer than a timelock should be. Stake bonded for a vote is bonded for that long too.
 
@@ -302,7 +304,7 @@ Weighing at the tally rather than at a snapshot taken when the proposal opened c
 - a `delegate` or an `undelegate` that changes `⌊d / 10^9⌋` of a delegation from `a` to `b` replaces `a` with `b` on the side its delegator voted, in every open proposal it voted on (the *staking hook*): at most `MAX_OPEN_PROPOSALS` proposals, each one read of where the delegator's vote is and, for a vote, one of its entry and one write of the sums;
 - a slash changes nothing: it jails the validator for good (15 §5), and the sums behind a jailed validator are never read again, so they are left as they stand.
 
-A tally then reads, for each member that counts, its record, its validator's vote and its sums, and gives exactly what the weights above give (`orange_abi::governance::running_tally`, equal to `tally` over the same votes; a property test checks the two against each other after every step of random histories of bonds, delegations, undelegations, slashes, set changes and votes): `total` the sum of the members' weights; `yes` the sum of the members' `Moved.yes`, plus the weight less `Moved.yes + Moved.no` of each member whose validator voted yes; `no` likewise; each sum and difference saturating as in `tally`. A delegator's stake behind a validator that is not a member that counts is in that validator's sums and in nobody's tally, as it is in the weights. A tally therefore costs the same whatever the number of delegators' votes: at most 256 members, each three reads.
+A tally then reads, for each member that counts, its record, its validator's vote and its sums, and gives exactly what the weights above give (`orange_abi::governance::running_tally`, equal to `tally` over the same votes; a property test checks the two against each other after every step of random histories of bonds, delegations, undelegations, slashes, set changes and votes): `total` the sum of the members' weights; `yes` the sum of the members' `Moved.yes`, plus the weight less `Moved.yes + Moved.no` of each member whose validator voted yes; `no` likewise. A delegator's stake behind a validator that is not a member that counts is in that validator's sums and in nobody's tally, as it is in the weights. A tally therefore costs the same whatever the number of delegators' votes: at most 256 members, each three reads.
 
 **Tally.** A *tally* gives `yes` and `no`, the stake voting each way, and `total`, as above. The *quorum* holds when `(yes + no) · 10 000 ≥ total · quorum_bps` (never with no stake). A normal-track proposal *passes* when the quorum holds and `yes · 3 > (yes + no) · 2`, more than two thirds of the stake that voted; a fast-track one when `yes · 2 > total`.
 
@@ -386,9 +388,9 @@ All of it is committed (10 §2). Deposits are the governance address's balance. 
 | `governance_executed` | `u64` id | `Execution`; status 1 if the proposal was not executed (or is still open), 2 if the params are not 8 bytes |
 
 ```
-struct Ballot           { validator: [32], support: bool, weight: u64 }
-struct DelegatorBallot  { delegator: [20], support: bool, weight: u64 }
-struct ProposalView     { proposal: Proposal, yes: u64, no: u64, total: u64, votes: vec<Ballot>,
+struct Ballot           { validator: [32], support: bool, weight: u128 }
+struct DelegatorBallot  { delegator: [20], support: bool, weight: u128 }
+struct ProposalView     { proposal: Proposal, yes: u128, no: u128, total: u128, votes: vec<Ballot>,
                           delegators: vec<DelegatorBallot> }
 struct GovernanceStatus { mode: u8, key: [20], guardian: [20], params: GovernanceParams, next_id: u64, proposals: vec<ProposalView> }
 ```

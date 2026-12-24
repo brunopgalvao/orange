@@ -42,13 +42,21 @@ fn codec_with<T: Encode + Decode + PartialEq + Debug>(
 }
 
 #[test]
-fn a_proposal_also_reads_the_record_stored_before_governed_calls() {
-    // The record of a kernel before governed calls ends after `total`; it
-    // reads with no value and no gas (16 + 8 zero bytes when re-encoded).
+fn a_proposal_also_reads_the_records_earlier_kernels_stored() {
+    // Their `yes`, `no` and `total` are `u64`s, 24 bytes for the 48 of
+    // today's `u128`s; what follows, a value and a gas (16 + 8 bytes), is
+    // missing from the record of a kernel before governed calls, which reads
+    // with neither.
     codec_with::<governance::Proposal>("codec-Proposal", |input, encoding| {
-        encoding.len() == input.len() + 24
-            && encoding.starts_with(input)
-            && encoding[input.len()..].iter().all(|b| *b == 0)
+        let (head, tail) = encoding.split_at(encoding.len() - 72);
+        let mut old = head.to_vec();
+        for amount in tail[..48].chunks(16) {
+            old.extend_from_slice(&amount[..8]);
+        }
+        let action = tail[48..].iter().all(|b| *b == 0) && input == old;
+        old.extend_from_slice(&tail[48..]);
+        let high = tail[..48].chunks(16).flat_map(|a| &a[8..]);
+        high.copied().all(|b| b == 0) && (action || input == old)
     });
 }
 

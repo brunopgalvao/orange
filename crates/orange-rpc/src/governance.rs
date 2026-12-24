@@ -40,7 +40,7 @@ fn proposal_json(v: &ProposalView) -> Value {
                 "validator": data(&b.validator),
                 "address": data(&b.validator[12..]),
                 "support": b.support,
-                "weight": quantity(u128::from(b.weight)),
+                "weight": quantity(b.weight),
             })
         })
         .collect();
@@ -52,7 +52,7 @@ fn proposal_json(v: &ProposalView) -> Value {
             json!({
                 "delegator": data(&b.delegator),
                 "support": b.support,
-                "weight": quantity(u128::from(b.weight)),
+                "weight": quantity(b.weight),
             })
         })
         .collect();
@@ -72,9 +72,9 @@ fn proposal_json(v: &ProposalView) -> Value {
         "fastTrack": p.fast_track,
         "status": status_text(p.status),
         "tally": {
-            "yes": quantity(u128::from(v.yes)),
-            "no": quantity(u128::from(v.no)),
-            "total": quantity(u128::from(v.total)),
+            "yes": quantity(v.yes),
+            "no": quantity(v.no),
+            "total": quantity(v.total),
         },
         "votes": votes,
         "delegators": delegators,
@@ -217,8 +217,11 @@ mod tests {
             delegators: Seq(vec![DelegatorBallot {
                 delegator: [9; 20],
                 support: false,
-                weight: 3,
+                weight: 3 << 64,
             }]),
+            yes: 1 << 64,
+            no: 3 << 64,
+            total: 5 << 64,
             ..ProposalView::default()
         };
         let json = proposal_json(&view);
@@ -228,7 +231,16 @@ mod tests {
         );
         assert_eq!(
             json["delegators"],
-            json!([{"delegator": data(&[9; 20]), "support": false, "weight": "0x3"}])
+            json!([{"delegator": data(&[9; 20]), "support": false, "weight": "0x30000000000000000"}])
+        );
+        // Stake past 2^64 gwei is shown whole.
+        assert_eq!(
+            json["tally"],
+            json!({
+                "yes": "0x10000000000000000",
+                "no": "0x30000000000000000",
+                "total": "0x50000000000000000",
+            })
         );
     }
 
