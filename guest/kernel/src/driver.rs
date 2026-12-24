@@ -16,8 +16,8 @@ use orange_abi::bridge::FinalityProof;
 use orange_abi::chain::consensus::{
     EQUIVOCATION_PENALTY, KEY_ROLE, KIND_FETCH, KIND_FINALIZE, KIND_PROPOSE, KIND_VOTE,
     MAX_BACKOFF, MAX_DRIFT_MS, MAX_EVIDENCE, MAX_PROPOSAL_BYTES, MAX_VIEWS_AHEAD, TOPIC,
-    identity_preimage, leader, propose_timer, signing_preimage, timeout_timer, timer_view,
-    view_timeout_ms,
+    identity_preimage, leader, max_message_bytes, propose_timer, signing_preimage, timeout_timer,
+    timer_view, view_timeout_ms,
 };
 use orange_abi::chain::{
     BLOCK_GAS_LIMIT, BlockHeader, Certificate, ConsensusMessage, Evidence, GenesisParams,
@@ -2101,7 +2101,13 @@ pub fn step(input: &Input) -> Seq<Effect> {
             payload,
         } if *topic == TOPIC => {
             c.peer = Some(*peer);
-            if let Ok(m) = ConsensusMessage::from_bytes(payload) {
+            // Its length is checked first: decoded, a message can take many
+            // times its bytes in memory (spec 08 §4).
+            if payload
+                .first()
+                .is_some_and(|tag| payload.len() <= max_message_bytes(*tag))
+                && let Ok(m) = ConsensusMessage::from_bytes(payload)
+            {
                 c.on_message(m);
             }
         }

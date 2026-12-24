@@ -1602,6 +1602,43 @@ fn a_leader_makes_a_node_store_one_bounded_proposal_per_near_view() {
     assert_eq!((state.tip_hash, state.tip_height), (hash, 1));
 }
 
+/// A message longer than an honest one of its kind can be is dropped before
+/// it is decoded (spec 08 §4). Before, a frame of empty transactions took the
+/// driver two dozen times its length in memory, a fault each, and an oversized
+/// proposal still drew a sync request.
+#[test]
+fn messages_too_long_for_their_kind_are_dropped_undecoded() {
+    let keys = keys(4);
+    let genesis = genesis(&keys, address(&keys[0]));
+    let mut node = Node::open(kernel_module(), &genesis, at(10_000)).unwrap();
+    node.start(None).unwrap();
+    // Two views ahead and well above the tip: it asks for blocks, if read.
+    let by = leader(3, 4);
+    let mut hand = |txs: Vec<Vec<u8>>| {
+        let proposal = Proposal {
+            view: 3,
+            height: 9,
+            txs: Seq(txs),
+            ..Proposal::default()
+        };
+        node.take_outbound();
+        node.deliver(validator_id(&keys[by]), TOPIC, propose(&keys[by], proposal))
+            .unwrap();
+        node.take_outbound()
+            .iter()
+            .any(|m| matches!(m, Outbound::Request { .. }))
+    };
+    let room = MAX_PROPOSAL_BYTES - Proposal::default().to_bytes().len();
+    assert!(!hand(vec![Vec::new(); 15 << 20]));
+    assert!(!hand(vec![vec![0xAA; room - 2]]));
+    assert!(hand(vec![vec![0xAA; room - 3]]));
+    // No kind at all, and none there is.
+    for payload in [vec![], vec![9; 40]] {
+        node.deliver(validator_id(&keys[1]), TOPIC, payload)
+            .unwrap();
+    }
+}
+
 /// A node left many views behind meets the others again although it keeps
 /// none of their proposals as they arrive: their votes move it to their
 /// view, and catch-up and certificates bring the blocks (spec 08 §5, §5a).
