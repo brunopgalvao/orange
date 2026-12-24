@@ -140,7 +140,7 @@ The framework ships alert rules for Prometheus (`ops/alerts.yml`), a scrape conf
 | `OrangeFinalityLag` | `ethereum_blockchain_height − orange_chain_finalized_height > 16` | 2 m | warning |
 | `OrangeNoPeers` | `ethereum_peer_count < 1` (only nodes with a transport have the series) | 2 m | critical |
 | `OrangeMempoolBacklog` | `orange_mempool_transactions > 1000` | 5 m | warning |
-| `OrangeDriverFault` | `orange_kernel_faults_total` of a `kernel_driver_*` entrypoint increased in the last 5 m | — | critical |
+| `OrangeDriverFault` | `orange_kernel_faults_total` of a `kernel_driver_*` entrypoint increased in the last 5 m; the host restarts the driver, and halts when it goes on faulting (06 §6) | — | critical |
 | `OrangeKernelFault` | `orange_kernel_faults_total` of any other entrypoint increased in the last 5 m; queries aborted by their own budget are not among them (§4) | — | warning |
 | `OrangeKernelCallSlow` | p99 of `orange_kernel_call_duration_seconds` over 5 m `> 1` s, per entrypoint | 10 m | warning |
 | `OrangeUpgradeBlocked` | `orange_upgrade_blocked + orange_upgrade_missing_gates > 0` | — | critical |

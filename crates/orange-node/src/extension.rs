@@ -65,6 +65,9 @@ pub struct NodeServices {
     /// The `persist_set` writes since the node last collected them, in
     /// order, for a [`crate::DriverStore`] to journal.
     pub persist_writes: Vec<(Vec<u8>, Vec<u8>)>,
+    /// What each `persist_set` since the driver's last call began replaced,
+    /// in order; `None` for a key that was not there.
+    pub persist_undo: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     /// Messages waiting for the transport, in order.
     pub outbound: Vec<Outbound>,
     /// The requests `net_request` made, as the `Request` effects they mean
@@ -81,6 +84,43 @@ pub struct NodeServices {
     /// header commits to and prove against it later. The node clears this
     /// before every kernel call.
     pub commitments: Vec<orange_trie::Trie>,
+}
+
+/// Where [`NodeServices`] stood when a driver call began.
+pub(crate) struct Mark {
+    timers: BTreeMap<u64, u64>,
+    persist_writes: usize,
+    outbound: usize,
+    requests: usize,
+}
+
+impl NodeServices {
+    /// Marks the start of a driver call, for [`NodeServices::undo`].
+    pub(crate) fn mark(&mut self) -> Mark {
+        self.persist_undo.clear();
+        Mark {
+            timers: self.timers.clone(),
+            persist_writes: self.persist_writes.len(),
+            outbound: self.outbound.len(),
+            requests: self.requests.len(),
+        }
+    }
+
+    /// Takes back what a driver call that faulted did through the host
+    /// functions since `mark` (spec 06 §6): the timers, the persisted
+    /// tables and the messages are as they were.
+    pub(crate) fn undo(&mut self, mark: Mark) {
+        self.timers = mark.timers;
+        self.persist_writes.truncate(mark.persist_writes);
+        self.outbound.truncate(mark.outbound);
+        self.requests.truncate(mark.requests);
+        for (key, old) in std::mem::take(&mut self.persist_undo).into_iter().rev() {
+            match old {
+                Some(value) => self.persisted.insert(key, value),
+                None => self.persisted.remove(&key),
+            };
+        }
+    }
 }
 
 /// Handles served by the extension; all above `EXTENSION_HANDLE_BASE`.
@@ -244,7 +284,8 @@ impl<S: Storage> Extension<S> for NodeExtension {
                 let key = read(ctx, a0, a1)?;
                 let value = read(ctx, a2, a3)?;
                 services.persist_writes.push((key.clone(), value.clone()));
-                services.persisted.insert(key, value);
+                let old = services.persisted.insert(key.clone(), value);
+                services.persist_undo.push((key, old));
                 ctx.set(Reg::A0, 0);
             }
             h if h == Handle::PersistGet as u32 => {

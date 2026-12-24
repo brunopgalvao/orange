@@ -83,6 +83,12 @@ impl Default for NodeConfig {
 /// block limits it enforces, so this is a safety net, not a budget.
 pub const KERNEL_GAS: i64 = 1 << 40;
 
+/// How many times the host restarts a driver that faulted and gives it the
+/// same input again before it halts the node (spec 06 §6). A fault that
+/// passes, passes at the first try; one the input causes comes back at
+/// every one.
+pub const DRIVER_RESTARTS: u32 = 3;
+
 /// The kernel gas a block of the reference kernel can take at most (spec 19
 /// §5): the precompile budget, 2^34, plus 256 kernel gas per EVM gas of the
 /// block gas limit, plus room for what every block and transaction costs
@@ -309,6 +315,9 @@ pub struct Node {
     background: bool,
     /// The snapshot export running off the node loop, if one is.
     export_job: Option<crate::worker::ExportJob>,
+    /// Gas budgets of the driver's next calls in place of `kernel_gas`,
+    /// where one is given (tests).
+    starved: VecDeque<Option<i64>>,
     /// While set, a background export waits before it starts (tests).
     hold_exports: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -392,6 +401,7 @@ impl Node {
             catch_up: crate::catchup::CatchUp::default(),
             background: config.background,
             export_job: None,
+            starved: VecDeque::new(),
             hold_exports: std::sync::Arc::default(),
         };
         if fresh {
@@ -721,6 +731,14 @@ impl Node {
             .store(hold, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Gives the driver's next calls the gas `budgets` lists, in order, the
+    /// kernel budget for a `None` and after the last (tests of driver
+    /// faults, spec 06 §6); only in builds with the `fault-injection` feature.
+    #[cfg(feature = "fault-injection")]
+    pub fn starve_driver(&mut self, budgets: &[Option<i64>]) {
+        self.starved = budgets.iter().copied().collect();
+    }
+
     /// The snapshot record of `epoch`, or of the latest completed epoch for
     /// `None` (spec 22 §6); `None` before the chain recorded one.
     ///
@@ -823,8 +841,7 @@ impl Node {
             Capability::Privileged,
             Flags::default(),
         );
-        // Only a query is ever given less than the kernel gas.
-        let capped = gas < self.kernel_gas;
+        let capped = export == exports::QUERY && gas < self.kernel_gas;
         crate::telemetry::record_call(
             &mut self.telemetry,
             &mut self.exec,
@@ -1048,6 +1065,10 @@ impl Node {
     /// kernel budget, not the cap [`Node::query_gas`] puts on what clients
     /// ask between steps.
     ///
+    /// A driver call that faults is taken back and made again, with the same
+    /// input, [`DRIVER_RESTARTS`] times at most; then the node halts (spec
+    /// 06 §6).
+    ///
     /// # Errors
     /// See [`NodeError`].
     pub fn step(&mut self, input: Input) -> Result<(), NodeError> {
@@ -1078,12 +1099,11 @@ impl Node {
         self.upgrade_halted()?;
         let mut queue = VecDeque::from([input]);
         while let Some(input) = queue.pop_front() {
-            let effects: Seq<Effect> =
-                self.call_decoded(exports::DRIVER_STEP, &input.to_bytes())?;
+            let effects = self.call_driver(&input)?;
             // What the driver asked for through host functions is applied as
             // the effects are, ahead of them: both mean the same (spec 06 §4.2).
             let requests = std::mem::take(&mut self.services.borrow_mut().requests);
-            for effect in requests.into_iter().chain(effects.0) {
+            for effect in requests.into_iter().chain(effects) {
                 if let Some(follow_up) = self.apply_effect(effect)? {
                     queue.push_back(follow_up);
                 }
@@ -1095,6 +1115,40 @@ impl Node {
         self.send_gate_signal();
         self.serve_latest();
         Ok(())
+    }
+
+    /// Gives the driver `input`: the effects it asks for. A call that
+    /// faults, or whose answer does not decode, leaves nothing behind. Every
+    /// call runs in a fresh instance, on what the calls before it persisted,
+    /// so to restart the driver is to make the call again. `Started` would
+    /// have it forget that it asked for the input, and pass over the fault.
+    fn call_driver(&mut self, input: &Input) -> Result<Vec<Effect>, NodeError> {
+        let input = input.to_bytes();
+        let mut restarts = 0;
+        loop {
+            let mark = self.services.borrow_mut().mark();
+            let gas = self.starved.pop_front().flatten();
+            let gas = gas.unwrap_or(self.kernel_gas);
+            let called = self
+                .call_with(exports::DRIVER_STEP, &input, gas)
+                .and_then(|r| {
+                    Seq::<Effect>::from_bytes(&r.output)
+                        .map_err(|_| NodeError::Decode(exports::DRIVER_STEP))
+                });
+            let fault = match called {
+                Ok(effects) => return Ok(effects.0),
+                Err(fault) => fault,
+            };
+            self.services.borrow_mut().undo(mark);
+            if restarts == DRIVER_RESTARTS {
+                // What the calls before it persisted is whole, and goes to
+                // the store with their state.
+                self.collect_persist_writes();
+                self.upgrades.halt(fault.clone());
+                return Err(fault);
+            }
+            restarts += 1;
+        }
     }
 
     /// Hands the `persist_set` writes of the step to the store, or drops

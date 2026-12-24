@@ -18,6 +18,7 @@ use orange_metrics::node::{
     P2P_FRAMES, QUERIES_ABORTED,
 };
 use orange_metrics::{Desc, VERSION, parse};
+use orange_node::node::DRIVER_RESTARTS;
 use orange_node::{Node, NodeConfig, Sim, Transport};
 
 const KERNEL: &[u8] = include_bytes!("fixtures/kernel.elf");
@@ -187,9 +188,10 @@ fn kernel_faults_are_counted_and_status_fails_loudly() {
     let mut node = open(None, 1_000);
     node.kernel_gas = 1;
     assert!(node.tick(1_000 + 10 * SLOT_MS).is_err());
+    // The input, and each restart of the driver that faulted (spec 06 §6).
     assert_eq!(
         value(&node, &KERNEL_FAULTS, &[exports::DRIVER_STEP, "out_of_gas"]),
-        1.0
+        f64::from(1 + DRIVER_RESTARTS)
     );
     assert!(node.status().is_err());
     // Metrics still render, without a chain id the kernel could not give.
