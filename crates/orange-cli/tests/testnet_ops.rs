@@ -7,6 +7,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use orange_scratch::Scratch;
 
@@ -18,14 +19,15 @@ const HASH: &str = "0x1111111111111111111111111111111111111111111111111111111111
 /// The status `orange-host run` exits with when `check-config` fails.
 const CONFIG_ERROR: i32 = 78;
 
-/// A stand-in for `orange`: a node that waits for a signal (a minute at
-/// most, should a test fail to send one), and one answer per command.
+/// A stand-in for `orange`: a node that says it is up and waits for a signal
+/// (a minute at most, should a test fail to send one), and one answer per
+/// command.
 fn stand_in(version: &str) -> String {
     format!(
         "#!/bin/sh\n\
          # {version}\n\
          case \"$1\" in\n\
-         node) i=0; while [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done ;;\n\
+         node) echo node up; i=0; while [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done ;;\n\
          genesis) echo {HASH} ;;\n\
          snapshot) echo 1:0xaa ;;\n\
          esac\n"
@@ -437,6 +439,14 @@ fn a_restart_with_a_bad_configuration_leaves_the_node_running() {
     let hosts = Hosts::new("restart-check", "a rpc local 127.0.0.1:1 127.0.0.1:2\n");
     let (ok, text) = hosts.on("a", &["start"]);
     assert!(ok, "{text}");
+    // `start` returns while `run` still checks the configuration itself: the
+    // node must be past that before the file changes under it.
+    let log = hosts.host("a").join("var/log/orange/node.log");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !std::fs::read_to_string(&log).unwrap().contains("node up") {
+        assert!(Instant::now() < deadline, "the node did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let env_file = hosts.host("a").join("etc/orange/node.env");
     let env = std::fs::read_to_string(&env_file).unwrap();
     std::fs::write(&env_file, env.replace(HASH, &HASH.replace("0x1", "0x2"))).unwrap();
