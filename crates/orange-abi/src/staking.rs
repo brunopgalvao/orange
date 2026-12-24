@@ -50,6 +50,16 @@ pub const MAX_REGISTERED: usize = 256;
 /// work of an epoch end, which pays every one of them, stays bounded.
 pub const MAX_DELEGATORS: usize = 64;
 
+/// The least stake a delegation holds after a `delegate`, or after an
+/// `undelegate` that leaves any (spec 15 §10.1): a [`MAX_DELEGATORS`]th of the
+/// minimum stake, so that taking all of a validator's places costs as much
+/// stake as a registration, and at least one gwei.
+#[must_use]
+pub const fn min_delegation(min_stake: u128) -> u128 {
+    let part = min_stake / MAX_DELEGATORS as u128;
+    if part > GWEI { part } else { GWEI }
+}
+
 /// Most validators one account delegates to at once, so that `withdraw`
 /// looks at a bounded number of delegations.
 pub const MAX_DELEGATIONS: usize = 16;
@@ -1403,5 +1413,13 @@ mod tests {
             Err(DecodeError::BadTag(9))
         );
         assert_eq!(DkgReply::from_bytes(&[9]), Err(DecodeError::BadTag(9)));
+    }
+
+    #[test]
+    fn a_place_among_delegators_costs_a_part_of_the_minimum_stake() {
+        assert_eq!(min_delegation(0), GWEI);
+        assert_eq!(min_delegation(64 * GWEI), GWEI);
+        assert_eq!(min_delegation(6_400 * GWEI), 100 * GWEI);
+        assert_eq!(min_delegation(u128::MAX), u128::MAX / 64);
     }
 }

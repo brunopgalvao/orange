@@ -2884,6 +2884,71 @@ fn execute(node: &mut Node, height: u64, txs: Vec<Vec<u8>>, dkg: &[ConsensusMess
     .unwrap();
 }
 
+/// Every place among a validator's delegators costs a 64th of the minimum
+/// stake for as long as it is taken (spec 15 §10.1).
+#[test]
+fn a_delegation_holds_at_least_a_place_s_worth_of_stake() {
+    let keys = keys(2);
+    let staking = StakingParams {
+        min_stake: 6_400 * GWEI,
+        unbonding_epochs: 1,
+        ..staking(4, 0)
+    };
+    let genesis = genesis(&keys, &[0], &[10_000], &staking);
+    let mut node = Node::open(kernel_module(), &genesis, at(10_000)).unwrap();
+    let validator = address(&keys[0]);
+    let delegate = |nonce: u64, gwei: u128| {
+        action(
+            &keys[1],
+            nonce,
+            gwei * GWEI,
+            &StakingAction::Delegate { validator },
+        )
+    };
+    let undelegate = |nonce: u64, gwei: u128| {
+        action(
+            &keys[1],
+            nonce,
+            0,
+            &StakingAction::Undelegate {
+                validator,
+                amount: gwei * GWEI,
+            },
+        )
+    };
+    let refused = |node: &mut Node, raw: &[u8]| {
+        assert_eq!(
+            node.submit(raw),
+            Err(SubmitError::Rejected(reason::STAKING_ACTION))
+        );
+    };
+    let mut height = 0;
+    let mut runs = |node: &mut Node, raw: Vec<u8>| {
+        height += 1;
+        execute(node, height, vec![raw.clone()], &[]);
+        assert_eq!(node.receipt(&keccak256(&raw)).unwrap().unwrap().status, 1);
+        height
+    };
+    refused(&mut node, &delegate(0, 1));
+    refused(&mut node, &delegate(0, 99));
+    runs(&mut node, delegate(0, 100));
+    // Any more is welcome, and what is left is nothing or a place's worth.
+    runs(&mut node, delegate(1, 1));
+    refused(&mut node, &undelegate(2, 2));
+    refused(&mut node, &undelegate(2, 102));
+    runs(&mut node, undelegate(2, 1));
+    let height = runs(&mut node, undelegate(3, 100));
+    // While the rest unbonds, the place is not kept with a gwei.
+    refused(&mut node, &delegate(4, 1));
+    for h in height + 1..=12 {
+        execute(&mut node, h, vec![], &[]);
+    }
+    let withdraw = action(&keys[1], 4, 0, &StakingAction::Withdraw);
+    execute(&mut node, 13, vec![withdraw], &[]);
+    let r = node.query(query::DELEGATIONS, &address(&keys[1])).unwrap();
+    assert_eq!(r.body, [0]);
+}
+
 /// An unbonding period longer than there are epochs never ends: the release
 /// epoch does not wrap to one already past (spec 15 §3.4).
 #[test]

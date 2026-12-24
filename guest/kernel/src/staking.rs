@@ -21,7 +21,7 @@ use orange_abi::staking::{
     KIND_DKG, KeySetRecord, KeySetVote, MAX_DELEGATIONS, MAX_DELEGATORS, MAX_DKG, MAX_REGISTERED,
     SLASH_BPS, STAKING_ADDRESS, StakeEntry, StakeRecord, StakingAction, StakingParams,
     StakingStatus, address_word, complaint_dealers, dkg_header, envelope, epoch_of, epoch_start,
-    event, keys, query, session_preimage, stake_shares, view_epoch, word,
+    event, keys, min_delegation, query, session_preimage, stake_shares, view_epoch, word,
 };
 use orange_abi::types::{Address, Genesis, Hash, QueryResult};
 use orange_abi::{Decode, Encode};
@@ -515,14 +515,18 @@ fn action_of(s: &Signed, height: u64, charge: bool) -> Option<(StakingAction, Ha
         StakingAction::Delegate { validator } => {
             // Behind a registered validator that is not jailed, whole gwei, never
             // behind oneself (a validator bonds), within both bounds for a first
-            // delegation (spec 15 §10.1).
+            // delegation, and holding at least the least delegation after it, so
+            // that a place among the delegators is never cheap (spec 15 §10.1).
             let id = id_of(validator)?;
             let r = record(&id)?;
             if r.jailed || s.from == *validator || value == 0 || value % GWEI != 0 {
                 return None;
             }
-            let first = delegation(&id, &s.from).is_none();
-            if first
+            let held = delegation(&id, &s.from);
+            if held.as_ref().map_or(0, |d| d.stake) + value < min_delegation(p.min_stake) {
+                return None;
+            }
+            if held.is_none()
                 && (delegators(&id).len() >= MAX_DELEGATORS
                     || delegated_to(&s.from).len() >= MAX_DELEGATIONS)
             {
@@ -533,11 +537,12 @@ fn action_of(s: &Signed, height: u64, charge: bool) -> Option<(StakingAction, Ha
         StakingAction::Undelegate { validator, amount } => {
             let id = id_of(validator)?;
             let d = delegation(&id, &s.from)?;
+            // The whole stake, or whole gwei that leave a least delegation.
+            let rest = d.stake.checked_sub(*amount)?;
             (value == 0
                 && *amount > 0
-                && (amount % GWEI == 0 || *amount == d.stake)
-                && *amount <= d.stake)
-                .then_some(id)?
+                && (rest == 0 || (amount % GWEI == 0 && rest >= min_delegation(p.min_stake))))
+            .then_some(id)?
         }
         StakingAction::Report { evidence } => {
             if value != 0 || s.tx.gas_limit < s.tx.min_gas_limit().saturating_add(REPORT_GAS) {
