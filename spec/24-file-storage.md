@@ -160,11 +160,11 @@ All times are the block's timestamp in seconds. Prices, rents and deposits are i
 - The same call again changes nothing, sends the value that came with it back to the sender, and returns the same file id. For a signed form it is recognized before the signature and its deadline are looked at.
 - Another call with the same id reverts `RequestIdReused`.
 
-A call that reverts uses no id. The calls without an id are safe to repeat as well: `put` of a chunk that is there, `confirm` of a stored hold, `warn` for the same end and a setting that is set already do nothing, `remove` and `release` find no hold, and `renewWith` finds more than 7 days left (§5.8).
+A call that reverts uses no id. The calls without an id are safe to repeat as well: `put` of a chunk that is there, `confirm` of a stored hold, `warn` for the same end and a setting that is set already change nothing, `remove` and `release` find no hold, and `renewWith` finds more than 7 days left (§5.8).
 
 ### 5.3 Requesting
 
-`quote(owner, length, root, periods)` returns the id, the rent `billed size × price × seconds`, the release deposit `depositBase + chunks × depositPerChunk`, the seconds bought, the units an allowance is charged (§5.8), whether all the chunks are there already, and whether there is room. It and the three requests check, in this order: `BadLength`, `BadPeriods`, and `HoldExists` if the owner has a hold on the file in any state.
+`quote(owner, length, root, periods)` returns the id, the rent `billed size × price × seconds`, the release deposit `depositBase + chunks × depositPerChunk`, the seconds bought, the units an allowance is charged (§5.8), whether all the chunks are there already, and whether there is room. It and the three requests check, in this order: `BadLength`, `BadPeriods`, and `HoldExists` if the owner has a hold on the file in any state. A request paid by an allowance is first checked to be for one period (`BadPeriods`).
 
 A request then
 
@@ -212,7 +212,7 @@ endsAt = with automatic renewal: when the budget will be empty, at the prices an
 
 A hold is Ended from `endsAt` on. The result does not depend on when, or how often, an account is settled.
 
-- **Whatever is paid moves the end by exactly the seconds it buys**, also after the end: the days since then are owed first, because the chain kept the bytes. So nobody gets the days of grace twice, by paying for one second in each week or by switching the renewal off and on. A payment through `renew` that would leave the file ended reverts `StillEnded`. A budget is not checked: `status` tells.
+- **Whatever is paid moves the end by exactly the seconds it buys**, also after the end: the days since then are owed first, because the chain kept the bytes. So nobody gets the days of grace twice, by paying for one second in each week or by switching the renewal off and on. A payment through `renew` that would leave the file ended reverts `StillEnded`. A budget is not checked: `status` tells. What is owed belongs to the hold and goes with it: owners who take turns, one requesting the file in the last days of the other's grace, each get those days once per hold.
 - `setAutoRenew` keeps the time left and changes the clock.
 - `fund` adds to the budget of any account; only the owner can take it out, with `withdraw` (`NotEnough`). `renew` adds paid seconds to one hold, by anyone. Only the owner can put a hold on its own budget, or anyone could drain it.
 - `NEVER`, the largest `uint64`, stands for an end or an empty budget beyond it, and for the budget of an owner with nothing to renew.
@@ -248,7 +248,7 @@ The contract may be deployed with a ledger of allowances, `IAllowanceLedger` (`c
 - `requestWith`, or a signed `Request` with an `allowanceId`, buys exactly one period: `draw(allowanceId, owner, "storage", units, rent + deposit, id)`, then `collect` of the same amount to the contract, in the same transaction. The sender sends no value. If another amount arrives, all of it reverts (`WrongPayment`).
 - The hold remembers the allowance; `setAllowance` chooses another, or none. `renewWith(owner, id)`, by anyone, draws one more period from it, from 7 days before the end until 7 days after it (`NotEnding`).
 - **A ledger charges a repeated `draw` again.** What keeps a repeat from being charged is here: a request has its id, and a second `renewWith` finds at least 23 days left.
-- What an allowance paid never enters a budget, so the receiver cannot withdraw it.
+- The rent an allowance paid never enters a budget, so the receiver cannot withdraw it. The deposit is another matter: it goes to whoever releases the hold, and that can be the receiver, at once with `remove`. A receiver can thus turn as many deposits into money of its own as the allowance has units and wei for periods. A giver SHOULD count on it, and the deposit SHOULD be no more than makes a release worth its gas.
 
 ### 5.9 Running it
 
@@ -269,7 +269,7 @@ The *admin* is the proxy's. The *guardian* can only pause. The *beneficiary* rec
 - Less capacity than is used stops new files only.
 - **A pause** stops requests and `put`, nothing else. The deadline of every open upload moves by as long as the pause lasts, so an upload has 24 hours in which `put` works. A repeated request (§5.2) is still answered.
 
-At every moment the contract holds exactly the budgets as last settled, the rent of requests not confirmed, the deposits, and the rent earned and not collected. It accepts value only with the calls that pay and from the ledger.
+At every moment the contract holds exactly the budgets as last settled, the rent of requests not confirmed, the deposits, and the rent earned and not collected. It accepts value only with the calls that pay, and from the ledger only while it draws: whoever else has money there cannot send it here, where it would be nobody's.
 
 ### 5.10 The proxy
 
@@ -284,16 +284,16 @@ Measured through the reference kernel on 2026-12-25 (`crates/orange-node/tests/f
 | What | Gas |
 |---|---|
 | `put`, execution of the whole transaction | 1 396 686 |
-| `put`, execution and standard calldata, no zero byte in the chunk | 2 471 610 |
-| **`put`, what that transaction pays**, the calldata floor | **2 655 810** |
-| `put`, what is left below the floor | 184 200 |
+| `put`, execution and standard calldata, no zero byte in the chunk | 2 471 622 |
+| **`put`, what that transaction pays**, the calldata floor | **2 655 840** |
+| `put`, what is left below the floor | 184 218 |
 | `request` | 206 446 |
-| `requestFor`, paid by an allowance of the test ledger | 276 680 |
+| `requestFor`, paid by an allowance of the test ledger | 277 260 |
 | `confirm`, with automatic renewal | 100 412 |
 | `fund` | 73 773 |
 | `withdraw` | 80 611 |
 | `renew` | 83 226 |
-| `remove` of a file of 256 chunks | 1 596 189 |
+| `remove` of a file of 256 chunks | 1 596 201 |
 | `read` of a full chunk, `eth_call` | 185 829 |
 
 The proof, the proxy and the contract's own slots cost about 109 000 gas more than a gateway that only forwards (§4), and the floor hides all of it for a chunk without many zero bytes. A gas limit of 2 750 000 is enough for any chunk.

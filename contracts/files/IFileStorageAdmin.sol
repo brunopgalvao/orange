@@ -28,8 +28,8 @@ interface IFileStorageAdmin {
     error NoPricePending();
     error PauseTooSoon(uint64 allowedAt);
 
-    /// @notice Announces a price, which is never 0. A higher one holds 30 days later, a lower one at once, but never less than 30
-    /// days after the price before it.
+    /// @notice Announces a price, which is never 0. A higher one holds 30 days later, a lower one at once, but never
+    /// less than 30 days after the price before it.
     function setPrice(uint256 weiPerByteSecond) external;
     /// @notice Withdraws the announced price.
     function cancelPrice() external;

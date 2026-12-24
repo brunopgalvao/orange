@@ -84,6 +84,24 @@ fn gained(c: &mut Chain, who: [u8; 20], f: impl FnOnce(&mut Chain)) -> i128 {
     c.balance(who).cast_signed() - before
 }
 
+fn verify_call(length: u64, root: Word, index: u64, chunk: &[u8], proof: &[Word]) -> Vec<u8> {
+    let data = &orange_abi::files::encode_bytes(chunk)[32..];
+    let mut out = abi(
+        "verify(uint256,bytes32,uint256,bytes,bytes32[])",
+        &[
+            num(length),
+            root,
+            num(index),
+            num(160u8),
+            num(160 + data.len() as u128),
+        ],
+    );
+    out.extend(data);
+    out.extend(num(proof.len() as u128));
+    out.extend(proof.iter().flatten());
+    out
+}
+
 #[test]
 fn the_library_agrees_with_the_vectors() {
     let vectors: serde_json::Value =
@@ -124,21 +142,7 @@ fn the_library_agrees_with_the_vectors() {
                 .map(hash)
                 .collect();
             let mut verify = |length: u64, root: Word, index: u64, chunk: &[u8], proof: &[Word]| {
-                let data = &orange_abi::files::encode_bytes(chunk)[32..];
-                let mut out = abi(
-                    "verify(uint256,bytes32,uint256,bytes,bytes32[])",
-                    &[
-                        num(length),
-                        root,
-                        num(index),
-                        num(160u8),
-                        num(160 + data.len() as u128),
-                    ],
-                );
-                out.extend(data);
-                out.extend(num(proof.len() as u128));
-                out.extend(proof.iter().flatten());
-                call(&mut c, &out) == num(1u8)
+                call(&mut c, &verify_call(length, root, index, chunk, proof)) == num(1u8)
             };
             assert!(
                 verify(length, root, index, chunk, &proof),
@@ -165,12 +169,19 @@ fn the_library_agrees_with_the_vectors() {
     }
     assert!(checked > files.len());
 
-    // A node is no chunk: the 65 bytes that hash to the root of two chunks.
+    // A node is no chunk: neither the 65 bytes that hash to the root of two
+    // chunks nor the 64 of its children pass as a file of one.
     let blob = Blob::of(1, CHUNK_LEN + 1);
     let node = [&[1][..], &blob.proof(1)[0], &blob.proof(0)[0]].concat();
     assert_eq!(keccak256(&node), blob.root);
-    let forged = Blob::new(node[1..].to_vec());
-    assert_ne!(forged.root, blob.root);
+    for forged in [&node[..], &node[1..]] {
+        let data = verify_call(forged.len() as u64, blob.root, 0, forged, &[]);
+        let r = c.call_to(READER, FILE_IDS, 0, &data);
+        assert_eq!((r.status, r.output), (call_status::SUCCESS, ZERO.to_vec()));
+        let own = Blob::new(forged.to_vec());
+        let data = verify_call(own.len(), own.root, 0, forged, &[]);
+        assert_eq!(c.call_to(READER, FILE_IDS, 0, &data).output, num(1u8));
+    }
 }
 
 #[test]
@@ -414,6 +425,32 @@ fn chunks_come_only_whole_right_in_time_and_directly() {
     let proxy = c.proxy;
     let run = abi_bytes("run(address,bytes)", &[addr(proxy)], &blob.put(2));
     let r = c.call_to(owner, by, 0, &run);
+    assert_eq!(
+        (r.status, r.output),
+        (call_status::REVERT, bare("DirectOnly()"))
+    );
+    // One that is being created has no code yet: it copies the call behind
+    // its own 45 bytes, makes it, and reverts with the answer.
+    let put = blob.put(2);
+    let len = u16::try_from(put.len()).unwrap().to_be_bytes();
+    let init = [
+        &[0x61, len[0], len[1], 0x60, 45, 0x5F, 0x39][..],
+        &[0x5F, 0x5F, 0x61, len[0], len[1], 0x5F, 0x5F, 0x73],
+        &proxy,
+        &[0x5A, 0xF1, 0x3D, 0x5F, 0x5F, 0x3E, 0x3D, 0x5F, 0xFD],
+        &[0x00],
+        &put,
+    ]
+    .concat();
+    assert_eq!(init.len(), 45 + put.len());
+    let r = c.node.call(&CallRequest {
+        from: owner,
+        to: None,
+        data: init,
+        gas: GAS,
+        ..CallRequest::default()
+    });
+    let r = r.unwrap();
     assert_eq!(
         (r.status, r.output),
         (call_status::REVERT, bare("DirectOnly()"))
@@ -1225,8 +1262,8 @@ fn an_allowance_pays_a_period_at_a_time_and_never_twice() {
     let renew = renew_with_call(owner, blob.id);
     c.block_at(ends_at - WEEK - 1);
     c.refused(READER, 0, &renew, &one("NotEnding(uint64)", ends_at));
-    c.wait(1);
     let r = c.ok(&carol(), 0, &renew);
+    assert_eq!(c.now(), ends_at - WEEK);
     let of = [addr(owner), blob.id];
     let data = logged(&r, "Renewed(address,bytes32,address,uint64)", &of).unwrap();
     assert_eq!(data[..32], addr(LEDGER));
@@ -1312,7 +1349,31 @@ fn what_an_allowance_paid_goes_to_nobody_else() {
     assert_eq!(c.budget(owner).0, 0);
     assert_eq!(c.earned(), blob.rent(1));
 
-    // Money comes from the ledger alone.
+    // Money comes from the ledger alone, and only what was charged for a file:
+    // another who has earned there cannot send it here, where nobody owns it.
+    let mut service = ZERO;
+    service[..7].copy_from_slice(b"storage");
+    let give = abi(
+        "allow(bytes32,address,address,bytes32,uint128)",
+        &[
+            tag("other"),
+            addr(owner),
+            addr(bob().address),
+            service,
+            num(1u8),
+        ],
+    );
+    assert_eq!(c.send_to(&bob(), Some(LEDGER), 7, &give).status, 1);
+    let draw = abi(
+        "draw(bytes32,address,bytes32,uint128,uint128,bytes32)",
+        &[tag("other"), addr(owner), service, num(1u8), num(7u8), ZERO],
+    );
+    assert_eq!(c.send_to(&bob(), Some(LEDGER), 0, &draw).status, 1);
+    let before = c.balance(proxy);
+    let to = |who| abi("collect(uint256,address)", &[num(7u8), addr(who)]);
+    assert_eq!(c.send_to(&bob(), Some(LEDGER), 0, &to(proxy)).status, 0);
+    assert_eq!(c.balance(proxy), before);
+    assert_eq!(c.send_to(&bob(), Some(LEDGER), 0, &to([7; 20])).status, 1);
     let r = c.send_to(&bob(), Some(proxy), 1, &[]);
     assert_eq!(r.status, 0);
     c.refused(
@@ -1629,6 +1690,8 @@ fn the_gas_of_every_call_is_pinned() {
     // cheapest: they pay for their execution, not the calldata floor.
     let mut bytes = vec![0; 256 * CHUNK_LEN];
     bytes[..CHUNK_LEN].fill(0xA5);
+    // Half full, and still above the floor.
+    bytes[254 * CHUNK_LEN..][..30_000].fill(0xA5);
     let blob = Blob::new(bytes);
     let mut measured = Vec::new();
     let price = blob.rent(1) + blob.deposit();
@@ -1638,8 +1701,25 @@ fn the_gas_of_every_call_is_pinned() {
     let first = blob.put(255);
     let executed = c.ok(&carol(), 0, &first).gas_used - standard(&first);
     measured.push(("put, execution", executed));
+    // What the bytes are makes no difference to the execution.
+    let [half, empty] = [254, 253].map(|index| {
+        let data = blob.put(index);
+        let used = c.ok(&carol(), 0, &data).gas_used;
+        assert!(used > priced(&data, 10, 40));
+        used - standard(&data)
+    });
+    assert_eq!(half, empty);
     let dense = blob.put(0);
     assert_eq!(blob.proof(0).len(), 8);
+    // The gas limit a client sets, for the dearest chunk.
+    let r = c.node.call(&CallRequest {
+        from: carol().address,
+        to: Some(c.proxy),
+        data: dense.clone(),
+        gas: 2_750_000,
+        ..CallRequest::default()
+    });
+    assert_eq!(r.unwrap().status, call_status::SUCCESS);
     let floor = priced(&dense, 10, 40);
     measured.push((
         "put, execution and standard calldata",
@@ -1654,15 +1734,6 @@ fn the_gas_of_every_call_is_pinned() {
         "put, left below the floor",
         floor - executed - standard(&dense),
     ));
-    // The gas limit a client sets.
-    let r = c.node.call(&CallRequest {
-        from: carol().address,
-        to: Some(c.proxy),
-        data: blob.put(1),
-        gas: 2_750_000,
-        ..CallRequest::default()
-    });
-    assert_eq!(r.unwrap().status, call_status::SUCCESS);
     let held = c.ok(&carol(), 0, &dense).gas_used;
     assert_eq!(held, floor, "a chunk that came too late costs the same");
 
@@ -1699,16 +1770,16 @@ fn the_gas_of_every_call_is_pinned() {
         [
             ("request", 206_446),
             ("put, execution", 1_396_686),
-            ("put, execution and standard calldata", 2_471_610),
-            ("put, what the transaction pays", 2_655_810),
-            ("put, left below the floor", 184_200),
-            ("remove, 256 chunks", 1_596_189),
+            ("put, execution and standard calldata", 2_471_622),
+            ("put, what the transaction pays", 2_655_840),
+            ("put, left below the floor", 184_218),
+            ("remove, 256 chunks", 1_596_201),
             ("confirm", 100_412),
             ("fund", 73_773),
             ("withdraw", 80_611),
             ("renew", 83_226),
             ("eth_call, read", 185_829),
-            ("requestFor, by an allowance", 276_680),
+            ("requestFor, by an allowance", 277_260),
         ]
     );
 }

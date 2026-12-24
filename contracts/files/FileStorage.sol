@@ -117,6 +117,8 @@ contract FileStorage is IFileStorage, IFileStorageAdmin {
     uint256 private earned;
     address private beneficiary;
     address private guardian;
+    /// @dev While the ledger is paying what it was charged.
+    bool private transient drawing;
 
     modifier onlyAdmin() {
         if (msg.sender != _admin()) revert NotAdmin();
@@ -142,9 +144,10 @@ contract FileStorage is IFileStorage, IFileStorageAdmin {
         guardian = guardian_;
     }
 
-    /// @dev The ledger pays what it was charged.
+    /// @dev The ledger pays what it was charged. Others who have money there could send it here too, where it would be
+    /// nobody's.
     receive() external payable {
-        if (msg.sender != address(ledger)) revert SendFailed(address(this));
+        if (!drawing || msg.sender != address(ledger)) revert SendFailed(address(this));
     }
 
     // ------------------------------------------------------------- storing
@@ -719,7 +722,9 @@ contract FileStorage is IFileStorage, IFileStorageAdmin {
         if (allowanceId == 0 || address(ledger) == address(0)) revert NoAllowance(owner, id);
         uint256 before = address(this).balance;
         ledger.draw(allowanceId, owner, "storage", units, uint128(cost), id);
+        drawing = true;
         ledger.collect(cost, address(this));
+        drawing = false;
         uint256 got = address(this).balance - before;
         if (got != cost) revert WrongPayment(got, cost);
     }

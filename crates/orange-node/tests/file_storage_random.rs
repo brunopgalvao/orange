@@ -691,12 +691,15 @@ fn random_runs_agree_with_a_count_of_every_second() {
             "fund",
             "withdraw",
             "renew",
+            "renewWith",
             "setAutoRenew",
             "remove",
             "release",
             "release of a request",
             "setPrice",
+            "cancelPrice",
             "pause",
+            "unpause",
         ] {
             assert!(did.contains_key(what), "no {what}: {did:?}");
         }
