@@ -1240,3 +1240,50 @@ fn a_socket_traces_only_where_the_debug_namespace_is_served() {
     assert_eq!(traced["result"]["to"], data(&[9; 20]));
     assert_eq!(traced["result"]["type"], "CALL");
 }
+
+/// A node whose blocks hold large logs, and a server for it.
+fn served(alice: &Wallet) -> (Rpc, Server, SocketAddr) {
+    let rpc = Rpc::new(node(alice));
+    let listener = bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    (rpc, Server::start(listener, Limits::default()), addr)
+}
+
+/// The blocks a `logs` subscription's filter names are checked as
+/// `eth_getLogs` checks them, though it reports new blocks only (spec 20
+/// §8.7.3); how wide the range is does not matter, since nothing scans it.
+#[test]
+fn a_logs_subscription_refuses_blocks_that_make_no_sense() {
+    let alice = Wallet::new(1);
+    let (mut rpc, server, addr) = served(&alice);
+    let s = &server;
+    let mut client = Client::connect(addr, "");
+    opened(s, &mut rpc, &mut client);
+    mine(&mut rpc);
+    mine(&mut rpc);
+    let unknown = data(&[7; 32]);
+    for filter in [
+        json!({ "fromBlock": "bogus" }),
+        json!({ "toBlock": "bogus" }),
+        json!({ "fromBlock": "0x2", "toBlock": "0x1" }),
+        json!({ "blockHash": unknown }),
+    ] {
+        let body = request(1, "eth_getLogs", &json!([filter]));
+        let refused = ask(s, &mut rpc, &mut client, &body)["error"].clone();
+        assert!(refused["code"].is_number(), "{filter}");
+        let body = request(1, "eth_subscribe", &json!(["logs", filter]));
+        let answer = ask(s, &mut rpc, &mut client, &body);
+        assert_eq!(answer["error"], refused, "{filter}: {answer}");
+    }
+    let block = rpc.node_mut().block_by_number(1).unwrap().unwrap();
+    let hash = data(&orange_eth::header::block_hash(&block, keccak256));
+    rpc.max_log_range = 1;
+    for filter in [
+        json!({ "fromBlock": "0x0", "toBlock": "latest" }),
+        json!({ "blockHash": hash }),
+    ] {
+        let body = request(1, "eth_subscribe", &json!(["logs", filter]));
+        let answer = ask(s, &mut rpc, &mut client, &body);
+        assert!(answer["result"].is_string(), "{answer}");
+    }
+}

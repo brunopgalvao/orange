@@ -1022,8 +1022,9 @@ impl Rpc {
         Ok(views::block(header, hash, &transactions, size))
     }
 
-    /// The heights a filter covers, within the chain and the range limit.
-    fn filter_heights(&mut self, blocks: &Blocks) -> Result<(u64, u64), RpcError> {
+    /// The heights a filter names: those of a block hash the node knows, or
+    /// of a range that is not reversed.
+    pub(crate) fn check_blocks(&mut self, blocks: &Blocks) -> Result<(u64, u64), RpcError> {
         match blocks {
             Blocks::Hash(hash) => match self.header_by_hash(hash)? {
                 Some(header) => Ok((header.height, header.height)),
@@ -1035,6 +1036,17 @@ impl Rpc {
                 if from > to {
                     return Err(RpcError::invalid_params("invalid block range"));
                 }
+                Ok((from, to))
+            }
+        }
+    }
+
+    /// The heights a filter covers, within the chain and the range limit.
+    fn filter_heights(&mut self, blocks: &Blocks) -> Result<(u64, u64), RpcError> {
+        let (from, to) = self.check_blocks(blocks)?;
+        match blocks {
+            Blocks::Hash(_) => Ok((from, to)),
+            Blocks::Range(..) => {
                 let to = to.min(self.block_number()?);
                 if to.saturating_sub(from) >= self.max_log_range {
                     return Err(RpcError::with_code(

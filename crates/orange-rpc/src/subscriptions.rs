@@ -198,6 +198,7 @@ impl Subscriptions {
     }
 
     fn unsubscribe(&mut self, id: u64, params: &[Value]) -> Result<Value, RpcError> {
+                rpc.check_blocks(&filter.blocks)?;
         let sub = param_str(params, 0)?;
         let removed = self
             .sockets
