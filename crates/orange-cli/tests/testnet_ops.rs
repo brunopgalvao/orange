@@ -238,3 +238,31 @@ fn a_stale_pid_file_names_no_node() {
     assert!(left.starts_with("a: stopped"), "{left}");
     assert!(!run.join("node.pid").exists());
 }
+
+/// A host or role that names nothing is a mistake, not nothing to do: an
+/// operator stopping a compromised key must not read silence as success.
+#[test]
+fn a_selection_of_no_host_is_refused() {
+    let hosts = Hosts::new(
+        "select",
+        "val-a rpc local 127.0.0.1:1 127.0.0.1:2\nval-b rpc local 127.0.0.1:3 127.0.0.1:4\n",
+    );
+    for (selection, message) in [
+        (&["--hosts", "val_a"][..], "no host val_a in "),
+        (&["--hosts", "val-a,val_b"], "no host val_b in "),
+        (&["--hosts", ","], "select no host"),
+        (&["--role", "validators"], "role validators is not"),
+        (&["--role", "validator"], "select no host"),
+        (
+            &["--hosts", "val-a", "--role", "bootnode"],
+            "select no host",
+        ),
+    ] {
+        let (ok, text) = hosts.ops(&[selection, &["stop"]].concat());
+        assert!(!ok && text.contains(message), "{selection:?}: {text}");
+        assert!(!text.contains("stopped"), "{selection:?}: {text}");
+    }
+    let (ok, text) = hosts.ops(&["--hosts", "val-b,val-a", "--role", "rpc", "stop"]);
+    assert!(ok, "{text}");
+    assert_eq!(text, "val-a: stopped\nval-b: stopped\n");
+}

@@ -25,6 +25,9 @@
 #   prometheus                    a Prometheus configuration scraping every node
 #   ansible-inventory             the hosts as an Ansible INI inventory
 #
+# --hosts and --role narrow a command to some hosts; a name the inventory
+# does not list, or a selection of no host, is an error.
+#
 # Inventory (default ./inventory), one host per line, '#' comments:
 #
 #   <name> <role> <ssh> <p2p> <rpc> [option=value ...]
@@ -148,6 +151,15 @@ index_of() {
     done
     die "no host $1 in $INVENTORY"
 }
+
+# A name or a role that selects nothing is a mistake, not nothing to do.
+if [ -n "$ONLY_HOSTS" ]; then
+    while IFS= read -r name; do
+        [ -z "$name" ] || index_of "$name" >/dev/null
+    done <<<"$(tr ',' '\n' <<<"$ONLY_HOSTS")"
+fi
+case "$ONLY_ROLE" in '' | validator | rpc | bootnode) ;; *) die "role $ONLY_ROLE is not validator, rpc or bootnode" ;; esac
+[ -n "$(selected)" ] || die "${ONLY_HOSTS:+--hosts $ONLY_HOSTS }${ONLY_ROLE:+--role $ONLY_ROLE }select no host of $INVENTORY"
 
 local_root() { opt "$1" root "$LOCAL/${NAMES[$1]}"; }
 
