@@ -22,6 +22,11 @@
 //! - **admit**: taking the block's transactions into the pool beforehand,
 //!   on the same thread, spread over the slot rather than at its start.
 //!
+//! A young chain is a cheap one: its store is small, and forgets nothing until
+//! the blocks it keeps the state of wrote more than the history budget (spec 20
+//! §5.1), about a hundred full blocks. `ORANGE_LIMITS_AGE` makes that many full
+//! blocks before the measured ones; with 150 a run takes many minutes.
+//!
 //! The assertions are about correctness only: every block is full, every
 //! transaction succeeds and all validators hold the same header. Nothing
 //! fails for being slow. What moves every figure is printed beside them: the
@@ -423,6 +428,16 @@ impl Samples {
         (ratio - 1.0).abs() * 100.0 <= STABLE_PERCENT
     }
 
+    /// The median of each of `batches` equal batches, in milliseconds: a
+    /// trend shows here.
+    fn by_batch(&self, batches: usize) -> String {
+        let medians = self.0.chunks(self.0.len() / batches).map(|batch| {
+            let median = Samples(batch.to_vec()).percentile(50);
+            format!("{:.0}", median.as_secs_f64() * 1e3)
+        });
+        medians.collect::<Vec<_>>().join(", ")
+    }
+
     fn worst(&self) -> Duration {
         self.percentile(100)
     }
@@ -540,6 +555,29 @@ fn check_full(node: &mut Node, load: &Load, header: &BlockHeader) {
     }
 }
 
+/// Makes the full blocks `ORANGE_LIMITS_AGE` asks for ahead of the measured
+/// ones, and prints how validating them changes as the store grows.
+fn grow_old(net: &mut Network, traffic: &mut Traffic, load: &Load) {
+    let age = std::env::var("ORANGE_LIMITS_AGE")
+        .map_or(0, |n| n.parse::<u32>().expect("a number of blocks"));
+    let mut aging = Samples::default();
+    for i in 1..=age {
+        net.admit(&traffic.make(load));
+        let (times, header) = net.block();
+        assert_eq!(header.tx_hashes.0.len(), load.txs);
+        aging.0.extend(times.validate);
+        if i % 25 == 0 {
+            let stats = net.nodes[0].chain_store().unwrap().stats();
+            eprintln!(
+                "full block {i}: {} versions in {} MiB; the last 25 validate  {}",
+                stats.versions,
+                stats.size_bytes >> 20,
+                std::mem::take(&mut aging).line()
+            );
+        }
+    }
+}
+
 /// Measures full blocks of `load` until the figures for building and
 /// validating are stable or time is up, and prints what it found.
 fn measure(net: &mut Network, traffic: &mut Traffic, load: &Load) {
@@ -552,12 +590,13 @@ fn measure(net: &mut Network, traffic: &mut Traffic, load: &Load) {
         mut leader,
         mut admit,
     ] = <[Samples; 6]>::default();
-    let written = net.written();
-    let mut blocks = 0;
-    let start = Instant::now();
     // One block's worth more than fits, so that the limit and not the supply
     // ends each block, and the pool has senders left to look at after it.
     net.admit(&traffic.make(load));
+    grow_old(net, traffic, load);
+    let written = net.written();
+    let mut blocks = 0;
+    let start = Instant::now();
     let mut batches = 0;
     let mut last = BlockHeader::default();
     let mut bytes = 0;
@@ -586,6 +625,7 @@ fn measure(net: &mut Network, traffic: &mut Traffic, load: &Load) {
         }
     };
     let (nodes, node_bytes) = net.written();
+    let stats = net.nodes[0].chain_store().unwrap().stats();
     let (nodes, store_bytes) = (
         (nodes - written.0) / blocks,
         (node_bytes - written.1) / blocks,
@@ -608,17 +648,21 @@ fn measure(net: &mut Network, traffic: &mut Traffic, load: &Load) {
     let _ = write!(
         out,
         "\n{}: {} transactions, {} bytes, {} gas, {} slots written; \
-         the store takes {nodes} trie nodes, {} KiB of entries a block\n\
+         the store takes {nodes} trie nodes, {} KiB of entries a block, \
+         and holds {} versions in {} MiB after {} blocks\n\
          \x20 build     {}\n  vote      {}\n  validate  {}\n  in memory {}\n  leader    {}\n  admit     {}\n\
          \x20 slower and still within half a slot: a validator {}; without its disk {}\n\
          \x20 validating and admitting a block together: {:.0} ms by the medians, of a slot of {SLOT_MS} ms\n\
-         \x20 load {} before, {} after; figures {} within {STABLE_PERCENT}% over {blocks} blocks",
+         \x20 load {} before, {} after; figures {} within {STABLE_PERCENT}% over {blocks} blocks, validate by batches of {BATCH}: {} ms",
         load.name,
         last.tx_hashes.0.len(),
         bytes,
         last.gas_used,
         load.writes * load.txs as u64,
         store_bytes >> 10,
+        stats.versions,
+        stats.size_bytes >> 20,
+        last.height,
         build.line(),
         vote.line(),
         validate.line(),
@@ -631,6 +675,7 @@ fn measure(net: &mut Network, traffic: &mut Traffic, load: &Load) {
         before,
         self::load(),
         if stable { "settled" } else { "did NOT settle" },
+        validate.by_batch(batches),
     );
     eprintln!("{out}");
 }
@@ -719,7 +764,8 @@ fn full_of_large_calls_that_overwrite() {
 
 /// Storage slots of the largest genesis worth planning for: 64 MiB of
 /// encoded parameters. `ORANGE_GENESIS_SLOTS` asks for another number, to
-/// look for the real limit.
+/// look for the real limit: on 2026-12-25, 2 000 000 slots (122 MiB) opened
+/// and `kernel_init` trapped on 2 200 000 (134 MiB).
 const GENESIS_SLOTS: u64 = 1_000_000;
 
 #[test]
