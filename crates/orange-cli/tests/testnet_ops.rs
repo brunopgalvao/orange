@@ -168,3 +168,44 @@ fn a_rollback_run_again_changes_nothing() {
     assert!(hosts.runs("a", "v3"));
     assert!(hosts.on("a", &["rollback"]).0 && hosts.runs("a", "v1"));
 }
+
+/// A host that does not answer costs neither its earlier key backup nor the
+/// other hosts' new ones.
+#[test]
+fn a_failed_key_backup_keeps_the_earlier_one() {
+    let hosts = Hosts::new(
+        "backup",
+        "a rpc local 127.0.0.1:1 127.0.0.1:2\nb rpc local 127.0.0.1:3 127.0.0.1:4\n",
+    );
+    for host in ["a", "b"] {
+        let keys = hosts.host(host).join("etc/orange/keys");
+        std::fs::create_dir_all(&keys).unwrap();
+        std::fs::write(keys.join("node.key"), host).unwrap();
+    }
+    let out = hosts.path("backup");
+    let (ok, text) = hosts.ops(&["backup-keys", &out]);
+    assert!(ok, "{text}");
+    let tar = |host: &str| std::fs::read(format!("{out}/{host}-keys.tar")).unwrap();
+    let kept = tar("a");
+    assert!(!kept.is_empty());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(format!("{out}/a-keys.tar")).unwrap();
+        assert_eq!(mode.permissions().mode() & 0o777, 0o600);
+    }
+    // Host a dies; host b has a new key since.
+    std::fs::remove_dir_all(hosts.host("a")).unwrap();
+    std::fs::write(hosts.host("b").join("etc/orange/keys/node.key"), "new").unwrap();
+    let before = tar("b");
+    let (ok, text) = hosts.ops(&["backup-keys", &out]);
+    assert!(!ok && text.contains("a: "), "{text}");
+    assert_eq!(tar("a"), kept, "the earlier backup is gone");
+    assert_ne!(tar("b"), before, "host b was not backed up");
+    // An answer that is no archive of keys replaces nothing either.
+    std::fs::create_dir_all(hosts.host("a").join("opt/orange/bin")).unwrap();
+    std::fs::write(hosts.host("a").join("opt/orange/bin/orange-host"), "").unwrap();
+    assert!(!hosts.ops(&["backup-keys", &out]).0);
+    assert_eq!(tar("a"), kept);
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 2, "litter left");
+}
