@@ -330,6 +330,17 @@ fn a_selection_of_no_host_is_refused() {
         assert!(!ok && text.contains(message), "{selection:?}: {text}");
         assert!(!text.contains("stopped"), "{selection:?}: {text}");
     }
+    // After the command they would select every host.
+    for option in [
+        &["--hosts", "val-a"][..],
+        &["--role", "rpc"],
+        &["--dry-run"],
+    ] {
+        let (ok, text) = hosts.ops(&[&["stop"], option].concat());
+        let message = format!("{} goes before the command", option[0]);
+        assert!(!ok && text.contains(&message), "{option:?}: {text}");
+        assert!(!text.contains("stopped"), "{option:?}: {text}");
+    }
     let (ok, text) = hosts.ops(&["--hosts", "val-b,val-a", "--role", "rpc", "stop"]);
     assert!(ok, "{text}");
     assert_eq!(text, "val-a: stopped\nval-b: stopped\n");

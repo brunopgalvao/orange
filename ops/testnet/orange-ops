@@ -29,7 +29,8 @@
 #   ansible-inventory             the hosts as an Ansible INI inventory
 #
 # --hosts and --role narrow a command to some hosts; a name the inventory
-# does not list, or a selection of no host, is an error.
+# does not list, or a selection of no host, is an error, and so is an option
+# after the command.
 #
 # Inventory (default ./inventory), one host per line, '#' comments:
 #
@@ -91,6 +92,11 @@ COMMAND=${1:-}
 shift
 # The command's own arguments: parsing the inventory reuses "$@".
 ARGS=("$@")
+# After the command an option would be passed over, and `stop --hosts a` would
+# stop every host.
+for a in ${ARGS[@]+"${ARGS[@]}"}; do
+    case "$a" in --dry-run | --inventory | --hosts | --role) die "$a goes before the command" ;; esac
+done
 
 # --- the inventory -------------------------------------------------------
 
