@@ -1,0 +1,1 @@
+[{"inputs":[{"internalType":"bytes32","name":"id","type":"bytes32"}],"name":"onConfirmed","outputs":[],"stateMutability":"nonpayable","type":"function"},{"inputs":[{"internalType":"bytes32","name":"id","type":"bytes32"}],"name":"onTimeout","outputs":[],"stateMutability":"nonpayable","type":"function"}]
