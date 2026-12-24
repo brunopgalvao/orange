@@ -22,12 +22,13 @@ use orange_abi::rotation::{
     offence, rotation_message,
 };
 use orange_abi::staking::{
-    DkgEnvelope, DkgProgress, DkgRequest, DkgRun, GWEI, KIND_DKG, KeySetRecord, KeystoreRequest,
-    PartialShare, STAKING_ADDRESS, StakingAction, StakingParams, StakingStatus, ValidatorKey,
-    envelope, event, first_view, keys as skeys, query, selector, view_epoch,
+    DkgEnvelope, DkgProgress, DkgReply, DkgRequest, DkgRun, GWEI, KIND_DKG, KeySetRecord,
+    KeySetVote, KeystoreRequest, PartialShare, STAKING_ADDRESS, StakingAction, StakingParams,
+    StakingStatus, ValidatorKey, envelope, event, first_view, keys as skeys, query, selector,
+    view_epoch,
 };
 use orange_abi::types::{Block, Effect, Genesis, Input};
-use orange_abi::{Decode, Encode};
+use orange_abi::{Decode, Encode, pieces};
 use orange_host::hash::keccak256;
 use orange_node::keystore::{Keystore, encryption_key};
 use orange_node::{Node, NodeConfig, Sim, StoreConfig, SubmitError, validator_id};
@@ -1074,8 +1075,8 @@ fn bls_certificate(node: &Node, height: u64) -> Option<Vec<u8>> {
 
 /// The key set with id `id` that `node`'s chain adopted.
 fn key_set(node: &Node, id: u64) -> Option<KeySetRecord> {
-    node.state_get(&[skeys::KEY_SET, &id.to_be_bytes()].concat())
-        .map(|b| KeySetRecord::from_bytes(&b).unwrap())
+    let key = [skeys::KEY_SET, &id.to_be_bytes()].concat();
+    pieces::read(&key, |k| node.state_get(k)).map(|b| KeySetRecord::from_bytes(&b).unwrap())
 }
 
 fn public_key(record: &KeySetRecord) -> orange_bls::PublicKey {
@@ -1127,10 +1128,9 @@ fn partials_of(node: &Node, key: &SigningKey, id: u64, message: &[u8]) -> Vec<Pa
             .unwrap(),
     )
     .unwrap();
-    let transcript: Vec<Vec<u8>> = node
-        .state_scan(&[skeys::MESSAGE, &id.to_be_bytes()].concat())
-        .into_iter()
-        .map(|(_, v)| v)
+    let senders = u32::try_from(run.recipients.0.len()).unwrap();
+    let transcript: Vec<Vec<u8>> = (0..3)
+        .flat_map(|phase| (1..=senders).filter_map(move |i| dkg_message(node, id, phase, i)))
         .collect();
     let Some(position) = run
         .recipients
@@ -1245,15 +1245,14 @@ fn progress(node: &Node, epoch: u64) -> DkgProgress {
 /// The DKG message of sender `index` in `phase` of `epoch`'s run, as chain
 /// state recorded it.
 fn dkg_message(node: &Node, epoch: u64, phase: u8, index: u32) -> Option<Vec<u8>> {
-    node.state_get(
-        &[
-            skeys::MESSAGE,
-            &epoch.to_be_bytes(),
-            &[phase],
-            &index.to_be_bytes(),
-        ]
-        .concat(),
-    )
+    let key = [
+        skeys::MESSAGE,
+        &epoch.to_be_bytes(),
+        &[phase],
+        &index.to_be_bytes(),
+    ]
+    .concat();
+    pieces::read(&key, |k| node.state_get(k))
 }
 
 /// A validator whose keystore is still computing when its peers have all
@@ -2882,6 +2881,333 @@ fn execute(node: &mut Node, height: u64, txs: Vec<Vec<u8>>, dkg: &[ConsensusMess
         },
     })
     .unwrap();
+}
+
+fn dkg_run(node: &Node, epoch: u64) -> DkgRun {
+    let key = [skeys::RUN, &epoch.to_be_bytes()].concat();
+    DkgRun::from_bytes(&node.state_get(&key).unwrap()).unwrap()
+}
+
+/// What `key`, dealer and recipient `index` of `epoch`'s run, sends once
+/// `upto` phases have ended, from the messages `node`'s chain recorded.
+fn duty_of(node: &Node, key: &SigningKey, epoch: u64, index: u32, upto: u8) -> Vec<u8> {
+    let run = dkg_run(node, epoch);
+    let n = u32::try_from(run.dealers.0.len()).unwrap();
+    let transcript = (0..upto)
+        .flat_map(|phase| (1..=n).filter_map(move |i| dkg_message(node, epoch, phase, i)))
+        .collect();
+    let as_dealer = upto == 0 || upto == 2;
+    let request = KeystoreRequest::WeightedDkg {
+        request: DkgRequest {
+            key_set: epoch,
+            session: run.session,
+            threshold: run.threshold,
+            dealers: n,
+            recipients: run.keys.clone(),
+            dealer: if as_dealer { index } else { 0 },
+            recipient: if as_dealer { 0 } else { index },
+            transcript: Seq(transcript),
+            upto,
+            ..DkgRequest::default()
+        },
+        shares: run.shares.clone(),
+    };
+    let reply = Keystore::default()
+        .handle(Some(key), &request.to_bytes())
+        .unwrap();
+    match DkgReply::from_bytes(&reply).unwrap() {
+        DkgReply::Message(m) => m,
+        DkgReply::Finished(vote) => vote.to_bytes(),
+        DkgReply::Idle => panic!("nothing to send"),
+    }
+}
+
+/// A DKG message no honest participant sends, longer than the run gives
+/// room for, is neither stored nor counted, however often a block carries
+/// it, so no participant can end a phase before the others have spoken
+/// (spec 15 §6.2); one of the honest shape is, once.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn dkg_messages_no_run_asks_for_are_neither_stored_nor_counted() {
+    use orange_bls::dkg::{Complaints, Justification, Message, RevealedShare};
+    let keys = keys(4);
+    let genesis = genesis(&keys, &[0, 1, 2, 3], &[STAKE; 4], &staking(40, 4));
+    let mut node = Node::open(kernel_module(), &genesis, at(10_000)).unwrap();
+    let session = dkg_run(&node, 0).session;
+    let message = |i: usize, body: Vec<u8>| envelope_of(&keys[i], 0, envelope::MESSAGE, body);
+    // Dealer 1's own dealing, padded past what one storage value holds, and
+    // padded by a byte.
+    let dealing = duty_of(&node, &keys[0], 0, 1, 0);
+    let mut long = dealing.clone();
+    long.resize(70_000, 0);
+    let mut padded = dealing.clone();
+    padded.push(0);
+    let long = message(0, long);
+    let copies = vec![long.clone(), long.clone(), long, message(0, padded)];
+    execute(&mut node, 1, vec![], &copies);
+    let p = progress(&node, 0);
+    assert_eq!((p.phase, p.dealings), (0, 0));
+    assert!(dkg_message(&node, 0, 0, 1).is_none());
+    // The four dealings, one of them twice.
+    let mut dealings: Vec<ConsensusMessage> = (1..=4u32)
+        .zip(&keys)
+        .map(|(i, k)| duty_of(&node, k, 0, i, 0))
+        .zip(0..)
+        .map(|(body, i)| message(i, body))
+        .collect();
+    dealings.push(message(0, dealing.clone()));
+    execute(&mut node, 2, vec![], &dealings[3..]);
+    let p = progress(&node, 0);
+    assert_eq!((p.phase, p.dealings), (0, 2));
+    execute(&mut node, 3, vec![], &dealings);
+    let p = progress(&node, 0);
+    assert_eq!((p.phase, p.dealings), (1, 4));
+    assert_eq!(dkg_message(&node, 0, 0, 1), Some(dealing));
+    // Complaints that name more dealers than the run has.
+    let complaints = |accuser: u32, dealers: Vec<u32>| {
+        let body = Message::Complaints(Complaints {
+            session,
+            accuser,
+            dealers,
+        });
+        message(accuser as usize - 1, body.to_bytes())
+    };
+    let long = complaints(1, vec![1; 20_000]);
+    let copies = [long.clone(), long.clone(), long, complaints(1, vec![2; 5])];
+    execute(&mut node, 4, vec![], &copies);
+    let p = progress(&node, 0);
+    assert_eq!((p.phase, p.complaints, p.accused.0.len()), (1, 0, 0));
+    let honest = [
+        complaints(1, vec![1, 2, 3, 4]),
+        complaints(2, vec![]),
+        complaints(3, vec![]),
+        complaints(4, vec![]),
+    ];
+    execute(&mut node, 5, vec![], &honest);
+    let p = progress(&node, 0);
+    assert_eq!((p.phase, p.complaints), (2, 4));
+    assert_eq!(p.accused.0, [1, 2, 3, 4]);
+    // A justification that reveals more shares than the key has.
+    let shares = |n: usize| {
+        let body = Message::Justification(Justification {
+            session,
+            dealer: 1,
+            shares: vec![
+                RevealedShare {
+                    index: 1,
+                    share: [1; 32],
+                };
+                n
+            ],
+        });
+        message(0, body.to_bytes())
+    };
+    execute(&mut node, 6, vec![], &[shares(17), shares(3_000)]);
+    let p = progress(&node, 0);
+    assert_eq!((p.phase, p.justified), (2, 0));
+    let honest: Vec<ConsensusMessage> = (1..=4u32)
+        .zip(&keys)
+        .map(|(i, k)| duty_of(&node, k, 0, i, 2))
+        .zip(0..)
+        .map(|(body, i)| message(i, body))
+        .collect();
+    execute(&mut node, 7, vec![], &honest);
+    assert_eq!(progress(&node, 0).phase, 3);
+    // Confirmations without the run's shape: not one vote is recorded, so
+    // each validator's own still counts.
+    let vote = duty_of(&node, &keys[0], 0, 1, 3);
+    let confirm = |i: usize, body: Vec<u8>| envelope_of(&keys[i], 0, envelope::CONFIRM, body);
+    let decoded = KeySetVote::from_bytes(&vote).unwrap();
+    let empty = KeySetVote::default();
+    let mut swapped = decoded.clone();
+    swapped.public_shares.0[0].pop();
+    swapped.public_shares.0[1].push(0);
+    assert_eq!(swapped.to_bytes().len(), vote.len());
+    let junk: Vec<ConsensusMessage> = (0..4)
+        .flat_map(|i| {
+            [
+                confirm(i, empty.to_bytes()),
+                confirm(i, swapped.to_bytes()),
+                confirm(i, vec![0xFF; vote.len()]),
+            ]
+        })
+        .collect();
+    execute(&mut node, 8, vec![], &junk);
+    assert!(node.state_scan(skeys::VOTE).is_empty());
+    assert!(key_set(&node, 0).is_none());
+    let votes: Vec<ConsensusMessage> = (0..3).map(|i| confirm(i, vote.clone())).collect();
+    execute(&mut node, 9, vec![], &votes);
+    let record = key_set(&node, 0).unwrap();
+    assert_eq!(record.key_set, decoded.key_set);
+    assert_eq!(record.public_shares, decoded.public_shares);
+}
+
+/// The largest set the kernel registers, 256 members with an encryption key
+/// each (spec 15 §2): its dealing, its confirmation and its key set are all
+/// longer than one storage value (65 536 bytes), and are kept for proposals,
+/// recorded and read back all the same (spec 15 §7.1). One
+/// member, with three quarters of the stake, speaks; the others are absent,
+/// so two phases last to their deadlines.
+#[test]
+fn a_set_of_256_members_makes_a_key() {
+    let keys: Vec<SigningKey> = (0..256u32)
+        .map(|i| SigningKey::from_slice(&keccak256(&i.to_be_bytes())).unwrap())
+        .collect();
+    let members: Vec<usize> = (0..256).collect();
+    let mut weights = vec![10; 256];
+    weights[0] = 7_690;
+    let genesis = genesis(&keys, &members, &weights, &staking(16, 4));
+    let mut node = Node::open(kernel_module(), &genesis, at(10_000)).unwrap();
+    node.set_backend(orange_host::Backend::Native);
+    node.start(None).unwrap();
+    let run = dkg_run(&node, 0);
+    assert_eq!((run.threshold, run.share_count()), (683, 1_024));
+    let mut height = 0;
+    for (phase, kind, len) in [
+        (0, envelope::MESSAGE, 98_425),
+        (1, envelope::MESSAGE, 38),
+        (3, envelope::CONFIRM, 164_901),
+    ] {
+        let body = duty_of(&node, &keys[0], 0, 1, phase);
+        assert_eq!(body.len(), len);
+        if phase == 0 {
+            let dealing = envelope_of(&keys[0], 0, kind, body.clone());
+            node.deliver(validator_id(&keys[0]), TOPIC, dealing.to_bytes())
+                .unwrap();
+            assert_eq!(persisted_entries(&node, b"dkg/pool").len(), 1);
+        }
+        height += 1;
+        let m = envelope_of(&keys[0], 0, kind, body.clone());
+        execute(&mut node, height, vec![], &[m]);
+        if kind == envelope::MESSAGE {
+            assert_eq!(dkg_message(&node, 0, phase, 1), Some(body));
+            while progress(&node, 0).phase == phase {
+                height += 1;
+                execute(&mut node, height, vec![], &[]);
+            }
+        }
+    }
+    let record = key_set(&node, 0).unwrap();
+    assert!(record.to_bytes().len() > 3 * 65_536);
+    assert_eq!(record.threshold(), 683);
+    assert_eq!(record.public_shares.0.len(), 1_024);
+    assert_eq!(record.shareholders.0.len(), 1_024);
+    // The kernel reads it back as the active key set.
+    assert_eq!(status(&mut node).active, Some(record));
+    // Every entry is one the host takes.
+    assert!(node.state_scan(b"").iter().all(|(_, v)| v.len() <= 65_536));
+}
+
+/// What the chain cannot record in the next block never enters the pool, so
+/// a member of the set cannot take the room of a proposal with it (spec 15
+/// §6.2): a confirmation before its phase or without the run's shape, a
+/// message ahead of its phase, one longer than any honest one.
+#[test]
+fn the_pool_takes_only_envelopes_the_next_block_can_record() {
+    let keys = keys(5);
+    let kernel = kernel_module();
+    // The fifth member has no node: the test speaks for it.
+    let genesis = genesis(&keys, &[0, 1, 2, 3, 4], &[STAKE; 5], &staking(40, 4));
+    let mut sim = Sim::new(kernel, &genesis, &keys[..4], 0, &at(10_000), 20).unwrap();
+    let session = dkg_run(&sim.nodes[0], 0).session;
+    let body = |phase: u8, len: usize| {
+        let mut body = vec![phase];
+        body.extend_from_slice(&session);
+        body.extend_from_slice(&5u32.to_le_bytes());
+        body.resize(len, 0);
+        body
+    };
+    let offer = |sim: &mut Sim, kind: u8, body: Vec<u8>| {
+        let m = envelope_of(&keys[4], 0, kind, body);
+        for node in &mut sim.nodes {
+            node.deliver(validator_id(&keys[4]), TOPIC, m.to_bytes())
+                .unwrap();
+        }
+    };
+    let held = |sim: &Sim| {
+        let id = validator_id(&keys[4]);
+        sim.nodes
+            .iter()
+            .flat_map(|n| persisted_entries(n, b"dkg/pool"))
+            .filter(|e| e[..32] == id)
+            .count()
+    };
+    offer(&mut sim, envelope::CONFIRM, vec![7; 1 << 20]);
+    offer(
+        &mut sim,
+        envelope::CONFIRM,
+        KeySetVote::default().to_bytes(),
+    );
+    offer(&mut sim, envelope::MESSAGE, body(1, 38));
+    offer(&mut sim, envelope::MESSAGE, body(2, 38));
+    offer(&mut sim, envelope::MESSAGE, body(0, 1 << 20));
+    assert_eq!(held(&sim), 0);
+    // A dealing it could have sent has its place.
+    let dealing = duty_of(&sim.nodes[0], &keys[4], 0, 5, 0);
+    offer(&mut sim, envelope::MESSAGE, dealing);
+    assert_eq!(held(&sim), 4);
+    // In the confirmation phase, a vote that is none has not.
+    let confirming = sim
+        .run_until(200 * SLOT_MS, |s| {
+            progress(&s.nodes[0], 0).phase == 3 && held(s) == 0
+        })
+        .unwrap();
+    assert!(confirming, "{:?}", sim.finalized_heights().unwrap());
+    offer(&mut sim, envelope::CONFIRM, vec![7; 1 << 20]);
+    offer(
+        &mut sim,
+        envelope::CONFIRM,
+        KeySetVote::default().to_bytes(),
+    );
+    assert_eq!(held(&sim), 0);
+    let done = sim
+        .run_until(80 * SLOT_MS, |s| adopted(s, &[0, 1, 2, 3], 0))
+        .unwrap();
+    assert!(done, "{:?}", sim.finalized_heights().unwrap());
+    assert_agreement(&sim);
+}
+
+/// A chain that adopted its first key set under a kernel that could not
+/// store the record is left with an active key nobody can sign with: the
+/// next key set adopted takes its place without a handoff (spec 15 §6.3).
+#[test]
+fn a_key_set_replaces_an_active_one_whose_record_was_lost() {
+    use orange_host::Storage;
+    let keys = keys(1);
+    let dir = Scratch::new("node-staking", "lost-record");
+    let genesis = genesis(&keys, &[0], &[STAKE], &staking(16, 4));
+    let config = || NodeConfig {
+        key: Some(keys[0].clone()),
+        store: StoreConfig::Disk(dir.to_path_buf()),
+        ..at(10_000)
+    };
+    let past = |node: &mut Node, height: u64| {
+        while node.finalized_height().unwrap() < height {
+            let now = node.now_ms() + SLOT_MS;
+            node.tick(now).unwrap();
+        }
+    };
+    let mut node = Node::open(kernel_module(), &genesis, config()).unwrap();
+    node.start(None).unwrap();
+    past(&mut node, 14);
+    assert_eq!(status(&mut node).active.unwrap().id, 0);
+    let driver = node.persisted();
+    drop(node);
+    let mut store = orange_store::DiskStore::open(&dir).unwrap();
+    assert!(store.delete(&[skeys::KEY_SET, &0u64.to_be_bytes()].concat()));
+    store.flush().unwrap();
+    drop(store);
+    let config = NodeConfig {
+        persisted: driver,
+        ..config()
+    };
+    let mut node = Node::open(kernel_module(), &genesis, config).unwrap();
+    node.start(None).unwrap();
+    assert!(status(&mut node).active.is_none());
+    past(&mut node, 40);
+    let active = status(&mut node).active.unwrap();
+    assert!(active.id >= 1);
+    assert!(handoff(&mut node, 0).is_none());
 }
 
 /// Every place among a validator's delegators costs a 64th of the minimum

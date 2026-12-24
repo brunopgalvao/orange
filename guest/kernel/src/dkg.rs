@@ -231,7 +231,7 @@ fn duty(chain_id: u64, me: &Hash, run: &DkgRun, phase: u8) -> Option<Vec<u8>> {
         0 | 2 => dealer != 0 && !staking::has_message(epoch, phase, dealer),
         1 => recipient != 0 && !staking::has_message(epoch, 1, recipient),
         _ => {
-            staking::key_set(epoch).is_none()
+            !staking::has_key_set(epoch)
                 && !staking::has_vote(epoch, me)
                 && staking::set_entries(epoch).is_some_and(|set| set.iter().any(|v| v.0 == *me))
         }
@@ -304,13 +304,14 @@ const ZERO: Hash = [0; 32];
 /// Whether the envelope `env`, signed by `signer`, can still be recorded
 /// in a block after the one at `executed` (spec 15 §6.2): it names the
 /// epoch of the next block, whose run exists; a DKG message is of the run's
-/// session, of the current phase or a later one, and from the sender its
-/// index names, with nothing recorded for that sender and phase; a
-/// confirmation is from a member of the epoch's set that has not
-/// confirmed, while no key set of the epoch is adopted; a handoff is from
-/// the active key set to the target, the newest adopted one; evidence is of an offence not
-/// on record. The signatures of handoffs and evidence are checked once, when
-/// they arrive ([`pool_add`]).
+/// session and of the phase of that block, and from the sender its index
+/// names, with nothing recorded for that sender and phase; a confirmation
+/// comes in the confirmation phase, from a member of the epoch's set that has
+/// not confirmed, while no key set of the epoch is adopted; a handoff is from
+/// the active key set to the target, the newest adopted one; evidence is of
+/// an offence not on record. An envelope early for its phase is left out,
+/// since its sender repeats it after every block ([`duties`]). What the body
+/// of an envelope holds is checked once, when it arrives ([`sound`]).
 fn wanted(env: &DkgEnvelope, signer: &Hash, executed: u64) -> bool {
     let p = staking::params();
     if p.epoch_blocks == 0 || p.dkg_phase_blocks == 0 {
@@ -344,28 +345,39 @@ fn wanted(env: &DkgEnvelope, signer: &Hash, executed: u64) -> bool {
             &run.dealers.0
         };
         session == run.session
-            && at >= phase
+            && at == phase
             && index != 0
             && roster.get(index as usize - 1) == Some(signer)
             && !staking::has_message(epoch, at, index)
     } else {
         env.kind == envelope::CONFIRM
-            && staking::key_set(epoch).is_none()
+            && phase == 3
+            && !staking::has_key_set(epoch)
             && !staking::has_vote(epoch, signer)
             && staking::set_entries(epoch).is_some_and(|set| set.iter().any(|v| v.0 == *signer))
     }
 }
 
-/// Whether a handoff or evidence envelope is valid as the block after the
-/// executed head would record it: its group or partial signature verifies.
-fn proven(env: &DkgEnvelope) -> bool {
+/// Whether the body of an envelope that is [`wanted`] is one the block after
+/// the executed head would record: a DKG message of a length its phase
+/// allows, a confirmation with the shape of the run's outcome, a handoff or
+/// evidence whose group or partial signature verifies.
+fn sound(env: &DkgEnvelope) -> bool {
     let next = state::height().unwrap_or(0) + 1;
     match env.kind {
         envelope::HANDOFF => RotationCertificate::from_bytes(&env.body)
             .is_ok_and(|c| rotation::handoff_target(&c).is_some()),
         envelope::EVIDENCE => ThresholdEvidence::from_bytes(&env.body)
             .is_ok_and(|e| rotation::offender(&e, next).is_some()),
-        _ => true,
+        kind => staking::dkg_run(env.epoch).is_some_and(|run| {
+            if kind == envelope::MESSAGE {
+                env.body
+                    .first()
+                    .is_some_and(|&phase| run.admits_message(phase, env.body.len()))
+            } else {
+                run.vote(&env.body).is_some()
+            }
+        }),
     }
 }
 
@@ -400,7 +412,8 @@ pub fn receive(chain_id: u64, raw: Vec<u8>) -> Vec<Vec<u8>> {
 /// recorded after the executed head, it fills a slot the pool does not hold
 /// yet, and the pool has room. Every envelope is checked before it is
 /// kept, so a peer can fill the pool only with what the run's own
-/// participants signed, one envelope per participant and phase, and with
+/// participants signed, one envelope per participant in the current phase,
+/// none longer than an honest one can be, and with
 /// handoffs and evidence whose signatures verify.
 pub fn pool_add(chain_id: u64, raw: Vec<u8>) {
     let Ok(env) = DkgEnvelope::from_bytes(&raw) else {
@@ -424,7 +437,7 @@ pub fn pool_add(chain_id: u64, raw: Vec<u8>) {
             .and_then(|other| slot(&other, &held))
             == taken
     });
-    if occupied || !proven(&env) {
+    if occupied || !sound(&env) {
         return;
     }
     pool.push([&signer[..], &raw].concat());

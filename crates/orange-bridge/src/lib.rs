@@ -44,7 +44,7 @@ use orange_abi::rotation::{
 };
 use orange_abi::staking::{KeySetRecord, keys as staking_keys};
 use orange_abi::types::{Address, Hash};
-use orange_abi::{Decode, Encode};
+use orange_abi::{Decode, Encode, pieces};
 use orange_node::{Node, NodeError};
 use orange_trie::{Proof, Terminal, bit, branch_hash, keccak256, leaf_hash};
 
@@ -353,7 +353,8 @@ pub fn stranded(node: &Node, key_id: u64) -> bool {
 
 /// The group key of key set `key_id` as `node`'s chain adopted it.
 fn adopted_key(node: &Node, key_id: u64) -> Option<orange_bls::PublicKey> {
-    let bytes = node.state_get(&[staking_keys::KEY_SET, &key_id.to_be_bytes()].concat())?;
+    let key = [staking_keys::KEY_SET, &key_id.to_be_bytes()].concat();
+    let bytes = pieces::read(&key, |k| node.state_get(k))?;
     let record = KeySetRecord::from_bytes(&bytes).ok()?;
     let key: [u8; 96] = record.group_key()?.try_into().ok()?;
     orange_bls::PublicKey::from_bytes(&key).ok()
