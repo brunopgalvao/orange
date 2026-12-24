@@ -1870,6 +1870,49 @@ fn a_flood_of_messages_for_later_epochs_neither_fills_the_buffer_nor_holds_up_sy
     assert_agreement(&sim);
 }
 
+/// What a validator signs for the next epoch is kept until a node enters it,
+/// but no more bytes of it than a proposal that can get votes takes (spec 08
+/// §3a). Before, four frames per signer were, and every step that touches
+/// them, the one that enters the epoch included, reads them all at once.
+#[test]
+fn messages_for_the_next_epoch_are_kept_within_bytes_per_signer() {
+    use orange_abi::chain::consensus::MAX_PROPOSAL_BYTES;
+    let keys = keys(4);
+    let genesis = genesis(&keys, &[0, 1, 2, 3], &[STAKE; 4], &staking(8, 0));
+    let mut sim = Sim::new(kernel_module(), &genesis, &keys, 0, &at(10_000), 20).unwrap();
+    assert!(
+        sim.run_until(20 * SLOT_MS, |s| s.nodes[0].finalized.len() >= 2)
+            .unwrap()
+    );
+    let node = &mut sim.nodes[0];
+    // Validator `by`'s proposal for the `n`th view of epoch 1 with a transaction of
+    // `len` bytes; answers how many messages the node keeps.
+    let mut hand = |by: usize, n: u64, len: usize| {
+        let proposal = Proposal {
+            view: first_view(1) + n,
+            height: 9,
+            txs: Seq(vec![vec![0xAA; len]]),
+            ..Proposal::default()
+        };
+        let hash = keccak256(&proposal.to_bytes());
+        let propose = ConsensusMessage::Propose {
+            signature: signed(&keys[by], KIND_PROPOSE, proposal.view, hash),
+            proposal,
+        };
+        node.deliver(validator_id(&keys[by]), TOPIC, propose.to_bytes())
+            .unwrap();
+        persisted_entries(node, b"simplex/future").len()
+    };
+    // Longer than any that gets votes: not kept. The longest that does: kept, and with
+    // it a short one, but not a second long one.
+    assert_eq!(hand(1, 0, 2 * MAX_PROPOSAL_BYTES), 0);
+    assert_eq!(hand(1, 1, MAX_PROPOSAL_BYTES - 200), 1);
+    assert_eq!(hand(1, 2, 1 << 17), 1);
+    assert_eq!(hand(1, 3, 100), 2);
+    // Another signer has its own room.
+    assert_eq!(hand(2, 4, MAX_PROPOSAL_BYTES - 200), 3);
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn seats_without_two_thirds_of_the_stake_cannot_certify_and_sync_wants_votes() {
@@ -2512,6 +2555,25 @@ fn partials_relayed_by_another_peer_do_not_keep_out_the_voters_own() {
     let key = [b"part/".as_slice(), &view.to_le_bytes(), &hash].concat();
     let kept = Seq::<PartialShare>::from_bytes(&node.persisted()[&key]).unwrap();
     assert_eq!(kept.0, genuine);
+    // Nor does a voter make others keep what is no signature: validator 3's own
+    // partials, the second of them a megabyte long, are kept up to that one.
+    let mut long = partials_of(
+        node,
+        &keys[3],
+        0,
+        &certificate_message_v2(CHAIN_ID, 0, height, &hash),
+    );
+    long[1].signature = vec![7; 1 << 20];
+    let own = ConsensusMessage::FinalizeShare {
+        view,
+        hash,
+        signature: signed(&keys[3], KIND_FINALIZE, view, hash),
+        partials: Seq(long.clone()),
+    };
+    node.deliver(validator_id(&keys[3]), TOPIC, own.to_bytes())
+        .unwrap();
+    let kept = Seq::<PartialShare>::from_bytes(&node.persisted()[&key]).unwrap();
+    assert!(kept.0 == [&genuine[..], &long[..1]].concat());
 }
 
 #[test]

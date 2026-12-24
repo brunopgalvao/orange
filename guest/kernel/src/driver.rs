@@ -46,6 +46,13 @@ const FUTURE_KEY: &[u8] = b"simplex/future";
 const FUTURE_CAP: usize = 64;
 /// Most messages kept for a later epoch from one signer.
 const FUTURE_PER_SIGNER: usize = 4;
+/// Most bytes of messages kept for a later epoch from one signer: a proposal
+/// of the longest that gets votes, with its signature or a certificate.
+const FUTURE_SIGNER_BYTES: usize = MAX_PROPOSAL_BYTES + (1 << 16);
+/// Most bytes of messages kept for a later epoch: as many signers' as fill
+/// `FUTURE_CAP`. A step reads and writes them all at once, and one that ran
+/// out of memory on them would keep this node out of the epoch for good.
+const FUTURE_BYTES: usize = FUTURE_CAP / FUTURE_PER_SIGNER * FUTURE_SIGNER_BYTES;
 /// Whether the outstanding sync request was sent for a message nobody
 /// known signed, so any verified trigger may replace it.
 const WEAK_SYNC_KEY: &[u8] = b"simplex/weak_sync";
@@ -579,8 +586,8 @@ impl Ctx {
     /// `epoch`. Its set is not known yet, so the most this node can check is
     /// that a registered validator that is not jailed signed it (for a
     /// certificate, its first vote). Such a message is kept when `epoch` is
-    /// the next one, at most `FUTURE_PER_SIGNER` per signer, and its peer
-    /// is asked for the blocks that lead there. Any other one only asks,
+    /// the next one, at most `FUTURE_PER_SIGNER` and `FUTURE_SIGNER_BYTES`
+    /// per signer, and its peer is asked for the blocks that lead there. Any other one only asks,
     /// and never in place of a request a verified message sent (spec 08 §3a).
     fn keep_for_later(&mut self, m: &ConsensusMessage, epoch: u64) {
         let Some(peer) = self.peer else { return };
@@ -592,15 +599,22 @@ impl Ctx {
             return;
         };
         let mut future: Seq<Vec<u8>> = persist::get(FUTURE_KEY).unwrap_or_default();
-        let held = future
-            .0
-            .iter()
-            .filter(|e| e.get(32..64) == Some(&signer[..]))
-            .count();
-        if epoch == self.epoch + 1 && future.0.len() < FUTURE_CAP && held < FUTURE_PER_SIGNER {
-            future
-                .0
-                .push([&peer[..], &signer[..], &m.to_bytes()].concat());
+        let entry = [&peer[..], &signer[..], &m.to_bytes()].concat();
+        let (mut held, mut held_bytes, mut bytes) = (0, entry.len(), entry.len());
+        for e in &future.0 {
+            bytes += e.len();
+            if e.get(32..64) == Some(&signer[..]) {
+                held += 1;
+                held_bytes += e.len();
+            }
+        }
+        if epoch == self.epoch + 1
+            && future.0.len() < FUTURE_CAP
+            && held < FUTURE_PER_SIGNER
+            && held_bytes <= FUTURE_SIGNER_BYTES
+            && bytes <= FUTURE_BYTES
+        {
+            future.0.push(entry);
             persist::set(FUTURE_KEY, &future);
         }
         self.request_sync();

@@ -20,8 +20,8 @@ use orange_abi::rotation::{
     offence, rotation_message, threshold_certificate,
 };
 use orange_abi::staking::{
-    DkgEnvelope, DkgReply, DkgRequest, DkgRun, KEY_ROLE_THRESHOLD, KIND_DKG, KeySetRecord,
-    KeystoreRequest, MAX_DKG, PartialShare, dkg_header, envelope, epoch_of,
+    DkgEnvelope, DkgReply, DkgRequest, DkgRun, G1_LENGTH, KEY_ROLE_THRESHOLD, KIND_DKG,
+    KeySetRecord, KeystoreRequest, MAX_DKG, PartialShare, dkg_header, envelope, epoch_of,
 };
 use orange_abi::types::Hash;
 use orange_abi::{Decode, Encode};
@@ -468,6 +468,7 @@ fn add_share(share: &RotationShare, signer: &Hash) {
         let fits = for_target
             && p.key_set == active.id
             && p.index != 0
+            && p.signature.len() == G1_LENGTH
             && active.shareholders.0.get(p.index as usize - 1) == Some(signer)
             && !held
                 .iter()
@@ -817,8 +818,9 @@ pub fn partials(chain_id: u64, me: &Hash, height: u64, hash: &Hash) -> Vec<Parti
 
 /// The partials of a finalize vote of validator `signer` that are looked
 /// at: in order, each of a key set `keys` inspects that the chain adopted,
-/// naming one of the signer's own shares of it, up to the first that is
-/// not or that repeats a share; the rest are dropped. An honest vote
+/// naming one of the signer's own shares of it, with a signature of a
+/// partial's length, up to the first that is not or that repeats a share;
+/// the rest are dropped. An honest vote
 /// carries one partial per share its voter holds of one key set, so none
 /// of its partials is dropped, and however many a vote carries, each key
 /// set's record is read once and no state is read for a partial after the
@@ -844,6 +846,7 @@ pub fn own_partials(
             }
         };
         let fits = partial.index != 0
+            && partial.signature.len() == G1_LENGTH
             && record.shareholders.0.get(partial.index as usize - 1) == Some(signer)
             && !own
                 .iter()
