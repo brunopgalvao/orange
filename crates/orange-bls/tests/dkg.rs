@@ -312,6 +312,43 @@ fn a_justification_that_dodges_the_complaint_disqualifies() {
     check(&outputs, &[2, 3, 4]);
 }
 
+/// Entries count only in ascending order, one per share index, so that a
+/// justification costs at most one Feldman check per share however many
+/// entries it repeats (spec 12 §5).
+#[test]
+fn a_justification_that_repeats_or_reorders_its_shares_counts_the_first_of_each() {
+    let justified = |edit: &dyn Fn(&mut Vec<RevealedShare>)| {
+        let (mut nodes, dealings) = fresh(4, 3);
+        let outputs = run(&mut nodes, dealings, |phase, msgs| match phase {
+            0 => {
+                let d = dealing_of(msgs, 2);
+                d.shares[2][31] ^= 1;
+                d.shares[3][31] ^= 1;
+            }
+            2 => {
+                let Message::Justification(j) = &mut msgs[0] else {
+                    panic!("expected a justification")
+                };
+                assert_eq!(j.shares.iter().map(|s| s.index).collect::<Vec<_>>(), [3, 4]);
+                edit(&mut j.shares);
+            }
+            _ => {}
+        });
+        outputs[0].qualified.contains(&2)
+    };
+    assert!(justified(&|_| {}));
+    // A repeated share changes nothing.
+    assert!(justified(&|shares| shares.insert(1, shares[0])));
+    // The right share behind a wrong one of the same index is not looked at,
+    // nor one below the index before it.
+    assert!(!justified(&|shares| {
+        let mut wrong = shares[0];
+        wrong.share[31] ^= 1;
+        shares.insert(0, wrong);
+    }));
+    assert!(!justified(&|shares| shares.swap(0, 1)));
+}
+
 #[test]
 fn malformed_and_misaddressed_dealings_are_rejected() {
     let (mut nodes, dealings) = fresh(4, 3);
