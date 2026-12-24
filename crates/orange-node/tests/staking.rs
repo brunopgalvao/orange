@@ -12,8 +12,8 @@ use orange_abi::chain::consensus::{
     KIND_FINALIZE, KIND_PROPOSE, KIND_VOTE, TOPIC, leader, signing_preimage,
 };
 use orange_abi::chain::{
-    Allocation, BlockHeader, Certificate, ConsensusMessage, Evidence, GenesisParams, Proposal,
-    Signature, SyncResponse, Validator, ValidatorSet, reason,
+    Allocation, BlockHeader, Certificate, ConsensusMessage, Evidence, GenesisParams, Participation,
+    Proposal, Signature, SyncResponse, Validator, ValidatorSet, reason,
 };
 use orange_abi::codec::Seq;
 use orange_abi::rotation::{
@@ -2853,4 +2853,72 @@ fn shares_follow_stake_across_an_epoch_transition() {
             .unwrap()
     );
     assert_eq!(evidence_count(&mut sim.nodes[0]), 0);
+}
+
+/// Executes the block at `height` with `txs` and the DKG envelopes `dkg` on
+/// `node`, which no consensus drives.
+fn execute(node: &mut Node, height: u64, txs: Vec<Vec<u8>>, dkg: &[ConsensusMessage]) {
+    let envelopes = dkg
+        .iter()
+        .map(|m| match m {
+            ConsensusMessage::Dkg { envelope } => envelope.clone(),
+            other => panic!("not an envelope: {other:?}"),
+        })
+        .collect();
+    let header = BlockHeader {
+        height,
+        timestamp_ms: 10_000 + height * SLOT_MS,
+        ..BlockHeader::default()
+    };
+    let participation = Participation {
+        evidence: Seq(vec![]),
+        dkg: Seq(envelopes),
+    };
+    node.apply_effect(Effect::ExecuteBlock {
+        block: Block {
+            header: header.to_bytes(),
+            txs: Seq(txs),
+            participation: participation.to_bytes(),
+        },
+    })
+    .unwrap();
+}
+
+/// An unbonding period longer than there are epochs never ends: the release
+/// epoch does not wrap to one already past (spec 15 §3.4).
+#[test]
+fn an_unbonding_period_past_the_last_epoch_never_ends() {
+    let keys = keys(2);
+    let staking = StakingParams {
+        unbonding_epochs: u64::MAX,
+        ..staking(4, 0)
+    };
+    let genesis = genesis(&keys, &[0], &[STAKE], &staking);
+    let mut node = Node::open(kernel_module(), &genesis, at(10_000)).unwrap();
+    let validator = address(&keys[0]);
+    let delegate = action(
+        &keys[1],
+        0,
+        2 * GWEI,
+        &StakingAction::Delegate { validator },
+    );
+    let undelegate = StakingAction::Undelegate {
+        validator,
+        amount: GWEI,
+    };
+    let unbond = StakingAction::Unbond { amount: GWEI };
+    let txs = vec![
+        delegate,
+        action(&keys[1], 1, 0, &undelegate),
+        action(&keys[0], 0, 0, &unbond),
+    ];
+    execute(&mut node, 1, txs, &[]);
+    let r = record_of(&mut node, &keys[0]);
+    assert_eq!((r.unbonding, r.release_epoch), (GWEI, u64::MAX));
+    for (key, nonce) in [(&keys[0], 1), (&keys[1], 2)] {
+        assert_eq!(
+            node.submit(&action(key, nonce, 0, &StakingAction::Withdraw)),
+            Err(SubmitError::Rejected(reason::STAKING_ACTION))
+        );
+    }
 }

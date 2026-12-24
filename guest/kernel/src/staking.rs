@@ -630,6 +630,12 @@ fn withdraw(s: &Signed, epoch: u64) -> Vec<Log> {
     vec![log(event::WITHDRAWN, &s.from, word(total).to_vec())]
 }
 
+/// The epoch from which stake unbonded in `epoch` can be withdrawn; an
+/// unbonding period past the last epoch there is never ends (spec 15 §3.4).
+fn release_epoch(epoch: u64, p: &StakingParams) -> u64 {
+    (epoch + 1).saturating_add(p.unbonding_epochs)
+}
+
 /// Applies a `delegate` or `undelegate` to the delegation behind `id`.
 fn delegate(action: &StakingAction, id: &Hash, s: &Signed, epoch: u64) -> Vec<Log> {
     let mut r = record(id).unwrap_or_default();
@@ -657,7 +663,7 @@ fn delegate(action: &StakingAction, id: &Hash, s: &Signed, epoch: u64) -> Vec<Lo
         StakingAction::Undelegate { validator, amount } => {
             d.stake -= amount;
             d.unbonding += amount;
-            d.release_epoch = epoch + 1 + params().unbonding_epochs;
+            d.release_epoch = release_epoch(epoch, &params());
             r.delegated -= amount;
             vec![log2(
                 event::UNDELEGATED,
@@ -716,7 +722,7 @@ fn apply(
         StakingAction::Unbond { amount } => {
             r.stake -= amount;
             r.unbonding += amount;
-            r.release_epoch = epoch + 1 + p.unbonding_epochs;
+            r.release_epoch = release_epoch(epoch, &p);
             vec![log(
                 event::UNBONDED,
                 &s.from,
