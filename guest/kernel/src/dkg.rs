@@ -372,8 +372,10 @@ fn proven(env: &DkgEnvelope) -> bool {
 /// Handles an envelope from a peer: a rotation share goes to the shares of
 /// the pending handoff (or, if no honest shareholder signs it, becomes
 /// evidence), anything else to the pool. Answers the envelopes this node
-/// now has to broadcast: a handoff it combined, or evidence it found.
-pub fn receive(chain_id: u64, raw: Vec<u8>) -> Vec<Vec<u8>> {
+/// now has to broadcast: a handoff it combined, or evidence it found. A
+/// node that `sends` nothing yet (spec 08 §7b) only keeps what it is given:
+/// it combines the shares once it does, and a fraudulent one comes again.
+pub fn receive(chain_id: u64, raw: Vec<u8>, sends: bool) -> Vec<Vec<u8>> {
     let Ok(env) = DkgEnvelope::from_bytes(&raw) else {
         return Vec::new();
     };
@@ -388,11 +390,13 @@ pub fn receive(chain_id: u64, raw: Vec<u8>) -> Vec<Vec<u8>> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    if let Some(evidence) = rotation_fraud(&share, &signer) {
+    if sends && let Some(evidence) = rotation_fraud(&share, &signer) {
         out.extend(report(chain_id, evidence));
     }
     add_share(&share, &signer);
-    out.extend(combine(chain_id));
+    if sends {
+        out.extend(combine(chain_id));
+    }
     out
 }
 

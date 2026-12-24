@@ -938,7 +938,7 @@ impl Ctx {
                 proposal,
             } => self.on_certificate(certificate, proposal),
             ConsensusMessage::Dkg { envelope } => {
-                for envelope in dkg::receive(self.chain_id, envelope) {
+                for envelope in dkg::receive(self.chain_id, envelope, self.sends_dkg()) {
                     self.broadcast(&ConsensusMessage::Dkg { envelope });
                 }
             }
@@ -1039,6 +1039,7 @@ impl Ctx {
         // have put garbage in their place, which, kept first, would keep out
         // the voter's own partials and with them the certificate (spec 08 §6a).
         let direct = self.peer == Some(voter);
+        let sends = self.sends_dkg();
         let mut kept = Vec::new();
         for partial in keys
             .as_ref()
@@ -1047,7 +1048,10 @@ impl Ctx {
         {
             // A partial no honest shareholder signs is evidence (spec 15
             // §5.1); one piece per vote is enough.
-            if !reported && let Some(p) = &proposal {
+            if sends
+                && !reported
+                && let Some(p) = &proposal
+            {
                 for envelope in dkg::inspect(self.chain_id, &partial, p, &hash) {
                     reported = true;
                     self.broadcast(&ConsensusMessage::Dkg { envelope });
@@ -1971,6 +1975,13 @@ impl Ctx {
         }
     }
 
+    /// Whether this node signs and sends DKG envelopes. Catching up is
+    /// verification only (spec 08 §7b): none while chain state is behind the
+    /// node's view, or while the signing guard has witnessed no view.
+    fn sends_dkg(&self) -> bool {
+        self.view_epoch(self.s.view) == self.epoch && Self::guard().is_none_or(|g| g.witnessed != 0)
+    }
+
     /// Prunes the envelope pool and sends this node's DKG message for the
     /// phase after the block at `executed`, if it has one, and what it has
     /// for key rotation: its rotation share, a handoff, evidence.
@@ -1979,12 +1990,7 @@ impl Ctx {
             return;
         }
         dkg::pool_prune(executed);
-        // Catching up is verification only (spec 08 §7b): no DKG message
-        // while chain state is behind the node's view, or while the signing
-        // guard has witnessed no view.
-        if self.view_epoch(self.s.view) != self.epoch
-            || Self::guard().is_some_and(|g| g.witnessed == 0)
-        {
+        if !self.sends_dkg() {
             return;
         }
         let Some(me) = dkg::my_id(self.chain_id) else {
