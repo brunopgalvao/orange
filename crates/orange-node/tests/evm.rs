@@ -1785,6 +1785,117 @@ fn a_block_repeating_a_transaction_leaves_its_receipt_alone() {
     assert_eq!(receipt(&mut chain, &early), Some(failed));
 }
 
+/// Logs its memory's first `calldata[0]` bytes, `calldata[1]` times.
+const LOGGER_RUNTIME: &str = "6020355b6000356000a06001900380600357\
+                              00";
+const LOGGER: [u8; 20] = [0x54; 20];
+
+#[test]
+fn receipts_and_transactions_longer_than_one_value_are_kept() {
+    let alice = Wallet::new(1);
+    let mut chain = Chain::new(vec![
+        funded(alice.address, 100 * ETHER),
+        predeploy(LOGGER, LOGGER_RUNTIME, &[]),
+    ]);
+    let logs = |size: u128, count: u128| [word(size), word(count)].concat();
+    let stored = |chain: &Chain, prefix: &[u8], raw: &Vec<u8>| -> Vec<usize> {
+        let entries = chain
+            .node
+            .state_scan(&[prefix, &keccak256(raw)[..]].concat());
+        entries.iter().map(|(_, value)| value.len()).collect()
+    };
+    let fee = Fee::Legacy(GWEI);
+    // A receipt with a log of 70 000 bytes, and a transaction with 100 000 of calldata.
+    let loud = alice.sign(0, &fee, Some(LOGGER), 0, &logs(70_000, 1), 1_000_000);
+    let long = alice.sign(1, &fee, Some([9; 20]), 0, &vec![0; 100_000], 1_100_000);
+    let short = alice.sign(2, &fee, Some([9; 20]), 1, &[], 21_000);
+    // Ahead of its nonce it cannot run, and gets a failed receipt, in one value.
+    let (header, _) = execute_directly(&mut chain, 1, &[&loud, &loud, &short]);
+    assert_eq!(header.tx_hashes.0.len(), 2);
+    assert_eq!(
+        chain
+            .node
+            .receipt(&keccak256(&short))
+            .unwrap()
+            .unwrap()
+            .status,
+        0
+    );
+    let (header, _) = execute_directly(&mut chain, 2, &[&long, &short]);
+    assert_eq!(header.tx_hashes.0.len(), 2);
+    let receipt = chain.node.receipt(&keccak256(&loud)).unwrap().unwrap();
+    assert_eq!((receipt.status, receipt.height), (1, 1));
+    assert_eq!(receipt.logs.0[0].data, vec![0; 70_000]);
+    let bytes = receipt.to_bytes().len();
+    assert_eq!(
+        stored(&chain, keys::RECEIPT, &loud),
+        [65_536, bytes - 65_536]
+    );
+    assert_eq!(
+        chain.node.transaction(&keccak256(&long)).unwrap(),
+        Some(long.clone())
+    );
+    assert_eq!(
+        stored(&chain, keys::TX_RAW, &long),
+        [65_536, long.len() - 65_536]
+    );
+    // What fits one value is stored whole under its own key.
+    let r = chain.node.receipt(&keccak256(&short)).unwrap().unwrap();
+    for (prefix, value) in [(keys::RECEIPT, r.to_bytes()), (keys::TX_RAW, short.clone())] {
+        let key = [prefix, &keccak256(&short)[..]].concat();
+        assert_eq!(chain.node.state_scan(&key), [(key.clone(), value)]);
+    }
+    // A block that repeats the loud transaction leaves it out and its receipt alone.
+    let (header, _) = execute_directly(&mut chain, 3, &[&loud]);
+    assert!(header.tx_hashes.0.is_empty());
+    assert_eq!(
+        chain.node.receipt(&keccak256(&loud)).unwrap(),
+        Some(receipt.clone())
+    );
+    // One that could not run first gets its long receipt once it runs, and the state after
+    // the block before still holds the failed one.
+    let late = alice.sign(4, &fee, Some(LOGGER), 0, &logs(100_000, 2), 2_000_000);
+    let next = alice.sign(3, &fee, Some([9; 20]), 1, &[], 21_000);
+    execute_directly(&mut chain, 4, &[&late]);
+    execute_directly(&mut chain, 5, &[&next, &late]);
+    let hash = keccak256(&late);
+    let sizes = |r: &Receipt| r.logs.0.iter().map(|l| l.data.len()).collect::<Vec<_>>();
+    for (at, logged) in [(4, vec![]), (5, vec![100_000; 2])] {
+        let r = chain
+            .node
+            .query_at(query::RECEIPT, &hash, Some(at))
+            .unwrap();
+        assert_eq!(sizes(&Receipt::from_bytes(&r.body).unwrap()), logged);
+    }
+}
+
+/// The longest receipts one transaction can make, in one long log after
+/// another and in as many empty ones as its gas pays for, take less than a
+/// query's gas to answer (spec 20 §3.6).
+#[test]
+fn the_longest_receipts_are_within_a_query() {
+    let alice = Wallet::new(1);
+    let mut chain = Chain::new(vec![
+        funded(alice.address, 100 * ETHER),
+        predeploy(LOGGER, LOGGER_RUNTIME, &[]),
+    ]);
+    chain.node.set_backend(orange_host::Backend::Native);
+    for (nonce, size, count) in [(0, 65_536, 31), (1, 0, 38_000)] {
+        let input = [word(size), word(count)].concat();
+        let tx = alice.sign(
+            nonce,
+            &Fee::Legacy(GWEI),
+            Some(LOGGER),
+            0,
+            &input,
+            16_777_216,
+        );
+        execute_directly(&mut chain, nonce + 1, &[&tx]);
+        let r = chain.node.receipt(&keccak256(&tx)).unwrap().unwrap();
+        assert_eq!((r.status, r.logs.0.len() as u128), (1, count));
+    }
+}
+
 /// Hashes of the transactions the finalized proposals of `node` carry, one
 /// entry per inclusion, read from what its driver persisted.
 fn finalized_inclusions(node: &Node, height: u64) -> Vec<[u8; 32]> {

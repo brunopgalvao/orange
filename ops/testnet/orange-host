@@ -10,8 +10,12 @@
 #   args                    the `orange node` command line `run` would exec
 #   check-config            files present, key modes and owner, the genesis
 #                           hash the kernel computes is ORANGE_GENESIS_HASH
-#   run                     exec the node in the foreground (systemd, container)
-#   start | stop | restart  through systemd, or as a background process
+#   run                     check-config, then exec the node in the foreground
+#                           (systemd, container); exits 78 when the check
+#                           fails, which starting again would not mend
+#   start | stop | restart  through systemd, or as a background process;
+#                           nothing is started, and restart stops nothing,
+#                           when check-config fails
 #   status                  running or not, and the node's /status
 #   graceful-stop           orange_stop over the local JSON-RPC, then wait; a
 #                           node that refuses it (no --rpc-stop) gets SIGTERM
@@ -248,6 +252,9 @@ start() {
         echo "$ORANGE_NAME: already running"
         return 0
     fi
+    # `run` checks too, but its answer goes to the log: this one tells the
+    # operator, and starts nothing.
+    check_config >/dev/null
     if [ "$ORANGE_SERVICE" = systemd ]; then
         systemctl start "$UNIT"
     else
@@ -374,6 +381,17 @@ case "$command" in
         ;;
 esac
 
+if [ "$command" = run ]; then
+    # Every way to start a node comes through here. In a process of its own,
+    # so that whatever fails in it, reading node.env included, is the
+    # configuration's fault: 78 (EX_CONFIG), which no error of the node's
+    # gives. A check that a signal ended has found nothing wrong.
+    "$BASH" "$0" check-config || {
+        status=$?
+        [ "$status" -gt 128 ] || status=78
+        exit "$status"
+    }
+fi
 load_env
 case "$command" in
     env)
@@ -394,6 +412,9 @@ case "$command" in
     start) start ;;
     stop) stop ;;
     restart)
+        # Before the stop: a configuration start would refuse must not take
+        # down a node that runs.
+        check_config >/dev/null
         stop
         start
         ;;

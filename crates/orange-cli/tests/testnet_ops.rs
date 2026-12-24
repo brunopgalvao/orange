@@ -7,6 +7,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use orange_scratch::Scratch;
 
@@ -15,14 +16,18 @@ const ORANGE_OPS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ops/testnet
 /// The genesis hash the stand-in binary computes for any genesis.
 const HASH: &str = "0x1111111111111111111111111111111111111111111111111111111111111111";
 
-/// A stand-in for `orange`: a node that waits for a signal (a minute at
-/// most, should a test fail to send one), and one answer per command.
+/// The status `orange-host run` exits with when `check-config` fails.
+const CONFIG_ERROR: i32 = 78;
+
+/// A stand-in for `orange`: a node that says it is up and waits for a signal
+/// (a minute at most, should a test fail to send one), and one answer per
+/// command.
 fn stand_in(version: &str) -> String {
     format!(
         "#!/bin/sh\n\
          # {version}\n\
          case \"$1\" in\n\
-         node) i=0; while [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done ;;\n\
+         node) echo node up; i=0; while [ $i -lt 600 ]; do sleep 0.1; i=$((i + 1)); done ;;\n\
          genesis) echo {HASH} ;;\n\
          snapshot) echo 1:0xaa ;;\n\
          esac\n"
@@ -102,6 +107,25 @@ impl Hosts {
         said(&mut command)
     }
 
+    /// `orange-host run` on `host`, as systemd and the container start it:
+    /// its exit status, and what it said.
+    fn run(&self, host: &str) -> (Option<i32>, String) {
+        let root = self.host(host);
+        let out = Command::new("bash")
+            .arg(root.join("opt/orange/bin/orange-host"))
+            .arg("run")
+            .env("ORANGE_ROOT", &root)
+            .env("ORANGE_SERVICE", "process")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = [out.stdout, out.stderr].concat();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&text).into_owned(),
+        )
+    }
+
     /// The binary `orange` names on `host`, by what it holds.
     fn runs(&self, host: &str, version: &str) -> bool {
         std::fs::read_to_string(self.host(host).join("opt/orange/bin/orange")).unwrap()
@@ -177,7 +201,8 @@ fn a_host_that_lost_its_chain_store_syncs_again() {
     std::fs::write(
         hosts.host("late").join("opt/orange/bin/orange"),
         format!(
-            "#!/bin/sh\n[ \"$1\" = node ] || {{ echo 1:0xaa; exit 0; }}\necho \"$@\"\n: >'{}'\nexit 1\n",
+            "#!/bin/sh\n[ \"$1\" != genesis ] || {{ echo {HASH}; exit 0; }}\n\
+             [ \"$1\" = node ] || {{ echo 1:0xaa; exit 0; }}\necho \"$@\"\n: >'{}'\nexit 1\n",
             data.join("chain.redb").display()
         ),
     )
@@ -364,6 +389,99 @@ fn a_genesis_without_a_published_hash_is_refused() {
     assert!(!ok && text.contains("ORANGE_GENESIS_HASH"), "{text}");
     hosts.publish(&format!("{HASH}\n"));
     assert!(hosts.configure().0);
+}
+
+/// Every way to start a node checks its configuration first: `run`, which
+/// systemd and the container start and which says by its status that
+/// starting again is no use, and `start`, which says it to the operator.
+#[test]
+fn no_start_skips_the_configuration_check() {
+    let hosts = Hosts::new("start-check", "a rpc local 127.0.0.1:1 127.0.0.1:2\n");
+    let etc = hosts.host("a").join("etc/orange");
+    let env = std::fs::read_to_string(etc.join("node.env")).unwrap();
+    let other = env.replace(HASH, &HASH.replace("0x1", "0x2"));
+    for (text, message) in [
+        (Some(other.as_str()), "is not the published"),
+        (Some("ORANGE_ROLE=miner\n"), "ORANGE_ROLE must be"),
+        (Some("no-such-command-here\n"), "no-such-command-here"),
+        (None, "node.env: missing"),
+    ] {
+        std::fs::remove_file(etc.join("node.env")).unwrap();
+        if let Some(text) = text {
+            std::fs::write(etc.join("node.env"), text).unwrap();
+        }
+        let (status, said) = hosts.run("a");
+        assert_eq!(status, Some(CONFIG_ERROR), "{said}");
+        assert!(said.contains(message), "{said}");
+        let (ok, said) = hosts.on("a", &["start"]);
+        assert!(!ok && said.contains(message), "{said}");
+        assert!(!said.contains("started"), "{said}");
+        assert!(!hosts.host("a").join("run/orange/node.pid").exists());
+        std::fs::write(etc.join("node.env"), &env).unwrap();
+    }
+    // A node's own failure keeps its status, and so does a check that was
+    // killed: starting again may mend either.
+    let binary = hosts.host("a").join("opt/orange/bin/orange");
+    for (script, expected) in [
+        (format!("[ \"$1\" != node ] || exit 2\necho {HASH}\n"), 2),
+        ("kill -KILL $$\n".to_owned(), 137),
+    ] {
+        std::fs::write(&binary, format!("#!/bin/sh\n{script}")).unwrap();
+        let (status, said) = hosts.run("a");
+        assert_eq!(status, Some(expected), "{said}");
+    }
+}
+
+/// A restart checks the configuration before it stops the node: one it
+/// refuses leaves the running node alone, rather than stopped for good.
+#[test]
+fn a_restart_with_a_bad_configuration_leaves_the_node_running() {
+    let hosts = Hosts::new("restart-check", "a rpc local 127.0.0.1:1 127.0.0.1:2\n");
+    let (ok, text) = hosts.on("a", &["start"]);
+    assert!(ok, "{text}");
+    // `start` returns while `run` still checks the configuration itself: the
+    // node must be past that before the file changes under it.
+    let log = hosts.host("a").join("var/log/orange/node.log");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !std::fs::read_to_string(&log).unwrap().contains("node up") {
+        assert!(Instant::now() < deadline, "the node did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let env_file = hosts.host("a").join("etc/orange/node.env");
+    let env = std::fs::read_to_string(&env_file).unwrap();
+    std::fs::write(&env_file, env.replace(HASH, &HASH.replace("0x1", "0x2"))).unwrap();
+    let (restarted, refusal) = hosts.on("a", &["restart"]);
+    let (_, status) = hosts.on("a", &["status"]);
+    let (stopped, text) = hosts.on("a", &["stop"]);
+    assert!(stopped, "{text}");
+    assert!(
+        !restarted && refusal.contains("is not the published"),
+        "{refusal}"
+    );
+    assert!(status.contains("a: running"), "{refusal}{status}");
+}
+
+/// The systemd unit starts a node again without limit, as a joining node
+/// whose sync keeps failing needs, but not one whose configuration
+/// `orange-host run` refused: that stays failed. systemd asks only the
+/// status of `ExecStart=` about that, so the check is not an `ExecStartPre=`.
+#[test]
+fn the_unit_retries_a_node_but_not_its_configuration() {
+    let unit = include_str!("../../../ops/testnet/orange-node.service");
+    let values = |key: &str| -> Vec<&str> {
+        let of_key = |line: &'static str| line.strip_prefix(key)?.strip_prefix('=');
+        unit.lines().filter_map(of_key).collect()
+    };
+    assert_eq!(values("StartLimitIntervalSec"), ["0"]);
+    assert_eq!(values("Restart"), ["on-failure"]);
+    assert_eq!(values("RestartSec"), ["15"]);
+    let refused = CONFIG_ERROR.to_string();
+    assert_eq!(values("RestartPreventExitStatus"), [refused.as_str()]);
+    assert_eq!(values("ExecStart"), ["/opt/orange/bin/orange-host run"]);
+    assert!(values("ExecStartPre").is_empty());
+    // Without the dash systemd itself fails a start without the file, and
+    // tries again for ever.
+    assert_eq!(values("EnvironmentFile"), ["-/etc/orange/node.env"]);
 }
 
 /// A node's JSON-RPC address: `metrics` at `/metrics`, block 5 to any call.

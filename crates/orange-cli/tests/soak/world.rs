@@ -139,10 +139,12 @@ impl World {
     /// key set before the newest one seen, as an operator who looked it up
     /// a while ago would hold, so that every state sync follows handoffs
     /// from it; within the chain's unbonding period, it reaches every
-    /// snapshot served meanwhile.
+    /// snapshot served meanwhile. The soak does not see every key set, and
+    /// one several epochs back may no longer reach the chain: with the one
+    /// before the newest unseen, the newest.
     pub fn trust_key(&self) -> Option<String> {
-        let mut newest = self.key_sets.iter().rev();
-        let (id, key) = newest.nth(1).or_else(|| self.key_sets.iter().next_back())?;
+        let (newest, _) = self.key_sets.last_key_value()?;
+        let (id, key) = self.key_sets.range(newest.saturating_sub(1)..).next()?;
         Some(format!("{id}:{key}"))
     }
 

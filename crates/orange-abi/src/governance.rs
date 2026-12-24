@@ -385,11 +385,11 @@ pub struct Proposal {
     /// [`status`].
     pub status: u8,
     /// Stake that voted yes, as tallied at the end of voting.
-    pub yes: u64,
+    pub yes: u128,
     /// Stake that voted no, as tallied at the end of voting.
-    pub no: u64,
+    pub no: u128,
     /// Stake of the whole validator set at the tally.
-    pub total: u64,
+    pub total: u128,
     /// For a governed call, the wei the governance address sends with it.
     pub value: u128,
     /// For a governed call, its gas limit; zero for an action.
@@ -426,9 +426,25 @@ impl Encode for Proposal {
     }
 }
 
+/// Bytes after `status` of a record that keeps its tally in `u64`s: the
+/// tally alone, from a kernel before governed calls, or the tally, a value
+/// and a gas. A record with a `u128` tally has 72, and more follow it in a
+/// [`ProposalView`], so the lengths tell the three apart.
+const NARROW: [usize; 2] = [24, 48];
+
+/// One amount of a stored tally, kept in a `u64` when `narrow`.
+fn tallied(d: &mut Decoder<'_>, narrow: bool) -> Result<u128, DecodeError> {
+    if narrow {
+        d.get::<u64>().map(u128::from)
+    } else {
+        d.get()
+    }
+}
+
 impl Decode for Proposal {
-    /// A record a kernel before governed calls stored ends after `total`;
-    /// it reads as an action, with no value and no gas.
+    /// Reads the records of earlier kernels too (spec 13 §9.3): one whose
+    /// tally is kept in `u64`s, and one from before governed calls, which
+    /// ends after `total` and reads as an action, with no value and no gas.
     fn decode(d: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         let mut p = Proposal {
             id: d.get()?,
@@ -442,12 +458,12 @@ impl Decode for Proposal {
             expires_at: d.get()?,
             fast_track: d.get()?,
             status: d.get()?,
-            yes: d.get()?,
-            no: d.get()?,
-            total: d.get()?,
-            value: 0,
-            gas: 0,
+            ..Proposal::default()
         };
+        let narrow = NARROW.contains(&d.remaining());
+        p.yes = tallied(d, narrow)?;
+        p.no = tallied(d, narrow)?;
+        p.total = tallied(d, narrow)?;
         if d.remaining() != 0 {
             p.value = d.get()?;
             p.gas = d.get()?;
@@ -482,7 +498,7 @@ record! {
         support: bool,
         /// The stake it carries now: its own and that of every delegation
         /// behind it whose delegator did not vote (spec 13 §9.3).
-        weight: u64,
+        weight: u128,
     }
 }
 
@@ -514,9 +530,9 @@ impl Moved {
     /// Replaces `old` gwei with `new` on the side `support` names: a
     /// delegation of a delegator who voted that way changed, or the vote
     /// came in (`old` 0) or moved to the other side (`new` 0).
-    pub fn shift(&mut self, support: bool, old: u64, new: u64) {
+    pub fn shift(&mut self, support: bool, old: u128, new: u128) {
         let side = if support { &mut self.yes } else { &mut self.no };
-        *side = side.saturating_sub(u128::from(old)) + u128::from(new);
+        *side = side.saturating_sub(old) + new;
     }
 }
 
@@ -555,7 +571,7 @@ record! {
         support: bool,
         /// The bonded stake of its delegations behind members of the
         /// current set that count, in gwei, now.
-        weight: u64,
+        weight: u128,
     }
 }
 
@@ -565,11 +581,11 @@ record! {
         /// The record.
         proposal: Proposal,
         /// Stake voting yes now.
-        yes: u64,
+        yes: u128,
         /// Stake voting no now.
-        no: u64,
+        no: u128,
         /// Stake of the current validator set.
-        total: u64,
+        total: u128,
         /// Every vote of a validator that counts, in validator-set order.
         votes: Seq<Ballot>,
         /// Every delegator's vote, in the order they first voted.
@@ -884,33 +900,35 @@ impl Call {
 }
 
 /// Whether `voted = yes + no` out of `total` stake meets a quorum of
-/// `quorum_bps`; nothing meets it with no stake.
+/// `quorum_bps`; nothing meets it with no stake. Exact: with staking the set
+/// has at most 256 members, each weighing less than `2^99` gwei (a `u128` of
+/// wei), and without it fewer than `2^32`, each less than `2^64`, so a total
+/// stays below `2^107`.
 #[must_use]
-pub fn quorum(yes: u64, no: u64, total: u64, quorum_bps: u64) -> bool {
-    let voted = u128::from(yes) + u128::from(no);
-    total != 0 && voted * 10_000 >= u128::from(total) * u128::from(quorum_bps)
+pub fn quorum(yes: u128, no: u128, total: u128, quorum_bps: u64) -> bool {
+    total != 0 && (yes + no) * 10_000 >= total * u128::from(quorum_bps)
 }
 
 /// Whether a proposal passes on the normal track: quorum, and more than two
 /// thirds of the stake that voted said yes.
 #[must_use]
-pub fn passes(yes: u64, no: u64, total: u64, quorum_bps: u64) -> bool {
-    quorum(yes, no, total, quorum_bps)
-        && u128::from(yes) * 3 > (u128::from(yes) + u128::from(no)) * 2
+pub fn passes(yes: u128, no: u128, total: u128, quorum_bps: u64) -> bool {
+    quorum(yes, no, total, quorum_bps) && yes * 3 > (yes + no) * 2
 }
 
 /// Whether a fast-track proposal passes: more than half of all stake said yes.
 #[must_use]
-pub fn fast_passes(yes: u64, total: u64) -> bool {
-    u128::from(yes) * 2 > u128::from(total)
+pub fn fast_passes(yes: u128, total: u128) -> bool {
+    yes * 2 > total
 }
 
 /// A member of the current validator set whose stake counts, for [`tally`]
 /// (spec 13 §9.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Member {
-    /// Its weight: its own and its delegators' bonded stake, in gwei.
-    pub weight: u64,
+    /// Its weight: its own and its delegators' bonded stake, in gwei. Not
+    /// capped at `2^64 − 1` as the weight consensus counts is.
+    pub weight: u128,
     /// Its validator's vote, if any.
     pub vote: Option<bool>,
 }
@@ -922,59 +940,59 @@ pub struct Delegator {
     pub support: bool,
     /// Its bonded stake behind each member, in gwei, by the member's
     /// position: part of that member's weight.
-    pub behind: Vec<(usize, u64)>,
+    pub behind: Vec<(usize, u128)>,
 }
 
 /// What a [`tally`] gives.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Tally {
     /// Stake voting yes.
-    pub yes: u64,
+    pub yes: u128,
     /// Stake voting no.
-    pub no: u64,
+    pub no: u128,
     /// The members' whole stake.
-    pub total: u64,
+    pub total: u128,
     /// Each member's weight less what its voting delegators took with them:
     /// what its validator's vote carries.
-    pub effective: Vec<u64>,
+    pub effective: Vec<u128>,
     /// Each delegator's weight, in order.
-    pub delegators: Vec<u64>,
+    pub delegators: Vec<u128>,
 }
 
 /// The stake-weighted tally of spec 13 §9.3: a delegator's vote carries its
 /// delegations, and takes them out of the weight its validators' votes
 /// carry; a validator's vote carries the rest of its member's weight, its
-/// own stake and every delegation whose delegator did not vote. Sums
-/// saturate at `2^64 − 1` gwei.
+/// own stake and every delegation whose delegator did not vote. Sums are
+/// exact: all the gwei there can be fit a `u128` ([`quorum`]).
 ///
 /// # Panics
 /// If a delegator names a member position out of range.
 #[must_use]
 pub fn tally(members: &[Member], delegators: &[Delegator]) -> Tally {
-    let mut moved = vec![0u64; members.len()];
-    let (mut yes, mut no) = (0u64, 0u64);
+    let mut moved = vec![0u128; members.len()];
+    let (mut yes, mut no) = (0u128, 0u128);
     let mut weights = Vec::with_capacity(delegators.len());
     for d in delegators {
-        let mut weight = 0u64;
+        let mut weight = 0u128;
         for &(m, w) in &d.behind {
-            moved[m] = moved[m].saturating_add(w);
-            weight = weight.saturating_add(w);
+            moved[m] += w;
+            weight += w;
         }
         if d.support {
-            yes = yes.saturating_add(weight);
+            yes += weight;
         } else {
-            no = no.saturating_add(weight);
+            no += weight;
         }
         weights.push(weight);
     }
-    let mut total = 0u64;
+    let mut total = 0u128;
     let mut effective = Vec::with_capacity(members.len());
     for (m, taken) in members.iter().zip(moved) {
-        total = total.saturating_add(m.weight);
+        total += m.weight;
         let w = m.weight.saturating_sub(taken);
         match m.vote {
-            Some(true) => yes = yes.saturating_add(w),
-            Some(false) => no = no.saturating_add(w),
+            Some(true) => yes += w,
+            Some(false) => no += w,
             None => {}
         }
         effective.push(w);
@@ -994,22 +1012,20 @@ pub fn tally(members: &[Member], delegators: &[Delegator]) -> Tally {
 /// the same votes, where each [`Delegator::behind`] lists the delegator's
 /// stake behind the members, in time linear in the members alone.
 #[must_use]
-pub fn running_tally(members: &[(Member, Moved)]) -> (u64, u64, u64) {
-    let cap = |x: u128| u64::try_from(x).unwrap_or(u64::MAX);
+pub fn running_tally(members: &[(Member, Moved)]) -> (u128, u128, u128) {
     let (mut yes, mut no, mut total) = (0u128, 0u128, 0u128);
     for (m, moved) in members {
-        let weight = u128::from(m.weight);
-        total += weight;
-        yes = yes.saturating_add(moved.yes);
-        no = no.saturating_add(moved.no);
-        let rest = weight.saturating_sub(moved.yes.saturating_add(moved.no));
+        total += m.weight;
+        yes += moved.yes;
+        no += moved.no;
+        let rest = m.weight.saturating_sub(moved.yes + moved.no);
         match m.vote {
-            Some(true) => yes = yes.saturating_add(rest),
-            Some(false) => no = no.saturating_add(rest),
+            Some(true) => yes += rest,
+            Some(false) => no += rest,
             None => {}
         }
     }
-    (cap(yes), cap(no), cap(total))
+    (yes, no, total)
 }
 
 fn log(topics: Vec<Hash>, data: Vec<u8>) -> Log {
@@ -1037,11 +1053,12 @@ pub fn submitted_log(p: &Proposal) -> Log {
     )
 }
 
-/// The log `vote` emits.
+/// The log `vote` emits. The event's `weight` is a `uint64`, so a vote of
+/// more gwei than that holds logs `2^64 − 1`; its tally counts all of it.
 #[must_use]
-pub fn voted_log(id: u64, voter: &Address, support: bool, weight: u64) -> Log {
+pub fn voted_log(id: u64, voter: &Address, support: bool, weight: u128) -> Log {
     let mut data = word(u128::from(support)).to_vec();
-    data.extend_from_slice(&word(u128::from(weight)));
+    data.extend_from_slice(&word(weight.min(u128::from(u64::MAX))));
     log(
         vec![event::VOTED, word(u128::from(id)), address_word(voter)],
         data,
@@ -1207,13 +1224,29 @@ mod tests {
             }]),
         });
         assert!(alloc::format!("{:?}", GovernanceStatus::default()).contains("GovernanceStatus"));
-        // A record from a kernel before governed calls reads as an action.
+        // Records of earlier kernels, whose tally is three u64s: with a value
+        // and a gas after it, and from before governed calls without them,
+        // which reads as an action.
         let mut legacy = proposal();
         let full = legacy.to_bytes();
-        let old = &full[..full.len() - 24];
-        (legacy.value, legacy.gas) = (0, 0);
-        assert_eq!(Proposal::from_bytes(old), Ok(legacy.clone()));
+        let mut old = full[..full.len() - 72].to_vec();
+        for amount in [8u64, 1, 10] {
+            old.extend_from_slice(&amount.to_bytes());
+        }
+        let mut action = legacy.clone();
+        (action.value, action.gas) = (0, 0);
+        assert_eq!(Proposal::from_bytes(&old), Ok(action));
+        old.extend_from_slice(&full[full.len() - 24..]);
+        assert_eq!(Proposal::from_bytes(&old), Ok(legacy.clone()));
         assert!(Proposal::from_bytes(&full[..full.len() - 1]).is_err());
+        assert!(Proposal::from_bytes(&old[..old.len() - 1]).is_err());
+        // A tally past 2^64 gwei keeps every bit.
+        roundtrip(&Proposal {
+            yes: 3 << 64,
+            no: 1 << 64,
+            total: 5 << 64,
+            ..proposal()
+        });
         legacy.target = GOVERNANCE_ADDRESS;
         assert!(!legacy.is_call());
         legacy.target[0] = 1;
@@ -1592,37 +1625,27 @@ mod tests {
         assert_eq!(t.effective, vec![7, 4, 3]);
         assert_eq!(t.delegators, vec![5, 1, 0]);
         assert!(t.yes + t.no <= t.total);
-        // Sums saturate.
+        // Sums past 2^64 are exact, and never more than the total.
+        let max = u128::from(u64::MAX);
         let big = [
             Member {
-                weight: u64::MAX,
+                weight: 3 * max,
                 vote: Some(true),
             },
             Member {
-                weight: u64::MAX,
+                weight: max,
                 vote: Some(false),
             },
         ];
         let heavy = [Delegator {
             support: true,
-            behind: vec![(0, u64::MAX), (1, 5)],
+            behind: vec![(0, 2 * max), (1, 5)],
         }];
         let t = tally(&big, &heavy);
-        assert_eq!((t.yes, t.no, t.total), (u64::MAX, u64::MAX - 5, u64::MAX));
-        assert_eq!(t.effective, vec![0, u64::MAX - 5]);
-        let lopsided = [
-            Delegator {
-                support: false,
-                behind: vec![(0, u64::MAX)],
-            },
-            Delegator {
-                support: false,
-                behind: vec![(0, 1)],
-            },
-        ];
-        let t = tally(&big, &lopsided);
-        assert_eq!((t.yes, t.no), (0, u64::MAX));
-        assert_eq!(Tally::default().effective, Vec::<u64>::new());
+        assert_eq!((t.yes, t.no, t.total), (3 * max + 5, max - 5, 4 * max));
+        assert_eq!(t.effective, vec![max, max - 5]);
+        assert_eq!(t.delegators, vec![2 * max + 5]);
+        assert_eq!(Tally::default().effective, Vec::<u128>::new());
         assert!(!alloc::format!("{:?}", (members[0], &delegators[0], &t)).is_empty());
     }
 
@@ -1642,10 +1665,6 @@ mod tests {
         moved: alloc::collections::BTreeMap<usize, Moved>,
     }
 
-    fn capped(x: u128) -> u64 {
-        u64::try_from(x).unwrap_or(u64::MAX)
-    }
-
     impl World {
         fn support(&self, d: usize) -> Option<bool> {
             self.ballots.iter().find(|b| b.0 == d).map(|b| b.1)
@@ -1656,7 +1675,7 @@ mod tests {
             let old = self.delegations.insert((v, d), stake).unwrap_or(0);
             if let Some(support) = self.support(d) {
                 let m = self.moved.entry(v).or_default();
-                m.shift(support, capped(old), capped(stake));
+                m.shift(support, old, stake);
             }
         }
 
@@ -1679,9 +1698,9 @@ mod tests {
             for (v, stake) in mine {
                 let m = self.moved.entry(v).or_default();
                 if let Some(old) = before {
-                    m.shift(old, capped(stake), 0);
+                    m.shift(old, stake, 0);
                 }
-                m.shift(support, 0, capped(stake));
+                m.shift(support, 0, stake);
             }
         }
 
@@ -1698,7 +1717,7 @@ mod tests {
                         .filter(|((x, _), _)| *x == i)
                         .map(|(_, s)| *s)
                         .sum();
-                    let weight = capped(v.0 + delegated);
+                    let weight = v.0 + delegated;
                     (i, Member { weight, vote: v.3 })
                 })
                 .collect()
@@ -1717,7 +1736,7 @@ mod tests {
                         .enumerate()
                         .filter_map(|(at, (v, _))| {
                             let s = self.delegations.get(&(*v, *d))?;
-                            Some((at, capped(*s)))
+                            Some((at, *s))
                         })
                         .collect(),
                 })
@@ -1732,8 +1751,8 @@ mod tests {
         }
     }
 
-    /// An amount of gwei: mostly small, sometimes near the top of `u64`,
-    /// where the sums saturate.
+    /// An amount of gwei: mostly small, sometimes near `2^64`, which sums of
+    /// them pass.
     fn amount(seed: u64) -> u128 {
         if seed.is_multiple_of(8) {
             u128::from(u64::MAX - seed % 1_000)
@@ -1805,14 +1824,18 @@ mod tests {
             (member(3, Some(false)), Moved { yes: 9, no: 0 }),
         ]);
         assert_eq!(r, (6 + 1 + 9, 4, 19));
-        let r = running_tally(&[(
-            member(u64::MAX, Some(false)),
-            Moved {
-                yes: u128::MAX,
-                no: 1,
-            },
-        )]);
-        assert_eq!(r, (u64::MAX, 1, u64::MAX));
+        let max = u128::from(u64::MAX);
+        let r = running_tally(&[
+            (
+                member(3 * max, Some(false)),
+                Moved {
+                    yes: 2 * max,
+                    no: 1,
+                },
+            ),
+            (member(max, Some(true)), Moved::default()),
+        ]);
+        assert_eq!(r, (3 * max, max, 4 * max));
     }
 
     #[test]
@@ -1828,11 +1851,15 @@ mod tests {
         assert!(passes(1, 0, 10, 1_000));
         assert!(!passes(1, 0, 10, 1_001));
         assert!(!passes(0, 0, 10, 0));
-        assert!(passes(u64::MAX, 0, u64::MAX, 10_000));
+        // All the stake there can be: 256 members of 2^99 gwei each.
+        let all = 1u128 << 107;
+        assert!(passes(all, 0, all, 10_000));
+        assert!(!passes(all - 1, 0, all, 10_000));
         assert!(fast_passes(6, 10));
         assert!(!fast_passes(5, 10));
         assert!(!fast_passes(0, 0));
-        assert!(fast_passes(u64::MAX, u64::MAX));
+        assert!(fast_passes(all / 2 + 1, all));
+        assert!(!fast_passes(all / 2, all));
     }
 
     #[test]
@@ -1852,6 +1879,9 @@ mod tests {
         assert_eq!(l.data.len(), 128);
         assert_eq!((l.data[31], l.data[63], l.data[95]), (64, 13, 3));
         assert_eq!(&l.data[96..99], &[3, 4, 5]);
+        // The event's uint64 holds at most 2^64 - 1.
+        let l = voted_log(7, &[1; 20], true, 1 << 64);
+        assert_eq!(l.data[32..], word(u128::from(u64::MAX)));
         let l = voted_log(7, &[1; 20], true, 4);
         assert_eq!(
             l.topics.0,
