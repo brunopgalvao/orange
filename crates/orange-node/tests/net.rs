@@ -18,8 +18,8 @@ use orange_abi::types::Genesis;
 use orange_abi::{Decode, Encode};
 use orange_host::hash::keccak256;
 use orange_node::net::{
-    AUTH_LEN, Frame, HELLO_LEN, IDLE_MS, Limits, MAX_ACCEPTS, MAX_FRAME, MAX_SERVING, READ_FRAMES, SERVE_MS,
-    Transport, frame_bytes, fresh_key, hello_digest, take_frames,
+    AUTH_LEN, Frame, HELLO_LEN, IDLE_MS, Limits, MAX_ACCEPTS, MAX_FRAME, MAX_SERVING, READ_FRAMES,
+    SERVE_MS, Transport, frame_bytes, fresh_key, hello_digest, take_frames,
 };
 use orange_node::peers::recover_id;
 use orange_node::session::{Side, TAG, VERSION};

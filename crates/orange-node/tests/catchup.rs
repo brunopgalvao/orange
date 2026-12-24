@@ -616,6 +616,9 @@ fn a_refusal_drops_everything_its_peer_sent() {
         }
         c.settle(0);
         assert_eq!(c.parked(), 1);
-        assert_eq!(handed(c.on_request(A, 4, ask(5), 1_004, &mut out)).1, [5, 6]);
+        assert_eq!(
+            handed(c.on_request(A, 4, ask(5), 1_004, &mut out)).1,
+            [5, 6]
+        );
     }
 }
