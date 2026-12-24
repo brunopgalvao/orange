@@ -1668,6 +1668,8 @@ impl Ctx {
     /// when one certificate finalized both and the host stopped between
     /// them, so the tip is taken from the block itself; its view is then
     /// below the certificate's, which can still make the descendant the tip.
+    /// Whether or not the tip was behind, the certificate moves the node past
+    /// its view, and is its entry certificate unless it holds a later one.
     fn recover_log(&mut self, from: u64, to: u64) {
         for height in from..=to {
             let h = height.to_le_bytes();
@@ -1684,25 +1686,34 @@ impl Ctx {
             if let Some(threshold) = state::get_raw(&key(LOG_THRESHOLD, &[&h])) {
                 persist::set_raw(&key(b"bcert/", &[&h]), &threshold);
             }
-            if height == to
-                && self.s.tip_height < height
+            if height != to {
+                continue;
+            }
+            let Some(certificate) = certificate else {
+                continue;
+            };
+            if self.s.tip_height < height
                 && let Ok(p) = Proposal::from_bytes(&bytes)
-                && let Some(certificate) = certificate
             {
                 persist::set(TIP_KEY, &certificate);
-                persist::set(ENTRY_KEY, &certificate);
                 self.s.tip_view = self.s.tip_view.max(p.view);
                 self.s.tip_height = p.height;
                 self.s.tip_hash = hash;
                 self.s.tip_timestamp_ms = p.timestamp_ms;
-                // Views only increase: a node behind the certificate's view
-                // enters the one after it, as the certificate would have moved
-                // it (§5a); a tip from a higher view would otherwise never move.
-                if self.s.view <= certificate.view {
-                    self.s.view = certificate.view + 1;
-                    self.s.voted = false;
-                    self.s.timed_out = false;
-                }
+            }
+            // The entry certificate is the newest this node has seen: one of a
+            // later view, which moved it past views it timed out in, stays, and
+            // sent to a peer behind brings that peer here (spec 08 §5a).
+            if persist::get::<Certificate>(ENTRY_KEY).is_none_or(|e| e.view < certificate.view) {
+                persist::set(ENTRY_KEY, &certificate);
+            }
+            // Views only increase: a node behind the certificate's view
+            // enters the one after it, as the certificate would have moved
+            // it (§5a); a tip from a higher view would otherwise never move.
+            if self.s.view <= certificate.view {
+                self.s.view = certificate.view + 1;
+                self.s.voted = false;
+                self.s.timed_out = false;
             }
         }
     }

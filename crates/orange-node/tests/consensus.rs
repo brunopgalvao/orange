@@ -2523,3 +2523,99 @@ fn a_restart_inside_a_batch_takes_the_executed_block_as_the_tip() {
     assert_eq!(node.finalized_height().unwrap(), 4);
     finalize_big(&mut node, &keys, 5..=5, 80, false);
 }
+
+/// The certificate of three validators' finalize votes for `(view, hash)`.
+fn finalized_by_three(keys: &[SigningKey], view: u64, hash: [u8; 32]) -> Certificate {
+    let vote = |validator: u32| SignedVote {
+        validator,
+        signature: signed(&keys[validator as usize], KIND_FINALIZE, view, hash).signature,
+    };
+    Certificate {
+        kind: KIND_FINALIZE,
+        view,
+        hash,
+        votes: Seq((0..3).map(vote).collect()),
+    }
+}
+
+/// A node that takes an executed block from the block log keeps the newest
+/// entry certificate it has seen (spec 08 §7): its own, when it timed out of
+/// views after the block's, and the block's, when that names a view the node
+/// has not left, though its tip is the block already. Before, the first lost
+/// the certificate that brings a peer behind to its view, and the second
+/// stayed in a view it had seen certified.
+#[test]
+fn a_restart_keeps_the_newest_entry_certificate() {
+    use orange_host::Storage;
+    use orange_node::StoreConfig;
+    for skipped in [true, false] {
+        let dir = orange_scratch::Scratch::new("node-consensus", "newest-entry");
+        let keys = keys(4);
+        let genesis = genesis(&keys, address(&keys[0]));
+        let config = orange_node::NodeConfig {
+            store: StoreConfig::Disk(dir.to_path_buf()),
+            ..at(10_000)
+        };
+        let mut node = Node::open(kernel_module(), &genesis, config.clone()).unwrap();
+        node.start(None).unwrap();
+        finalize_big(&mut node, &keys, 1..=2, 80, false);
+        let second = node.simplex_state().unwrap();
+        let view = second.view;
+        let third = Proposal {
+            view,
+            height: 3,
+            parent: second.tip_hash,
+            timestamp_ms: second.tip_timestamp_ms + 1,
+            ..Proposal::default()
+        };
+        let hash = keccak256(&third.to_bytes());
+        // It times out of three views before it hears of block 3, or notarizes it.
+        let quorum_for = |node: &mut Node, view: u64, hash: [u8; 32]| {
+            for key in &keys[..3] {
+                node.deliver(validator_id(key), TOPIC, vote(key, view, hash))
+                    .unwrap();
+            }
+        };
+        if skipped {
+            (view..view + 3).for_each(|w| quorum_for(&mut node, w, [0; 32]));
+        } else {
+            let by = &keys[leader(view, 4)];
+            node.deliver(validator_id(by), TOPIC, propose(by, third.clone()))
+                .unwrap();
+            quorum_for(&mut node, view, hash);
+        }
+        let before = node.simplex_state().unwrap();
+        assert_eq!(before.view, if skipped { view + 3 } else { view + 1 });
+        assert_eq!(before.tip_height, if skipped { 2 } else { 3 });
+        // The crash: block 3 is finalized and executed, the driver's data is not.
+        let (persisted, resumed) = (node.persisted(), node.persisted_driver_state.clone());
+        let message = ConsensusMessage::Certificate {
+            certificate: finalized_by_three(&keys, view, hash),
+            proposal: Some(third),
+        };
+        node.deliver(validator_id(&keys[1]), TOPIC, message.to_bytes())
+            .unwrap();
+        assert_eq!(node.finalized_height().unwrap(), 3);
+        drop(node);
+        if !skipped {
+            // What finalized it was the certificate of a block on it, a view later.
+            let mut store = orange_store::DiskStore::open(&dir).unwrap();
+            let log = [b"local/log/cert/".as_slice(), &3u64.to_le_bytes()].concat();
+            let above = finalized_by_three(&keys, view + 1, [7; 32]);
+            store.set(&log, &above.to_bytes());
+            store.flush().unwrap();
+        }
+        let config = orange_node::NodeConfig {
+            persisted,
+            ..config
+        };
+        let mut node = Node::open(kernel_module(), &genesis, config).unwrap();
+        node.start(resumed).unwrap();
+        let state = node.simplex_state().unwrap();
+        assert_eq!((state.finalized_height, state.tip_hash), (3, hash));
+        let entry = &node.persisted()[b"simplex/entry".as_slice()];
+        let entry = Certificate::from_bytes(entry).unwrap();
+        let newest = if skipped { view + 2 } else { view + 1 };
+        assert_eq!((entry.view, state.view), (newest, newest + 1));
+    }
+}
