@@ -2018,6 +2018,54 @@ fn votes_past_the_end_of_an_old_epoch_leave_nothing() {
     }
 }
 
+/// A node that holds no certificate of an old epoch's last block, as one
+/// started from a snapshot past it, remembers nothing signed in that epoch
+/// (spec 08 §9): it cannot tell which of its `2^32` views anyone was in.
+#[test]
+fn votes_of_an_epoch_whose_end_is_unknown_leave_nothing() {
+    let dir = Scratch::new("node-staking", "unknown-end");
+    let keys = keys(1);
+    let genesis = genesis(&keys, &[0], &[STAKE], &staking(8, 0));
+    let config = NodeConfig {
+        key: Some(keys[0].clone()),
+        store: StoreConfig::Disk(dir.to_path_buf()),
+        ..at(10_000)
+    };
+    let mut node = Node::open(kernel_module(), &genesis, config.clone()).unwrap();
+    node.start(None).unwrap();
+    for _ in 0..40 {
+        if node.block_number().unwrap() < 10 {
+            node.tick(node.now_ms() + SLOT_MS).unwrap();
+        }
+    }
+    assert_eq!(view_epoch(node.simplex_state().unwrap().view), 1);
+    let resumed = node.persisted_driver_state.clone();
+    let mut persisted = node.persisted();
+    drop(node);
+    let end = [b"cert/".as_slice(), &8u64.to_le_bytes()].concat();
+    assert!(persisted.remove(&end).is_some());
+    let config = NodeConfig {
+        persisted,
+        ..config
+    };
+    let mut node = Node::open(kernel_module(), &genesis, config).unwrap();
+    node.start(resumed).unwrap();
+    let recorded = |node: &Node| {
+        let first = |k: &&Vec<u8>| k.starts_with(b"sig/");
+        node.persisted().keys().filter(first).count()
+    };
+    let before = recorded(&node);
+    for view in [100, 1 << 31] {
+        let finalize = ConsensusMessage::Finalize {
+            view,
+            hash: [1; 32],
+            signature: signed(&keys[0], KIND_FINALIZE, view, [1; 32]),
+        };
+        node.deliver(STRANGER, TOPIC, finalize.to_bytes()).unwrap();
+    }
+    assert_eq!(recorded(&node), before);
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn seats_without_two_thirds_of_the_stake_cannot_certify_and_sync_wants_votes() {

@@ -1101,14 +1101,18 @@ impl Ctx {
 
     /// Whether `view` belongs to an epoch before the current view's and is
     /// more than `MAX_VIEWS_AHEAD` past the one that finalized that epoch's
-    /// last block: no honest validator needed to sign there.
+    /// last block: no honest validator needed to sign there. A node that
+    /// holds no such certificate, as one started from a snapshot does not for
+    /// the epochs before it, cannot tell where the epoch ended, and takes
+    /// every view of it as past the end: the sets of old epochs stay in chain
+    /// state, so their members could sign for any number of views.
     fn past_end(&self, view: u64) -> bool {
         let epoch = self.view_epoch(view);
         epoch < self.view_epoch(self.s.view)
             && self
                 .epoch_end(epoch)
                 .and_then(|end| persist::get::<Certificate>(&key(b"cert/", &[&end.to_le_bytes()])))
-                .is_some_and(|c| view > c.view.saturating_add(MAX_VIEWS_AHEAD))
+                .is_none_or(|c| view > c.view.saturating_add(MAX_VIEWS_AHEAD))
     }
 
     /// Keeps what `validator` signed for a view far ahead (spec 08 §5), at
