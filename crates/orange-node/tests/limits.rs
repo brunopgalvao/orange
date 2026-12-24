@@ -68,12 +68,15 @@ const HELD_SLOTS: u64 = 50_000;
 /// each as leader.
 const BATCH: usize = VALIDATORS as usize;
 /// Batches at least and at most.
-const BATCHES: std::ops::RangeInclusive<usize> = 3..=8;
+const BATCHES: std::ops::RangeInclusive<usize> = STABLE_BATCHES..=8;
 /// After this long no further batch starts, once there are enough.
 const PATIENCE: Duration = Duration::from_secs(40);
-/// How far the last batch's own median may be, in percent, from the median
-/// of all blocks so far for the figures to count as stable.
+/// How far apart, in percent, the medians of the last [`STABLE_BATCHES`]
+/// batches may be for a figure to count as stable. They are held against each
+/// other and not against all blocks so far, whose median rises along with a
+/// figure that keeps rising.
 const STABLE_PERCENT: f64 = 10.0;
+const STABLE_BATCHES: usize = 3;
 
 /// Runtime code that takes `(from, count, value)` as three words and stores
 /// `value` at `keccak256(i)` for each `i` in `from..from + count`: the slots
@@ -421,21 +424,37 @@ impl Samples {
         sorted[(sorted.len() * percent).div_ceil(100).max(1) - 1]
     }
 
-    /// Whether the last of `batches` equal batches agrees with all of them.
-    fn settled(&self, batches: usize) -> bool {
-        let last = Samples(self.0[self.0.len() - self.0.len() / batches..].to_vec());
-        let ratio = last.percentile(50).as_secs_f64() / self.percentile(50).as_secs_f64();
-        (ratio - 1.0).abs() * 100.0 <= STABLE_PERCENT
+    /// The median of each of `batches` equal batches, in milliseconds.
+    fn medians(&self, batches: usize) -> Vec<f64> {
+        let batches = self.0.chunks(self.0.len() / batches);
+        batches
+            .map(|batch| Samples(batch.to_vec()).percentile(50).as_secs_f64() * 1e3)
+            .collect()
     }
 
-    /// The median of each of `batches` equal batches, in milliseconds: a
-    /// trend shows here.
-    fn by_batch(&self, batches: usize) -> String {
-        let medians = self.0.chunks(self.0.len() / batches).map(|batch| {
-            let median = Samples(batch.to_vec()).percentile(50);
-            format!("{:.0}", median.as_secs_f64() * 1e3)
-        });
-        medians.collect::<Vec<_>>().join(", ")
+    /// Whether the last of `batches` equal batches agree with each other.
+    fn settled(&self, batches: usize) -> bool {
+        let medians = self.medians(batches);
+        let last = &medians[medians.len().saturating_sub(STABLE_BATCHES)..];
+        let least = last.iter().copied().fold(f64::INFINITY, f64::min);
+        let most = last.iter().copied().fold(0.0, f64::max);
+        most <= least * (1.0 + STABLE_PERCENT / 100.0)
+    }
+
+    /// Whether the figure settled, and its batches' medians: a trend shows
+    /// here.
+    fn trend(&self, batches: usize) -> String {
+        let medians = self.medians(batches);
+        let medians: Vec<_> = medians.iter().map(|ms| format!("{ms:.0}")).collect();
+        format!(
+            "{}, by batches of {BATCH} blocks: {} ms",
+            if self.settled(batches) {
+                "settled"
+            } else {
+                "did NOT settle"
+            },
+            medians.join(", ")
+        )
     }
 
     fn worst(&self) -> Duration {
@@ -452,6 +471,20 @@ impl Samples {
             self.0.len()
         )
     }
+}
+
+#[test]
+fn figures_that_keep_rising_are_not_settled() {
+    let settled = |medians: &[u64]| {
+        let batch = |ms: &u64| [Duration::from_millis(*ms); BATCH];
+        Samples(medians.iter().flat_map(batch).collect()).settled(medians.len())
+    };
+    // Measured on a young chain: each batch dearer than the one before.
+    assert!(!settled(&[336, 452, 485]));
+    assert!(!settled(&[292, 364, 430, 466, 516]));
+    assert!(settled(&[500, 520, 490]));
+    // A slow start does not count against figures that have levelled off.
+    assert!(settled(&[300, 500, 520, 490]));
 }
 
 /// A kind of full block.
@@ -564,7 +597,7 @@ fn grow_old(net: &mut Network, traffic: &mut Traffic, load: &Load) {
     for i in 1..=age {
         net.admit(&traffic.make(load));
         let (times, header) = net.block();
-        assert_eq!(header.tx_hashes.0.len(), load.txs);
+        check_full(&mut net.nodes[0], load, &header);
         aging.0.extend(times.validate);
         if i % 25 == 0 {
             let stats = net.nodes[0].chain_store().unwrap().stats();
@@ -600,7 +633,7 @@ fn measure(net: &mut Network, traffic: &mut Traffic, load: &Load) {
     let mut batches = 0;
     let mut last = BlockHeader::default();
     let mut bytes = 0;
-    let stable = loop {
+    loop {
         for _ in 0..BATCH {
             admit.0.extend(net.admit(&traffic.make(load)));
             let (times, header) = net.block();
@@ -618,12 +651,12 @@ fn measure(net: &mut Network, traffic: &mut Traffic, load: &Load) {
         batches += 1;
         let enough = batches >= *BATCHES.start();
         if enough && [&build, &validate].iter().all(|s| s.settled(batches)) {
-            break true;
+            break;
         }
         if batches >= *BATCHES.end() || (enough && start.elapsed() > PATIENCE) {
-            break false;
+            break;
         }
-    };
+    }
     let (nodes, node_bytes) = net.written();
     let stats = net.nodes[0].chain_store().unwrap().stats();
     let (nodes, store_bytes) = (
@@ -653,7 +686,9 @@ fn measure(net: &mut Network, traffic: &mut Traffic, load: &Load) {
          \x20 build     {}\n  vote      {}\n  validate  {}\n  in memory {}\n  leader    {}\n  admit     {}\n\
          \x20 slower and still within half a slot: a validator {}; without its disk {}\n\
          \x20 validating and admitting a block together: {:.0} ms by the medians, of a slot of {SLOT_MS} ms\n\
-         \x20 load {} before, {} after; figures {} within {STABLE_PERCENT}% over {blocks} blocks, validate by batches of {BATCH}: {} ms",
+         \x20 the store {}\n\
+         \x20 build {}\n  validate {}\n\
+         \x20 load {} before, {} after",
         load.name,
         last.tx_hashes.0.len(),
         bytes,
@@ -672,10 +707,16 @@ fn measure(net: &mut Network, traffic: &mut Traffic, load: &Load) {
         room(&validate),
         room(&in_memory),
         (validate.percentile(50) + admit.percentile(50)).as_secs_f64() * 1e3,
+        // The genesis is a version too.
+        if stats.versions > last.height {
+            "has forgotten nothing yet: later full blocks cost more than these"
+        } else {
+            "forgets old versions with every block, as on a chain that stays full"
+        },
+        build.trend(batches),
+        validate.trend(batches),
         before,
         self::load(),
-        if stable { "settled" } else { "did NOT settle" },
-        validate.by_batch(batches),
     );
     eprintln!("{out}");
 }
@@ -749,7 +790,8 @@ fn full_of_small_calls_that_add() {
     });
 }
 
-/// The most storage writes that fit a block's gas.
+/// About the most storage writes that fit a block's gas: an access list
+/// naming the slots would make room for a few percent more.
 #[test]
 #[ignore = "timing; run explicitly in release mode"]
 fn full_of_large_calls_that_overwrite() {
@@ -762,11 +804,19 @@ fn full_of_large_calls_that_overwrite() {
     });
 }
 
-/// Storage slots of the largest genesis worth planning for: 64 MiB of
-/// encoded parameters. `ORANGE_GENESIS_SLOTS` asks for another number, to
-/// look for the real limit: on 2026-12-25, 2 000 000 slots (122 MiB) opened
-/// and `kernel_init` trapped on 2 200 000 (134 MiB).
+/// Storage slots of the largest genesis worth planning for: 61 MiB encoded,
+/// about half of what the kernel can take. `ORANGE_GENESIS_SLOTS` asks for
+/// another number, to look for the real limit: on 2026-12-25, 2 000 000 slots
+/// (122 MiB) opened and `kernel_init` trapped on 2 200 000 (134 MiB).
 const GENESIS_SLOTS: u64 = 1_000_000;
+
+/// The VM gas `kernel_init` used, as the node's metrics have it.
+fn init_gas(node: &mut Node) -> u64 {
+    let metrics = node.metrics_text();
+    let name = "orange_kernel_gas_used_total{entrypoint=\"kernel_init\"} ";
+    let gas = metrics.lines().find_map(|l| l.strip_prefix(name));
+    gas.expect("the metric").parse().expect("a count")
+}
 
 #[test]
 #[ignore = "timing; run explicitly in release mode"]
@@ -788,6 +838,7 @@ fn a_large_genesis() {
         let mut node = Node::open(support::v1(), &genesis, config()).unwrap();
         let opened = start.elapsed();
         let root = node.genesis_state_root();
+        let gas = init_gas(&mut node);
         for i in [0, slots / 2, slots - 1] {
             let value = node.storage(&WRITER, &slot_of(i)).unwrap();
             assert_eq!(value, word(u64::MAX), "slot {i} is in the state");
@@ -807,9 +858,10 @@ fn a_large_genesis() {
         assert_eq!(node.genesis_hash(), hash);
         assert_ne!(root, [0; 32]);
         eprintln!(
-            "genesis of {slots} slots, {} MiB encoded: opened in {:.1} s, reopened in {:.2} s; load {before} before, {} after",
+            "genesis of {slots} slots, {} MiB encoded: opened in {:.1} s with {:.1}e9 VM gas, reopened in {:.2} s; load {before} before, {} after",
             genesis.to_bytes().len() >> 20,
             opened.as_secs_f64(),
+            gas as f64 / 1e9,
             reopened.as_secs_f64(),
             load()
         );
