@@ -650,3 +650,14 @@ fn long_requests_are_bounded_and_let_the_node_run() {
         "ordinary calls fit"
     );
 }
+
+/// JSON-RPC 2.0 answers an empty batch with one error, not an empty array.
+#[test]
+fn an_empty_batch_is_one_invalid_request() {
+    let alice = Wallet::new(1);
+    let mut rpc = rpc(&alice);
+    assert_eq!(
+        rpc.handle_body("[]"),
+        json!({ "jsonrpc": "2.0", "id": null, "error": { "code": -32600, "message": "empty batch" } })
+    );
+}

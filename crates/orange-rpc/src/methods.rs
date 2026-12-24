@@ -311,7 +311,8 @@ impl Rpc {
         }
     }
 
-    /// Handles a request body: a single request or a batch. A batch longer
+    /// Handles a request body: a single request or a batch. An empty batch
+    /// gets one error, not in an array (JSON-RPC 2.0 §6). A batch longer
     /// than [`Rpc::max_batch`] gets one error, under the id of its first
     /// request, as geth answers it; once a batch's answers pass
     /// [`Rpc::max_response_bytes`], the requests after are answered
@@ -324,6 +325,10 @@ impl Rpc {
     /// [`Rpc::handle_with`] handles it.
     pub fn handle_body_with(&mut self, body: &str, intercept: Intercept<'_>) -> Value {
         match serde_json::from_str::<Value>(body) {
+            Ok(Value::Array(batch)) if batch.is_empty() => error_response(
+                &Value::Null,
+                &RpcError::with_code(-32600, "empty batch".into()),
+            ),
             Ok(Value::Array(batch)) if batch.len() > self.max_batch => {
                 let id = batch.iter().find_map(|r| r.get("id")).cloned();
                 let error = RpcError::with_code(-32600, "batch too large".into());
