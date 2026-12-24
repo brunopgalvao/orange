@@ -2,7 +2,7 @@
 # host workspace because everything here targets riscv64imac-unknown-none-elf.
 [workspace]
 resolver = "2"
-members = ["orange-guest", "orange-module", "hello", "kernel", "modules/counter", "modules/eth-light-client", "modules/eth-message-verifier", "modules/precompiles", "evm-conformance"]
+members = ["orange-guest", "orange-module", "hello", "kernel", "modules/counter", "modules/eth-light-client", "modules/eth-message-verifier", "modules/file-store", "modules/precompiles", "evm-conformance"]
 
 [workspace.package]
 version = "0.0.1"

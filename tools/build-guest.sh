@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Builds every guest program for the orange target (hello, the kernel, the
-# example module, the two bridge modules, the precompile module and the
-# conformance guest), refreshes the test fixtures and prints the ELF paths.
+# example module, the two bridge modules, the file store, the precompile
+# module and the conformance guest), refreshes the test fixtures and prints
+# the ELF paths.
 # The precompile module (spec 19) is built first and recompiled with the
 # host's orange-recompile into guest/kernel/precompiles.orange, which the kernel
 # and the conformance guest embed. The kernel is built twice: as is, and with
 # the `upgrade-test` feature, the next kernel version the upgrade tests switch to.
 # The example module `counter` (spec 16) becomes the module tests' fixture,
-# and the bridge's two modules (spec 18) the bridge tests'. The kernel embeds
+# the bridge's two modules (spec 18) the bridge tests', and `file-store`
+# (spec 24) the file tests'. The kernel embeds
 # contracts/build/EthereumInbox.bin-runtime: run tools/build-contracts.sh first
 # when the contracts change.
 #
@@ -62,12 +64,13 @@ cp kernel/precompiles.orange "$ROOT/guest/kernel/precompiles.orange"
 cargo build --config "$REMAP" --release -p kernel --features upgrade-test "$@"
 "$OBJCOPY" --strip-debug "$OUT/kernel" "$FIX/orange-node/tests/fixtures/kernel_v2.elf"
 cargo build --config "$REMAP" --release "$@"
-ls -1 "$OUT/hello" "$OUT/kernel" "$OUT/counter" "$OUT/eth-light-client" "$OUT/eth-message-verifier" "$OUT/precompiles" "$OUT/evm-conformance"
+ls -1 "$OUT/hello" "$OUT/kernel" "$OUT/counter" "$OUT/eth-light-client" "$OUT/eth-message-verifier" "$OUT/file-store" "$OUT/precompiles" "$OUT/evm-conformance"
 cp "$OUT/hello" "$FIX/orange-recompile/tests/fixtures/hello.elf"
 "$OBJCOPY" --strip-debug "$OUT/kernel" "$FIX/orange-node/tests/fixtures/kernel.elf"
 "$OBJCOPY" --strip-debug "$OUT/counter" "$FIX/orange-node/tests/fixtures/counter.elf"
 "$OBJCOPY" --strip-debug "$OUT/eth-light-client" "$FIX/orange-node/tests/fixtures/eth-light-client.elf"
 "$OBJCOPY" --strip-debug "$OUT/eth-message-verifier" "$FIX/orange-node/tests/fixtures/eth-message-verifier.elf"
+"$OBJCOPY" --strip-debug "$OUT/file-store" "$FIX/orange-node/tests/fixtures/file-store.elf"
 mkdir -p "$FIX/orange-conformance/tests/fixtures"
 "$OBJCOPY" --strip-debug "$OUT/evm-conformance" "$FIX/orange-conformance/tests/fixtures/evm-conformance.elf"
 echo "fixtures refreshed"
