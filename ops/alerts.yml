@@ -59,7 +59,7 @@ groups:
           severity: critical
         annotations:
           summary: "{{ $labels.instance }} consensus driver faulted ({{ $labels.status }})"
-          description: "A driver entrypoint ended in anything but halt (spec 06 section 6). A deterministic fault recurs on every node: it is a kernel bug or a kernel upgrade waiting to happen."
+          description: "A driver entrypoint ended in anything but halt (spec 06 section 6). The host dropped the input if a peer sent it, else restarted the driver and gave it the input again; a node whose driver went on faulting has halted, and its log says why. A deterministic fault recurs on every node: it is a kernel bug or a kernel upgrade waiting to happen."
 
       - alert: OrangeKernelFault
         expr: increase(orange_kernel_faults_total{entrypoint!~"kernel_driver_.*"}[5m]) > 0
@@ -67,7 +67,7 @@ groups:
           severity: warning
         annotations:
           summary: "{{ $labels.instance }} {{ $labels.entrypoint }} faulted ({{ $labels.status }})"
-          description: "A state-transition or query entrypoint ended in anything but halt. A fault in kernel_stf_execute_block makes the block invalid."
+          description: "A state-transition or query entrypoint ended in anything but halt; a query that only ran out of its own gas budget is counted in orange_queries_aborted_total instead. A fault in kernel_stf_execute_block makes the block invalid."
 
       - alert: OrangeKernelCallSlow
         expr: histogram_quantile(0.99, sum by (le, instance, entrypoint) (rate(orange_kernel_call_duration_seconds_bucket[5m]))) > 1

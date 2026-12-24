@@ -1854,3 +1854,41 @@ fn a_joiner_trusting_an_old_key_set_follows_the_handoffs_to_the_newest_snapshot(
         sync.hint()
     );
 }
+
+/// A verified slice whose file lost bytes, as a power cut can leave one,
+/// is fetched again (spec 22 §7.4). Before, a restarted sync trusted the
+/// file's name, put the snapshot together from it, and failed the import
+/// at every start.
+#[test]
+fn a_slice_cut_short_on_disk_is_fetched_again() {
+    let source = scratch("cut-source");
+    let genesis = chain();
+    let node = server(&source, &genesis, SMALL);
+    let offer = node.snapshot_server().unwrap().offers()[0];
+    let target = scratch("cut-target");
+    let (mut fresh, mut sync) = joiner(&target, &genesis);
+    let mut peers = [honest()];
+    for round in 0..2_000u64 {
+        if sync.progress().is_some_and(|(done, _)| done >= 3) {
+            break;
+        }
+        drive(&mut sync, &node, &mut peers, round * 10, 1, &all(1));
+    }
+    let (done, _) = sync.progress().unwrap();
+    drop(sync);
+    let cut = std::fs::read_dir(target.join("statesync/parts"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_none())
+        .unwrap();
+    std::fs::write(&cut, b"").unwrap();
+    let mut again = StateSync::new(fresh.sync_config(trust()).unwrap()).unwrap();
+    drive(&mut again, &node, &mut peers, 0, 2_000, &all(1));
+    assert_eq!(
+        again.take_events()[1],
+        SyncEvent::Resumed { slices: done - 1 }
+    );
+    let snapshot = again.done().unwrap().clone();
+    finish(&mut fresh, &snapshot).unwrap();
+    assert_eq!(fresh.state_root(), offer.state_root);
+}

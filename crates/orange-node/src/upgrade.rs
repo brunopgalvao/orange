@@ -218,8 +218,9 @@ pub struct Upgrades {
     /// stands in for another host release.
     pub features: u64,
     /// Code hash and gate set of the last failed preparation, retried only
-    /// when one of them changes.
-    failed: Option<([u8; 32], u64)>,
+    /// when one of them changes, and why it failed: the alert again when
+    /// the same upgrade is proposed again after a cancel.
+    failed: Option<(([u8; 32], u64), String)>,
     /// `(H, code hash)` once block `H` has executed with an upgrade activating at `H`.
     switch_at: Option<(u64, [u8; 32])>,
     /// Blocks above `H` the driver asked to execute before the switch.
@@ -407,7 +408,14 @@ impl Node {
             Capability::Privileged,
             Flags::default(),
         );
-        crate::telemetry::record_call(&mut self.telemetry, &mut self.exec, export, started, &r);
+        crate::telemetry::record_call(
+            &mut self.telemetry,
+            &mut self.exec,
+            export,
+            started,
+            false,
+            &r,
+        );
         if r.status == Termination::Halt {
             Ok(r.output)
         } else {
@@ -479,9 +487,11 @@ impl Node {
     fn prepare(&mut self, pending: &PendingUpgrade, gates: u64) -> Result<(), NodeError> {
         let gates = gates & self.upgrades.features;
         let attempt = (pending.code_hash, gates);
-        if self.upgrades.prepared == Some(pending.code_hash)
-            || self.upgrades.failed == Some(attempt)
-        {
+        if self.upgrades.prepared == Some(pending.code_hash) {
+            return Ok(());
+        }
+        if let Some((_, why)) = self.upgrades.failed.as_ref().filter(|(a, _)| *a == attempt) {
+            self.upgrades.alert = Some(why.clone());
             return Ok(());
         }
         let r = self.query(query::CODE, &pending.code_hash)?;
@@ -495,8 +505,8 @@ impl Node {
                 self.upgrades.alert = None;
             }
             Err(why) => {
-                self.upgrades.alert = Some(why);
-                self.upgrades.failed = Some(attempt);
+                self.upgrades.alert = Some(why.clone());
+                self.upgrades.failed = Some((attempt, why));
             }
         }
         Ok(())

@@ -13,7 +13,8 @@
 //! The answers are the driver's to verify: the host only reads heights to
 //! know which request an answer serves, trims the blocks the driver has
 //! already finalized off the front of one, and drops one the driver
-//! refused. It takes an answer only from the peer it asked, so that no
+//! refused, with whatever else the same peer sent. It holds at most
+//! [`MAX_KEPT`] answers, so that a peer cannot fill its memory. It takes an answer only from the peer it asked, so that no
 //! other peer can answer in its place, and only with heights that run one
 //! by one from the height asked for.
 
@@ -40,6 +41,12 @@ pub const MAX_WAIT_MS: u64 = 16_000;
 /// the batches asked ahead of it.
 pub const MAX_DEPTH: usize = 8;
 
+/// The most answers the host holds, those still on the wire counted, before
+/// it stops asking ahead (spec 09 §6a, step 3). A peer names its finalized
+/// height itself, so without this bound one that answered at once was asked
+/// for ever, and its answers filled the node's memory.
+pub const MAX_KEPT: usize = 2 * MAX_DEPTH;
+
 /// A peer counts as reachable this long after the host last heard from it.
 pub const PEER_TTL_MS: u64 = 30_000;
 
@@ -62,8 +69,13 @@ struct Flight {
 /// An answer the driver has not taken yet.
 #[derive(Debug, Clone)]
 struct Parked {
-    response: SyncResponse,
+    /// The answer as it came: decoded, a batch of many short transactions
+    /// takes many times the memory of its frame.
+    payload: Vec<u8>,
     top: u64,
+    /// Who sent it, and the finalized height it reported.
+    peer: [u8; 32],
+    limit: u64,
 }
 
 /// The host's catch-up state.
@@ -114,10 +126,10 @@ impl Default for CatchUp {
     }
 }
 
-/// `response` without the proposals below `from`; `None` when it holds no
-/// proposal at `from`.
-fn trimmed(response: &SyncResponse, from: u64) -> Option<Vec<u8>> {
-    let mut response = response.clone();
+/// The answer `payload` without the proposals below `from`; `None` when it
+/// holds no proposal at `from`.
+fn trimmed(payload: &[u8], from: u64) -> Option<Vec<u8>> {
+    let mut response = SyncResponse::from_bytes(payload).ok()?;
     response.proposals.0.retain(|p| p.height >= from);
     (response.proposals.0.first()?.height == from).then(|| response.to_bytes())
 }
@@ -193,7 +205,7 @@ impl CatchUp {
         self.heard(peer, now_ms);
         self.forget_below(from);
         if let Some((&first, parked)) = self.parked.range(..=from).next_back()
-            && let Some(payload) = trimmed(&parked.response, from)
+            && let Some(payload) = trimmed(&parked.payload, from)
         {
             if self.handed != Some(first) {
                 self.wanted = None;
@@ -206,9 +218,8 @@ impl CatchUp {
             // Handed in this very step and asked for again: the driver
             // refused it. It is dropped now, not after the step, or a driver
             // that asks again at once would be handed it for ever.
-            self.parked.remove(&first);
             self.handed = None;
-            self.depth = 1;
+            self.refused(first);
         }
         self.wanted = Some((request_id, from));
         if !self.flights.values().any(|f| f.from == from) {
@@ -283,13 +294,21 @@ impl CatchUp {
         }
         self.stride = length;
         let limit = response.finalized_height;
-        self.parked.insert(first, Parked { response, top });
-        self.ask_ahead(flight.peer, limit, now_ms, out);
+        self.parked.insert(
+            first,
+            Parked {
+                payload,
+                top,
+                peer,
+                limit,
+            },
+        );
+        self.ask_ahead(peer, limit, now_ms, out);
         let (id, from) = self
             .wanted
             .filter(|(_, from)| (first..=top).contains(from))?;
         self.wanted = None;
-        trimmed(&self.parked[&first].response, from).map(|payload| Input::Response {
+        trimmed(&self.parked[&first].payload, from).map(|payload| Input::Response {
             request_id: id,
             payload,
         })
@@ -299,13 +318,24 @@ impl CatchUp {
     /// dropped, so it is not handed again. The driver takes an answer whole
     /// or not at all, so what is left of one it took holds only suffix
     /// proposals (spec 08 §3a), which it never takes. One it did not take
-    /// (its finalized height is still below it) was refused, and the peer
-    /// that sent it is asked nothing more for now.
+    /// (its finalized height is still below it) was refused, and whatever
+    /// else the peer that sent it sent goes with it.
     pub fn settle(&mut self, finalized: u64) {
-        if let Some(first) = self.handed.take()
-            && self.parked.remove(&first).is_some()
-            && finalized < first
-        {
+        if let Some(first) = self.handed.take() {
+            if finalized < first {
+                self.refused(first);
+            } else {
+                self.parked.remove(&first);
+            }
+        }
+    }
+
+    /// Drops the answer from `first` on, which the driver refused, and
+    /// every other its peer sent: they follow blocks that are not the
+    /// chain's, and each would only be refused in its turn.
+    fn refused(&mut self, first: u64) {
+        if let Some(refused) = self.parked.remove(&first) {
+            self.parked.retain(|_, p| p.peer != refused.peer);
             self.depth = 1;
         }
     }
@@ -347,6 +377,11 @@ impl CatchUp {
             let peer = self.next_peer(&self.tried, now_ms);
             self.send(peer, from, FIRST_WAIT_MS, now_ms, out);
         }
+        // What the driver took made room for more of what comes after.
+        if let Some(last) = self.parked.values().next_back() {
+            let (peer, limit) = (last.peer, last.limit);
+            self.ask_ahead(peer, limit, now_ms, out);
+        }
         moot
     }
 
@@ -360,13 +395,14 @@ impl CatchUp {
     }
 
     /// Asks `peer` for the batches after the highest parked one, up to
-    /// `limit`, the peer's finalized height, as far as the window allows.
+    /// `limit`, the peer's finalized height, as far as the window allows and
+    /// no further than [`MAX_KEPT`] answers in all.
     /// The batch after a request on the wire is guessed to start one
     /// stride after it: an answer that starts lower overlaps and is
     /// trimmed, one that starts higher leaves a gap the driver's own
     /// request fills.
     fn ask_ahead(&mut self, peer: [u8; 32], limit: u64, now_ms: u64, out: &mut Vec<Outbound>) {
-        while self.flights.len() < self.depth {
+        while self.flights.len() < self.depth && self.parked.len() + self.flights.len() < MAX_KEPT {
             // No guess past the last height a chain can have: nothing is
             // asked beyond it.
             let Some(next) = self

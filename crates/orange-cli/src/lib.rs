@@ -540,8 +540,8 @@ pub fn run_until(
     }
 }
 
-/// Prints a node error; the node keeps running (spec 06 §6 has the host
-/// restart the driver, which a later host increment does).
+/// Prints a node error; the process keeps running, and answers queries even
+/// when the error halted the node (spec 06 §6, §7.5).
 fn report(result: Result<(), orange_node::NodeError>) {
     if let Err(e) = result {
         eprintln!("node error: {e}");

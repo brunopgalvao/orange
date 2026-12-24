@@ -2268,6 +2268,7 @@ dependencies = [
  "orange-host",
  "orange-scratch",
  "orange-trie",
+ "orange-upgrade",
  "redb",
 ]
 

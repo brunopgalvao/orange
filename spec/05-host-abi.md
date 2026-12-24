@@ -135,7 +135,7 @@ This lookup is part of ABI version 1 as spec 16 publishes it: before it no chain
 | `net_respond` | `a0` request_id, `a1` data, `a2` len | `a0` = status | 100 + 1 per 32 bytes |
 | `net_peer_score` | `a0` peer(32), `a1` delta (signed, low 32) | `a0` = status | 10 |
 
-Network functions are *effects* in the driver model (06): they enqueue; nothing is observable to the instance. Delivery, retries, and dissemination coding are host policy. `net_disseminate` is erasure-coded broadcast of large blobs; receivers get the reassembled blob as a driver input.
+Network functions are *effects* in the driver model (06): they enqueue; nothing is observable to the instance. Delivery, retries, and dissemination coding are host policy. `net_disseminate` is erasure-coded broadcast of large blobs; receivers get the reassembled blob as a driver input. The answer to a `net_request` is a driver input too, `Response` under the id the call returned, which is above `2^62` (06 §4.2).
 
 ### 4.6 Time and persistence (privileged)
 

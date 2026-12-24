@@ -786,3 +786,26 @@ fn a_table_that_takes_every_dial_leaves_one_slot_to_the_bootstrap_addresses() {
     assert_eq!(t.peer_table().unwrap().entries().len(), 2);
     assert_eq!(t.outbound(), 2);
 }
+
+/// A transport dropped before its first poll, as when the node fails to
+/// start after binding it, leaves the peer file as it was (spec 09 §5a.7).
+/// Before, it had not read the file yet and wrote its empty table over it.
+#[test]
+fn a_transport_never_polled_leaves_the_peer_file_alone() {
+    use orange_node::peers::{PEER_FILE, SavedPeer, load_saved, write_saved};
+    let dir = orange_scratch::Scratch::dir("discovery", "unpolled");
+    let file = dir.join(PEER_FILE);
+    let addr = "127.0.0.1:7".parse().unwrap();
+    let saved = vec![SavedPeer {
+        record: PeerRecord::sign(&stranger(2), CHAIN_ID, addr, 1).unwrap(),
+        seen_ms: 1,
+    }];
+    write_saved(&file, &Seq(saved.clone()).to_bytes()).unwrap();
+    let mut t = Transport::bind("127.0.0.1:0", stranger(1), CHAIN_ID, [0; 32], vec![]).unwrap();
+    t.enable_discovery(Discovery {
+        peer_file: Some(file.clone()),
+        ..Discovery::default()
+    });
+    drop(t);
+    assert_eq!(load_saved(&file), saved);
+}

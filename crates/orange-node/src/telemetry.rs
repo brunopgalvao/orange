@@ -30,15 +30,22 @@ pub fn fault_label(status: Termination) -> &'static str {
 }
 
 /// Records one kernel entrypoint call: duration, gas, fault, and whatever
-/// the call emitted through `metric_emit` and `log_emit`.
+/// the call emitted through `metric_emit` and `log_emit`. A call `capped`
+/// below the kernel gas, as a query of a client's is, that runs out of gas
+/// is no fault: who asked chose the work (spec 06 §6).
 pub(crate) fn record_call(
     telemetry: &mut NodeMetrics,
     exec: &mut Executor<ChainState>,
     export: &str,
     started: Instant,
+    capped: bool,
     r: &CallResult,
 ) {
-    let fault = (r.status != Termination::Halt).then(|| fault_label(r.status));
+    let aborted = capped && r.status == Termination::OutOfGas;
+    if aborted {
+        telemetry.query_aborted();
+    }
+    let fault = (r.status != Termination::Halt && !aborted).then(|| fault_label(r.status));
     telemetry.kernel_call(export, started.elapsed(), r.gas_used, fault);
     for (name, value, kind, capability) in exec.take_metrics() {
         let origin = match capability {
@@ -206,7 +213,7 @@ mod tests {
         ] {
             let started = Instant::now();
             let r = exec.call(&hash, [0; 32], b"", gas, capability, Flags::default());
-            record_call(&mut telemetry, &mut exec, "main", started, &r);
+            record_call(&mut telemetry, &mut exec, "main", started, false, &r);
         }
         let reg = telemetry.registry();
         assert_eq!(reg.value(&EMITTED_COUNTER, &["kernel", "hello"]), Some(7.0));
