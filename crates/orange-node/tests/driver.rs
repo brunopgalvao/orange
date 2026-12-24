@@ -1,7 +1,8 @@
 //! What the host does with a consensus driver's calls (spec 06 §4, §6): the
 //! network functions it calls directly mean what its effects mean; a call
 //! that faults leaves nothing behind and is made again with the same input,
-//! and halts the node when it goes on faulting. Against a scripted driver, and the reference one.
+//! and halts the node when it goes on faulting, unless a peer chose the
+//! input. Against a scripted driver, and the reference one.
 
 mod support;
 
@@ -24,17 +25,20 @@ const PAYLOAD: [u8; 3] = [0xAB; 3];
 const KEY: [u8; 2] = [0xAB; 2];
 
 /// `TxArrived` hashes start with what the scripted driver is to do: ask
-/// [`PEER`] with `net_request`, or use every host function that leaves
-/// something behind and trap.
+/// [`PEER`] with `net_request`, use every host function that leaves
+/// something behind and trap, or write to chain state and halt with an
+/// output that is no list of effects.
 const ASK: u8 = 1;
 const TRAP: u8 = 2;
+const GARBLE: u8 = 3;
 
 fn li(rd: Reg, imm: i64) -> Instruction {
     Instruction::Li { rd, imm }
 }
 
 /// A kernel whose driver does what `TxArrived` tells it, and persists under
-/// [`KEY`] the first four bytes of the input of a `Response`.
+/// [`KEY`] the first four bytes of the input of a `Response`; an empty one
+/// it broadcasts too.
 fn scripted() -> Vec<u8> {
     const BUF: i64 = 0xFFFC_0000;
     // The peer id, then the answer to every query: status 1, nothing found.
@@ -50,13 +54,14 @@ fn scripted() -> Vec<u8> {
     rodata.push(0);
     let mut b = ModuleBuilder::new().rodata(&rodata);
     let ro = i64::from(b.layout.ro_base);
-    let [read, output, persist, timer, broadcast, request] = [
+    let [read, output, persist, timer, broadcast, request, store] = [
         "input_read",
         "output_write",
         "persist_set",
         "timer_set",
         "net_broadcast",
         "net_request",
+        "storage_set",
     ]
     .map(|name| b.import(name));
     let call = |import: u32, args: &[i64]| {
@@ -94,14 +99,17 @@ fn scripted() -> Vec<u8> {
     // 0, 1: `kernel_init`, and a query's answer.
     b.block(&halt);
     b.block(&[&call(output, &[ro + 32, answer_len])[..], &halt].concat());
-    // 2 to 4: by the input's tag, then by what a `TxArrived` says; anything
-    // else falls through to 5, which asks for nothing.
-    b.block(&[&call(read, &[BUF, 0, 40])[..], &byte(0), &when(3, 6)].concat());
-    b.block(&[&byte(1)[..], &when(ASK, 7)].concat());
-    b.block(&when(TRAP, 8));
+    // 2 to 5: by the input's tag, then by what a `TxArrived` says; anything
+    // else falls through to 6, which asks for nothing.
+    b.block(&[&call(read, &[BUF, 0, 40])[..], &byte(0), &when(3, 7)].concat());
+    b.block(&[&byte(1)[..], &when(ASK, 9)].concat());
+    b.block(&when(TRAP, 10));
+    b.block(&[&byte(1)[..], &when(GARBLE, 11)].concat());
     b.block(&nothing);
-    // 6: a `Response`. 7, 8: `ASK` and `TRAP`.
-    b.block(&[&call(persist, &[ro, 2, BUF, 4])[..], &nothing].concat());
+    // 7, 8: a `Response`, by the length of its payload.
+    b.block(&[&call(persist, &[ro, 2, BUF, 4])[..], &byte(9), &when(1, 6)].concat());
+    b.block(&[&call(broadcast, &[1, ro, 3])[..], &nothing].concat());
+    // 9, 10, 11: `ASK`, `TRAP` and `GARBLE`.
     b.block(&[&ask[..], &nothing].concat());
     let trapping = [
         &call(persist, &[ro, 1, ro, 3])[..],
@@ -112,6 +120,12 @@ fn scripted() -> Vec<u8> {
         &[Instruction::Trap],
     ];
     b.block(&trapping.concat());
+    let garbled = [
+        &call(store, &[ro, 2, ro, 3])[..],
+        &call(output, &[ro, 1]),
+        &halt,
+    ];
+    b.block(&garbled.concat());
     b.export(exports::INIT, 0)
         .export(exports::QUERY, 1)
         .export(exports::DRIVER_STEP, 2)
@@ -162,8 +176,8 @@ fn a_request_through_the_host_function_is_answered() {
 }
 
 /// A fault that comes back at every try halts the node, after a bounded
-/// number of tries, and leaves nothing of what the
-/// faulted calls did (spec 06 §6). Before, the input was dropped, what the
+/// number of tries, and leaves nothing of what the faulted calls did (spec
+/// 06 §6). Before, the input was dropped, what the
 /// call had persisted, armed and sent stayed, and the node went on.
 #[test]
 fn a_driver_that_goes_on_faulting_halts_the_node() {
@@ -196,6 +210,96 @@ fn a_driver_that_goes_on_faulting_halts_the_node() {
     assert_eq!(node.upgrades().halted(), Some(&fault));
     assert_eq!(run_script(&mut node, ASK), Err(fault));
     assert_eq!(driver_calls(&node) - before, 1 + restarts);
+}
+
+/// An answer that is no list of effects is a fault too, and the chain state
+/// its call wrote goes with it (spec 06 §6), though the call halted.
+#[test]
+fn a_call_whose_answer_does_not_decode_leaves_no_chain_state() {
+    let mut node = scripted_node();
+    let fault = run_script(&mut node, GARBLE).unwrap_err();
+    assert_eq!(fault, NodeError::Decode(exports::DRIVER_STEP));
+    assert_eq!(node.upgrades().halted(), Some(&fault));
+    assert_eq!(node.state_get(&KEY), None);
+}
+
+/// An input whose bytes a peer chose is dropped at its first fault and
+/// halts nothing (spec 06 §6): a message of nine million empty transactions
+/// has the reference driver run out of memory, and would otherwise stop
+/// every validator it was sent to.
+#[test]
+fn a_peers_input_that_faults_is_dropped() {
+    let mut node = Node::open(
+        support::v1(),
+        &support::genesis(&support::keys(1), UpgradeParams::default(), 10),
+        NodeConfig {
+            now_ms: 1_000,
+            key: Some(support::keys(1)[0].clone()),
+            ..NodeConfig::default()
+        },
+    )
+    .unwrap();
+    node.start(None).unwrap();
+    let inputs = [
+        Input::NetworkMessage {
+            peer: PEER,
+            topic: 1,
+            payload: vec![1],
+        },
+        Input::Request {
+            peer: PEER,
+            request_id: 1,
+            payload: vec![1],
+        },
+        Input::BlobReceived {
+            blob_id: [1; 32],
+            payload: vec![1],
+        },
+    ];
+    for input in inputs {
+        let before = driver_calls(&node);
+        node.starve_driver(&[Some(1)]);
+        let fault = node.step(input).unwrap_err();
+        assert!(fault.is_out_of_gas());
+        assert_eq!(driver_calls(&node) - before, 1);
+        assert_eq!(node.upgrades().halted(), None);
+        node.tick(node.now_ms() + support::SLOT_MS).unwrap();
+    }
+    assert_eq!(node.finalized, [1, 2, 3]);
+}
+
+/// The driver that faults on an answer gets an empty one in its place, so
+/// that it does not wait for ever for what was dropped (spec 06 §6); what it
+/// does then goes out, though the step reports the fault. A fault on the
+/// empty one, which is the host's, halts the node.
+#[test]
+fn an_answer_that_faults_is_replaced_by_an_empty_one() {
+    let mut node = scripted_node();
+    let ask = |node: &mut Node| {
+        run_script(node, ASK).unwrap();
+        node.take_outbound();
+    };
+    ask(&mut node);
+    let before = driver_calls(&node);
+    node.starve_driver(&[Some(1)]);
+    let fault = node
+        .response(PEER, NET_REQUEST_IDS + 1, vec![1])
+        .unwrap_err();
+    assert!(fault.is_out_of_gas());
+    assert_eq!(driver_calls(&node) - before, 2);
+    assert_eq!(node.upgrades().halted(), None);
+    assert_eq!(node.persisted()[&KEY[..]], [3, 1, 0, 0]);
+    let sent = Outbound::Broadcast {
+        topic: 1,
+        payload: PAYLOAD.to_vec(),
+    };
+    assert_eq!(node.take_outbound(), [sent]);
+    ask(&mut node);
+    node.starve_driver(&[Some(1); 5]);
+    let fault = node
+        .response(PEER, NET_REQUEST_IDS + 2, vec![1])
+        .unwrap_err();
+    assert_eq!(node.upgrades().halted(), Some(&fault));
 }
 
 /// The reference driver goes on through a fault anywhere in a step: the

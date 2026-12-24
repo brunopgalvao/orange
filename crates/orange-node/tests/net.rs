@@ -1762,3 +1762,33 @@ fn a_poll_accepts_a_bounded_number_of_connections() {
     transport.poll(&mut node, 0).unwrap();
     assert_eq!(transport.backlog().len(), waiting.len());
 }
+
+/// A frame the driver faults on ends neither the poll nor the connection:
+/// the frames after it are handled and what the node queued goes out, and
+/// the poll reports the fault (spec 06 §6). A peer whose every frame faults
+/// could otherwise keep the node from sending anything.
+#[test]
+fn a_frame_that_faults_does_not_end_the_poll() {
+    let (mut node, mut transport, mut w) = limited(Limits::default());
+    let message = |payload: &[u8]| Frame::Message {
+        topic: 9,
+        payload: payload.to_vec(),
+    };
+    node.apply_effect(orange_abi::types::Effect::Broadcast {
+        topic: 9,
+        payload: vec![7],
+    })
+    .unwrap();
+    node.starve_driver(&[Some(1), Some(1)]);
+    let before = frames_in(&node, "message");
+    let bytes = [w.seal(&message(&[1])), w.seal(&message(&[2]))].concat();
+    w.write(&bytes);
+    std::thread::sleep(Duration::from_millis(200));
+    let fault = transport.poll(&mut node, 0).unwrap_err();
+    assert!(fault.is_out_of_gas(), "{fault}");
+    assert_eq!(frames_in(&node, "message"), before + 2);
+    assert_eq!(node.upgrades().halted(), None);
+    let mut poll = || transport.poll(&mut node, 0).unwrap();
+    let (got, _) = w.read_until(&mut poll, |f| f.contains(&message(&[7])));
+    assert!(got.contains(&message(&[7])));
+}

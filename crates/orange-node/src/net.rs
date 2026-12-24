@@ -1777,13 +1777,17 @@ impl Transport {
         self.accept(now_ms);
         self.redial(now_ms);
         self.discover(now_ms);
+        let mut handled = Ok(());
         for i in 0..self.conns.len() {
             self.read_in(i, now_ms);
             for _ in 0..self.limits.read_frames {
                 let Some(frame) = self.next_frame(i) else {
                     break;
                 };
-                self.handle(i, frame, node, now_ms)?;
+                // The poll goes on past a frame that failed, and reports the
+                // first: a peer whose frames fail holds up nobody else's, nor
+                // what the node has to send.
+                handled = handled.and(self.handle(i, frame, node, now_ms));
                 self.owe(node);
             }
         }
@@ -1848,7 +1852,7 @@ impl Transport {
         peers.sort_unstable();
         peers.dedup();
         node.telemetry.p2p(peers.len(), &mut self.traffic);
-        Ok(())
+        handled
     }
 }
 

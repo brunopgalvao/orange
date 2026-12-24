@@ -360,11 +360,8 @@ fn simulator_surfaces_node_errors() {
     sim.advance(10).unwrap();
     sim.nodes[1].kernel_gas = 0;
     assert!(matches!(sim.advance(20), Err(NodeError::Kernel { .. })));
-    // It halted (spec 06 §6), and starts again with the gas it is due. A
-    // timer that comes due as a message arrives.
+    // A timer that comes due as a message arrives.
     sim.nodes[1].kernel_gas = orange_node::node::KERNEL_GAS;
-    sim.crash(1);
-    sim.revive(1, kernel, &genesis).unwrap();
     sim.nodes[0].apply_effect(send()).unwrap();
     sim.advance(10).unwrap();
     sim.nodes[1].kernel_gas = 0;
