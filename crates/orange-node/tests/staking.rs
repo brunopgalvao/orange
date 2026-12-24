@@ -1912,6 +1912,68 @@ fn messages_for_the_next_epoch_are_kept_within_bytes_per_signer() {
     assert_eq!(hand(2, 4, MAX_PROPOSAL_BYTES - 200), 3);
 }
 
+/// Messages kept for the next epoch that fault the driver in the step that
+/// takes them up are dropped, and the node goes on (spec 06 §6): on the
+/// epoch's last block, and at the start of a node that stopped there. Before,
+/// they halted the node, and again at every start, since they are on disk.
+#[test]
+fn kept_messages_that_fault_the_driver_are_dropped() {
+    let dir = Scratch::new("node-staking", "kept-messages");
+    let keys = keys(1);
+    let genesis = genesis(&keys, &[0], &[STAKE], &staking(8, 0));
+    let config = NodeConfig {
+        key: Some(keys[0].clone()),
+        store: StoreConfig::Disk(dir.to_path_buf()),
+        ..at(10_000)
+    };
+    let upto = |node: &mut Node, height: u64| {
+        for _ in 0..40 {
+            if node.block_number().unwrap() < height {
+                node.tick(node.now_ms() + SLOT_MS).unwrap();
+            }
+        }
+        assert_eq!(node.block_number().unwrap(), height);
+    };
+    let mut node = Node::open(kernel_module(), &genesis, config.clone()).unwrap();
+    node.start(None).unwrap();
+    upto(&mut node, 7);
+    let state = node.persisted_driver_state.clone();
+    let mut tables = node.persisted();
+    upto(&mut node, 8);
+    drop(node);
+    // What the driver reads first when it enters the epoch, and traps on.
+    let kept = b"simplex/future".to_vec();
+    tables.insert(kept.clone(), vec![0xFF; 3]);
+    let guard = tables.get(b"simplex/guard".as_slice()).cloned();
+    // The chain state holds the epoch's last block, the driver's record not:
+    // `Started` enters the epoch.
+    let resumed = NodeConfig {
+        persisted: tables.clone(),
+        now_ms: 20_000,
+        ..config
+    };
+    let mut node = Node::open(kernel_module(), &genesis, resumed).unwrap();
+    node.start(state.clone()).unwrap();
+    assert_eq!(node.upgrades().halted(), None);
+    assert_eq!(node.persisted()[&kept], [0]);
+    assert_eq!(
+        node.persisted().get(b"simplex/guard".as_slice()).cloned(),
+        guard
+    );
+    assert_eq!(view_epoch(node.simplex_state().unwrap().view), 1);
+    upto(&mut node, 10);
+    // Executing the epoch's last block enters it.
+    let replaying = NodeConfig {
+        persisted: tables,
+        key: Some(keys[0].clone()),
+        ..at(20_000)
+    };
+    let mut node = Node::open(kernel_module(), &genesis, replaying).unwrap();
+    node.start(state).unwrap();
+    upto(&mut node, 10);
+    assert_eq!(node.persisted()[&kept], [0]);
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn seats_without_two_thirds_of_the_stake_cannot_certify_and_sync_wants_votes() {
