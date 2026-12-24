@@ -2001,12 +2001,15 @@ pub fn step(input: &Input) -> Seq<Effect> {
             now_ms,
             resumed_state,
         } => {
-            let mut recorded = persist::get_raw(STATE_KEY).is_some();
+            // The host's driver store writes the state before the tables, so a
+            // crash in its first sync leaves a state made under a guard that is
+            // lost: only a record in the tables, written after the guard, says
+            // that this node knows what it signed (spec 08 §7b).
+            let recorded = persist::get_raw(STATE_KEY).is_some();
             if let Some(bytes) = resumed_state
                 && let Ok(restored) = SimplexState::from_bytes(bytes)
             {
                 c.s = restored;
-                recorded = true;
             }
             c.s.now_ms = *now_ms;
             // Chain state is the truth about what has been executed. A node that
@@ -2034,7 +2037,7 @@ pub fn step(input: &Input) -> Seq<Effect> {
                 c.s.tip_timestamp_ms = (*now_ms).max(c.params.genesis_time_ms());
             }
             c.s.me = c.identify();
-            // A node with no driver state record (a fresh or wiped data
+            // A node with no signing record in its tables (a fresh or wiped data
             // directory, or a snapshot) cannot know what it signed: it starts
             // under the signing guard, unless it is at height 0 and its own
             // stake is a quorum of the genesis set, when no quorum it could
@@ -2051,7 +2054,7 @@ pub fn step(input: &Input) -> Seq<Effect> {
             c.catch_up_epoch();
             c.arm();
             if guarded && executed == 0 && c.s.me.is_some() {
-                // At genesis it times view 1 out at once: what it signed
+                // At genesis it times its view out at once: what it signed
                 // there, if this chain is older than its record, it cannot
                 // know, and its peers learn that it is here (spec 08 §7b).
                 c.s.timed_out = true;

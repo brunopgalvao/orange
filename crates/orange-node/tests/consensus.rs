@@ -1976,6 +1976,75 @@ fn a_wiped_leader_does_not_propose_again_in_its_view() {
     assert_agreement(&sim, &[0, 1, 2, 3]);
 }
 
+/// A guarded node whose process dies in the first sync of its driver store,
+/// after the state file is replaced and before the journal is written,
+/// starts again with a state and no tables. That state is one it made under
+/// the guard, not the record it lost, so it starts guarded again (spec 08
+/// §7b). Before, the state alone made it sign as if it remembered.
+#[test]
+fn a_crash_in_the_first_store_sync_leaves_the_signing_guard() {
+    use orange_node::store::{DriverStore, JOURNAL_FILE};
+    let dir = orange_scratch::Scratch::new("node-consensus", "first-sync");
+    let keys = keys(4);
+    let genesis = genesis(&keys, address(&keys[0]));
+    let open = || {
+        let mut store = DriverStore::open(&dir).unwrap();
+        let (persisted, state) = store.take_loaded();
+        let recorded = state.is_some();
+        let config = orange_node::NodeConfig {
+            key: Some(keys[0].clone()),
+            persisted,
+            ..at(10_000)
+        };
+        let mut node = Node::open(kernel_module(), &genesis, config).unwrap();
+        node.attach_store(store);
+        node.start(state).unwrap();
+        (node, recorded)
+    };
+    let guarded = |node: &Node| {
+        node.persisted()
+            .get(b"simplex/guard".as_slice())
+            .is_some_and(|g| !g.is_empty())
+    };
+    let (mut node, recorded) = open();
+    assert!(!recorded && guarded(&node));
+    node.sync_store().unwrap();
+    drop(node);
+    // The journal the crash kept from the disk.
+    std::fs::write(dir.join(JOURNAL_FILE), []).unwrap();
+    let (mut node, recorded) = open();
+    assert!(recorded && guarded(&node));
+    // Others' timeout votes, relayed in a certificate, take it past view 1
+    // without showing it that they sign now. It votes for no proposal there.
+    let timeouts = Certificate {
+        kind: KIND_VOTE,
+        view: 5,
+        hash: [0; 32],
+        votes: Seq((1..4u32)
+            .map(|validator| SignedVote {
+                validator,
+                signature: signed(&keys[validator as usize], KIND_VOTE, 5, [0; 32]).signature,
+            })
+            .collect()),
+    };
+    let relay = validator_id(&keys[1]);
+    let message = ConsensusMessage::Certificate {
+        certificate: timeouts,
+        proposal: None,
+    };
+    node.deliver(relay, TOPIC, message.to_bytes()).unwrap();
+    assert_eq!((node.simplex_state().unwrap().view, leader(6, 4)), (6, 1));
+    let proposal = Proposal {
+        view: 6,
+        height: 1,
+        timestamp_ms: node.now_ms(),
+        ..Proposal::default()
+    };
+    node.deliver(relay, TOPIC, propose(&keys[1], proposal))
+        .unwrap();
+    assert!(!node.simplex_state().unwrap().voted);
+}
+
 /// A leader whose tip the other validators lack is voted for within a few
 /// message delays (spec 08 §5a, tip fetching). Votes for the proposal of
 /// view 2, the first view after the genesis view, reach only validator 2,
