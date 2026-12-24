@@ -473,13 +473,16 @@ impl<'a> Ctx<'a> {
         Ok(())
     }
 
-    /// The address after the last instruction.
+    /// The address after the last instruction: no instruction, but where a
+    /// call that ends the text returns to.
     fn text_end(&self) -> u64 {
         self.input.text.address + self.input.text.bytes.len() as u64
     }
 
     fn assign_slots(&mut self) {
         let mut wanted: BTreeSet<u64> = self.code_pointer_targets().into_iter().collect();
+        // Only a call's continuation may name the end of the text.
+        wanted.remove(&self.text_end());
         let mut skip_next = false;
         for (i, d) in self.insns.iter().enumerate() {
             if skip_next {
@@ -510,7 +513,6 @@ impl<'a> Ctx<'a> {
                 _ => {}
             }
         }
-        wanted.remove(&self.text_end());
         for (i, a) in wanted.into_iter().enumerate() {
             self.slots
                 .insert(a, u32::try_from(i + 1).expect("slot count fits u32"));
@@ -524,19 +526,25 @@ impl<'a> Ctx<'a> {
             .ok_or(RecompileError::TargetNotInstruction { address })
     }
 
-    fn slot_address(&self, address: u64) -> Result<i64, RecompileError> {
-        let slot = self
-            .slots
-            .get(&address)
-            .ok_or(RecompileError::TargetNotInstruction { address })?;
-        Ok(8 * i64::from(*slot))
+    /// The block of the slot for `address`, of `count` blocks: the final trap
+    /// for the end of the text.
+    fn slot_block(&self, address: u64, count: usize) -> Result<u32, RecompileError> {
+        if address == self.text_end() {
+            Ok(u32::try_from(count - 1).expect("block count fits u32"))
+        } else {
+            self.block(address)
+        }
     }
 
-    fn continuation(&self, after: u64) -> Result<u32, RecompileError> {
-        self.slots
-            .get(&after)
-            .copied()
-            .ok_or(RecompileError::TargetNotInstruction { address: after })
+    fn slot_address(&self, address: u64) -> Result<i64, RecompileError> {
+        self.require_instruction(address)?;
+        // Every code pointer to an instruction was given a slot.
+        Ok(8 * i64::from(self.slots[&address]))
+    }
+
+    /// The slot of the instruction after a call, which every call was given.
+    fn continuation(&self, after: u64) -> u32 {
+        self.slots[&after]
     }
 
     /// A direct transfer to `target` from an instruction whose link register is `rd`.
@@ -577,7 +585,7 @@ impl<'a> Ctx<'a> {
             None if is_call(rd) => vec![Instruction::Call {
                 rd,
                 block: self.block(target)?,
-                slot: self.continuation(after)?,
+                slot: self.continuation(after),
             }],
             None => vec![Instruction::Jump {
                 block: self.block(target)?,
@@ -648,7 +656,7 @@ impl<'a> Ctx<'a> {
                         rd,
                         rs1,
                         off: offset,
-                        slot: self.continuation(next)?,
+                        slot: self.continuation(next),
                     }]
                 } else {
                     vec![Instruction::JumpIndirect { rs1, off: offset }]
@@ -759,9 +767,12 @@ impl<'a> Ctx<'a> {
                 });
             }
         }
-        if blocks
-            .last()
-            .is_some_and(|b| b.last().is_some_and(Instruction::falls_through))
+        // Control that runs past the last instruction, or returns there from
+        // a call, traps.
+        if self.slots.contains_key(&self.text_end())
+            || blocks
+                .last()
+                .is_some_and(|b| b.last().is_some_and(Instruction::falls_through))
         {
             blocks.push(vec![Instruction::Trap]);
         }
@@ -1031,7 +1042,7 @@ pub fn recompile(input: &Input, options: &Options) -> Result<Vec<u8>, RecompileE
     b.imports.clone_from(&ctx.imports);
     b.jump_table = vec![None; ctx.slots.len() + 1];
     for (address, slot) in &ctx.slots {
-        b.jump_table[*slot as usize] = Some(ctx.block(*address)?);
+        b.jump_table[*slot as usize] = Some(ctx.slot_block(*address, blocks.len())?);
     }
     b.blocks = blocks;
     for sym in &input.symbols {
@@ -2211,6 +2222,51 @@ mod tests {
         assert_eq!(m.blocks[0], call(2, 1));
         assert_eq!(m.blocks[4], call(3, 2));
         assert_eq!(m.jump_table, vec![None, Some(1), Some(5)]);
+    }
+
+    /// A call that ends the text, as one to a function that never returns
+    /// may, continues at a final block that traps.
+    #[test]
+    fn a_call_that_ends_the_text_continues_at_a_trap() {
+        let trap = vec![Instruction::Trap];
+        // 0: jal zero, +8 ; 4: f: ret ; 8: the call, in each of its forms.
+        let direct = Instruction::Call {
+            rd: Reg::RA,
+            block: 1,
+            slot: 1,
+        };
+        let indirect = Instruction::CallIndirect {
+            rd: Reg::RA,
+            rs1: Reg::A0,
+            off: 0,
+            slot: 1,
+        };
+        for (tail, call) in [
+            (vec![jal(1, -4)], direct),
+            (vec![auipc(1, 0), jalr(1, 1, -4)], direct),
+            (vec![jalr(1, 10, 0)], indirect),
+        ] {
+            let words = [vec![jal(0, 8), RET], tail].concat();
+            let m = module_of(&input(&words, vec![func("f", 4)], vec![]));
+            assert_eq!(m.blocks.len(), 4);
+            assert_eq!(m.blocks[2], vec![call]);
+            assert_eq!(m.blocks[3], trap);
+            assert_eq!(m.jump_table, vec![None, Some(3)]);
+        }
+        // The end of the text is still no target: neither of a jump nor of a
+        // pointer, whether or not a call returns there.
+        let end = Err(RecompileError::TargetNotInstruction { address: TEXT + 8 });
+        let inp = input(&[jal(0, 8), jal(1, -4)], vec![], vec![]);
+        assert_eq!(recompile(&inp, &Options::default()), end);
+        let mut inp = input(&[RET, jal(1, -4)], vec![], vec![]);
+        assert!(recompile(&inp, &Options::default()).is_ok());
+        inp.rodata = Section {
+            address: 0x1_0000,
+            bytes: vec![0; 8],
+            size: 8,
+        };
+        inp.rodata_relocs = vec![rel(0, reloc::R_RISCV_64, sym("end", TEXT + 8, true), 0)];
+        assert_eq!(recompile(&inp, &Options::default()), end);
     }
 
     /// An export is its symbol's name alone: one an assembler gave no
