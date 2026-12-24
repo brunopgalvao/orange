@@ -435,9 +435,9 @@ impl Samples {
     /// Whether the last of `batches` equal batches agree with each other.
     fn settled(&self, batches: usize) -> bool {
         let medians = self.medians(batches);
-        let last = &medians[medians.len().saturating_sub(STABLE_BATCHES)..];
-        let least = last.iter().copied().fold(f64::INFINITY, f64::min);
-        let most = last.iter().copied().fold(0.0, f64::max);
+        let tail = &medians[medians.len().saturating_sub(STABLE_BATCHES)..];
+        let least = tail.iter().copied().fold(f64::INFINITY, f64::min);
+        let most = tail.iter().copied().fold(0.0, f64::max);
         most <= least * (1.0 + STABLE_PERCENT / 100.0)
     }
 
@@ -611,6 +611,16 @@ fn grow_old(net: &mut Network, traffic: &mut Traffic, load: &Load) {
     }
 }
 
+/// Whether a store of `versions` at `height` has begun to forget old ones,
+/// which makes every block dearer. The genesis is a version too.
+fn forgetting(versions: u64, height: u64) -> &'static str {
+    if versions > height {
+        "has forgotten nothing yet: later full blocks cost more than these"
+    } else {
+        "forgets old versions with every block, as on a chain that stays full"
+    }
+}
+
 /// Measures full blocks of `load` until the figures for building and
 /// validating are stable or time is up, and prints what it found.
 fn measure(net: &mut Network, traffic: &mut Traffic, load: &Load) {
@@ -649,11 +659,9 @@ fn measure(net: &mut Network, traffic: &mut Traffic, load: &Load) {
             last = header;
         }
         batches += 1;
-        let enough = batches >= *BATCHES.start();
-        if enough && [&build, &validate].iter().all(|s| s.settled(batches)) {
-            break;
-        }
-        if batches >= *BATCHES.end() || (enough && start.elapsed() > PATIENCE) {
+        let settled = [&build, &validate].iter().all(|s| s.settled(batches));
+        let over = settled || start.elapsed() > PATIENCE;
+        if batches >= *BATCHES.end() || (over && batches >= *BATCHES.start()) {
             break;
         }
     }
@@ -707,12 +715,7 @@ fn measure(net: &mut Network, traffic: &mut Traffic, load: &Load) {
         room(&validate),
         room(&in_memory),
         (validate.percentile(50) + admit.percentile(50)).as_secs_f64() * 1e3,
-        // The genesis is a version too.
-        if stats.versions > last.height {
-            "has forgotten nothing yet: later full blocks cost more than these"
-        } else {
-            "forgets old versions with every block, as on a chain that stays full"
-        },
+        forgetting(stats.versions, last.height),
         build.trend(batches),
         validate.trend(batches),
         before,
@@ -858,10 +861,10 @@ fn a_large_genesis() {
         assert_eq!(node.genesis_hash(), hash);
         assert_ne!(root, [0; 32]);
         eprintln!(
-            "genesis of {slots} slots, {} MiB encoded: opened in {:.1} s with {:.1}e9 VM gas, reopened in {:.2} s; load {before} before, {} after",
+            "genesis of {slots} slots, {} MiB encoded: opened in {:.1} s with {} million VM gas, reopened in {:.2} s; load {before} before, {} after",
             genesis.to_bytes().len() >> 20,
             opened.as_secs_f64(),
-            gas as f64 / 1e9,
+            gas / 1_000_000,
             reopened.as_secs_f64(),
             load()
         );
