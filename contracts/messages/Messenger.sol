@@ -39,8 +39,6 @@ contract Messenger is IMessenger, IMessengerRelay {
         address verifier;
         /// The guardian has used its one suspension of this version.
         bool suspended;
-        /// The verifier was replaced while it was suspended: what it proved needs a new proof.
-        bool distrusted;
     }
 
     struct Announcement {
@@ -84,6 +82,9 @@ contract Messenger is IMessenger, IMessengerRelay {
     bool private locked;
     mapping(uint64 chainId => Route) private routes;
     mapping(uint64 chainId => mapping(uint32 version => Version)) public versions;
+    /// @notice The route version in which a verifier was replaced while it was suspended: what it proved in
+    /// that version or an earlier one needs a new proof. 0 if it never was.
+    mapping(uint64 chainId => mapping(address verifier => uint32 version)) public distrustedUpTo;
     /// @notice The announced settings of each route, by hash, and when they can be applied.
     mapping(uint64 chainId => Announcement) public announcements;
     /// @notice The message each request id of each sender made.
@@ -201,7 +202,7 @@ contract Messenger is IMessenger, IMessengerRelay {
         (Refund memory refund, uint64 chainId) = vault.queued(id);
         if (refund.amount == 0) revert NoRefund(id);
         Route storage route = routes[chainId];
-        if (refund.routeVersion == route.version) _checkSuspension(chainId, route);
+        if (versions[chainId][refund.routeVersion].verifier == route.verifier) _checkSuspension(chainId, route);
         if (_unproven(chainId, refund)) revert RefundUnproven(id);
         (address to, uint256 amount, uint256 left) = vault.payRefund(id);
         emit RefundPaid(id, to, amount, left);
@@ -310,7 +311,7 @@ contract Messenger is IMessenger, IMessengerRelay {
         Route storage route = routes[chainId];
         uint32 version = route.version;
         if (block.timestamp < route.suspendedUntil && config.verifier != route.verifier) {
-            versions[chainId][version].distrusted = true;
+            distrustedUpTo[chainId][route.verifier] = version;
             route.suspendedUntil = 0;
         }
         version += 1;
@@ -448,10 +449,9 @@ contract Messenger is IMessenger, IMessengerRelay {
     /// @dev Whether what proved `refund` is no longer trusted: its state was revoked, or its verifier was
     /// replaced under suspicion. A verifier that does not answer is not trusted either.
     function _unproven(uint64 chainId, Refund memory refund) private view returns (bool) {
-        Version storage version = versions[chainId][refund.routeVersion];
-        if (version.distrusted) return true;
-        (bool ok, bytes memory ret) =
-            version.verifier.staticcall(abi.encodeCall(IStateVerifier.revoked, (refund.height)));
+        address verifier = versions[chainId][refund.routeVersion].verifier;
+        if (refund.routeVersion <= distrustedUpTo[chainId][verifier]) return true;
+        (bool ok, bytes memory ret) = verifier.staticcall(abi.encodeCall(IStateVerifier.revoked, (refund.height)));
         return !ok || ret.length < 32 || uint256(bytes32(ret)) != 0;
     }
 

@@ -176,10 +176,10 @@ If a forged delivery has taken from the route what a refund needs, the refund is
 
 ### 6.4 Refunds whose proof is no longer trusted
 
-A queued refund remembers the height and the route version that proved it. It needs a new proof if that version's verifier
+A queued refund remembers the height and the route version that proved it, and with the version the verifier. It needs a new proof if that verifier
 
 - says the height is revoked, or does not answer; or
-- was suspended when the owner replaced it with another (§7).
+- was suspended when the owner replaced it with another (§7), in the version that proved the refund or a later one. Naming the same verifier again later does not bring the old proof back.
 
 Then `payRefund` reverts `RefundUnproven`, and `timeOut` takes the same message again: it proves the same facts through the route's present verifier and replaces the height and version (`RefundProvenAgain`). What was paid stays paid and `provenAt` stays the first time. If the time began again, a guardian who revoked one root after another would hold the refund for ever.
 
@@ -202,7 +202,7 @@ Both messenger and vault answer to the messenger's `owner` and `guardian`.
 
 - **A pause** stops `send`, `deliver`, `timeOut` and `confirm` on the route. Deadlines go on, and so does `payRefund`.
 - **A closed route** stops `send` and `deliver` only. Applying a version opens it again.
-- **A suspension** stops all of a pause and `payRefund` for refunds that the route's present version proved. It ends early only when a version with another verifier is applied.
+- **A suspension** stops all of a pause and `payRefund` for every refund that the route's present verifier proved, under whichever version. It ends early only when a version with another verifier is applied.
 - A route names a verifier of the chain it leads to, a `maxTtl` of at most 30 days, and never this chain (`BadRoute`).
 - Applying a version with another remote messenger does not strand messages in flight: they end by the slots of the messenger they name.
 
@@ -214,13 +214,13 @@ Measured on revm against `OrangeStateVerifier` with a small state; each sibling 
 
 | Transaction | Gas |
 |---|---|
-| `send`, no asset | 70 963 |
-| `send` with the native currency | 107 304 |
-| `deliver`, minting to an account without code | 132 273 |
+| `send`, no asset | 70 985 |
+| `send` with the native currency | 107 326 |
+| `deliver`, minting to an account without code | 132 184 |
 | `timeOut`, native refund paid at once | 155 034 |
 | `timeOut`, refund queued | 211 126 |
-| `payRefund`, native | 108 441 |
-| `poke` | 25 892 |
+| `payRefund`, native | 110 859 |
+| `poke` | 25 825 |
 
 Every message leaves one permanent slot on each side, and one more for a `requestId`.
 

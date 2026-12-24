@@ -546,6 +546,121 @@ fn a_suspended_verifier_stops_its_refunds_and_a_new_one_proves_them_again() {
     assert_eq!(p.a.balance(NATIVE, ALICE), before + 300_000);
 }
 
+/// A verifier under suspicion is the contract, not the route version that
+/// names it: a version that only changed the settings leaves nothing it
+/// proved before out of the suspension, nor out of its replacement.
+#[test]
+fn a_suspicion_covers_what_the_verifier_proved_under_earlier_versions() {
+    let to = [num(CHAIN_B)];
+    let renew = |p: &mut Pair| {
+        let config = p.config(At::A);
+        ok(&p
+            .a
+            .call(OWNER, ANNOUNCE_ROUTE, &[num(CHAIN_B), config.clone()]));
+        p.advance(2 * DAY);
+        ok(&p.a.call(OWNER, APPLY_ROUTE, &[num(CHAIN_B), config]));
+    };
+    // The settings change before the suspension, or during it.
+    for before in [true, false] {
+        let (mut p, _) = native_pair(Kind::Mock);
+        let s = p.transfer(At::A, NATIVE, BOB, 300_000);
+        let m = p.a.send(ALICE, &s);
+        let balance = p.a.balance(NATIVE, ALICE);
+        ok(&p.a.lower(NATIVE, 0, 0, 0));
+        ok(&p.expire(&m));
+        if before {
+            renew(&mut p);
+        }
+        ok(&p.a.call(GUARDIAN, "suspendVerifier(uint64)", &to));
+        let until = p.a.now() + 14 * DAY;
+        if !before {
+            renew(&mut p);
+        }
+        p.advance(DAY);
+        reverted(
+            &p.a.pay_refund(&m),
+            "VerifierSuspended(uint64,uint64)",
+            &[num(CHAIN_B), num(until)],
+        );
+        // Replaced, and even named again later: what it proved while it was
+        // suspected stays without a proof.
+        let suspect = p.a.verifier;
+        p.a.verifier = deploy_verifier(&mut p.a.eth, BOB, CHAIN_B, Kind::Mock).1;
+        renew(&mut p);
+        let unproven = [id_of(&m)];
+        reverted(&p.a.pay_refund(&m), "RefundUnproven(bytes32)", &unproven);
+        p.a.verifier = suspect;
+        renew(&mut p);
+        reverted(&p.a.pay_refund(&m), "RefundUnproven(bytes32)", &unproven);
+        assert_eq!(p.a.balance(NATIVE, ALICE), balance);
+        // The verifier the owner took back proves it anew.
+        ok(&p.time_out(&m));
+        assert_eq!(p.a.refund(&m).version, 4);
+        p.advance(30 * DAY);
+        ok(&p.a.pay_refund(&m));
+        assert_eq!(p.a.balance(NATIVE, ALICE), balance + 300_000);
+    }
+}
+
+/// A verifier replaced without suspicion goes on vouching for what it
+/// proved, whatever is suspected of the one that followed it.
+#[test]
+fn a_replaced_verifier_nobody_suspected_still_vouches_for_its_refunds() {
+    let (mut p, _) = native_pair(Kind::Mock);
+    let s = p.transfer(At::A, NATIVE, BOB, 300_000);
+    let m = p.a.send(ALICE, &s);
+    let before = p.a.balance(NATIVE, ALICE);
+    ok(&p.a.lower(NATIVE, 0, 0, 0));
+    ok(&p.expire(&m));
+    p.a.verifier = deploy_verifier(&mut p.a.eth, BOB, CHAIN_B, Kind::Mock).1;
+    let config = p.config(At::A);
+    ok(&p
+        .a
+        .call(OWNER, ANNOUNCE_ROUTE, &[num(CHAIN_B), config.clone()]));
+    p.advance(2 * DAY);
+    ok(&p.a.call(OWNER, APPLY_ROUTE, &[num(CHAIN_B), config]));
+    ok(&p.a.pay_refund(&m));
+    assert_eq!(p.a.balance(NATIVE, ALICE), before + 20_000);
+    let to = [num(CHAIN_B)];
+    ok(&p.a.call(GUARDIAN, "suspendVerifier(uint64)", &to));
+    p.advance(DAY);
+    ok(&p.a.pay_refund(&m));
+    assert_eq!(p.a.balance(NATIVE, ALICE), before + 30_000);
+}
+
+/// At the least gas that a delivery succeeds with, the app still gets
+/// all that was asked for it, the value transfer paid for.
+#[test]
+fn no_relayer_can_starve_a_recipient_at_the_edge_of_the_gas() {
+    let (mut p, there) = native_pair(Kind::Mock);
+    let s = p.transfer(At::A, NATIVE, BOB, 1_000);
+    let m = p.a.send(ALICE, &s);
+    ok(&p.deliver(&m));
+    // From here on the app's slots hold something, and cost the same to write.
+    let warm = p.app_message(At::B, b"x");
+    let warm = p.b.send(BOB, &warm);
+    ok(&p.deliver(&warm));
+    let mut least = 0;
+    for dst_gas in [200_000, 1_000_000] {
+        let mut s = p.transfer(At::B, there, p.a.app, 5);
+        s.dst_gas = dst_gas;
+        let m = p.b.send(BOB, &s);
+        let height = p.seal(At::B);
+        let data = p.delivery(&m, height);
+        let messenger = p.a.messenger;
+        let mut gas = u64::from(dst_gas);
+        while !p.a.eth.call_gas(RELAYER, messenger, &data, gas).success {
+            gas += 250;
+        }
+        assert!(gas > u64::from(dst_gas) + 100_000, "{gas}");
+        let got = word_u64(&p.a.app_get("lastGas()", &[]));
+        // With the 2 300 that go with any value, less what the entry takes.
+        assert!(got > u64::from(dst_gas) + 1_000, "{got} of {dst_gas}");
+        assert!(gas > least);
+        least = gas;
+    }
+}
+
 #[test]
 fn a_refund_that_cannot_be_received_is_owed() {
     let mut p = Pair::new(Kind::Mock, true);
@@ -914,7 +1029,7 @@ fn only_the_messenger_moves_assets_and_only_its_owner_sets_limits() {
 
 /// `send`, `send` with native currency, `deliver` of that to an account,
 /// `timeOut` paid at once, `poke`, `timeOut` that queues, and `payRefund`.
-const GAS: [u64; 7] = [70_963, 107_304, 132_273, 155_034, 25_892, 211_126, 108_441];
+const GAS: [u64; 7] = [70_985, 107_326, 132_184, 155_034, 25_825, 211_126, 110_859];
 
 /// Gas of the calls spec 26 §8 lists, as transactions over the orange
 /// verifier with a small state.
