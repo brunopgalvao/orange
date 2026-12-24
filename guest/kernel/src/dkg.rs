@@ -33,6 +33,10 @@ use crate::{persist, rotation, staking, state, tx};
 const POOL_KEY: &[u8] = b"dkg/pool";
 /// Most envelopes the pool keeps.
 const POOL_CAP: usize = 64;
+/// Most pieces of evidence among them. One shareholder can make evidence
+/// against itself with each of its shares, so without a bound of their own
+/// they could keep the run's messages out of the pool.
+const POOL_EVIDENCE: usize = MAX_DKG;
 /// What this node sends in a phase, once computed: `dkg/out/` ‖ epoch ‖ phase.
 const OUT_KEY: &[u8] = b"dkg/out/";
 /// This node's validator id, once learned.
@@ -295,9 +299,12 @@ fn slot(env: &DkgEnvelope, signer: &Hash) -> Option<(u8, u32, Hash)> {
             .map(|c| (4, 0, state::keccak256(&c.to.to_be_bytes()))),
         _ => ThresholdEvidence::from_bytes(&env.body)
             .ok()
-            .map(|e| (5, 0, state::keccak256(&e.id()))),
+            .map(|e| (EVIDENCE_SLOT, 0, state::keccak256(&e.id()))),
     }
 }
+
+/// The first part of an evidence envelope's [`slot`].
+const EVIDENCE_SLOT: u8 = 5;
 
 const ZERO: Hash = [0; 32];
 
@@ -413,8 +420,8 @@ pub fn receive(chain_id: u64, raw: Vec<u8>) -> Vec<Vec<u8>> {
 /// yet, and the pool has room. Every envelope is checked before it is
 /// kept, so a peer can fill the pool only with what the run's own
 /// participants signed, one envelope per participant in the current phase,
-/// none longer than an honest one can be, and with
-/// handoffs and evidence whose signatures verify.
+/// none longer than an honest one can be, and with handoffs and at most
+/// [`POOL_EVIDENCE`] pieces of evidence whose signatures verify.
 pub fn pool_add(chain_id: u64, raw: Vec<u8>) {
     let Ok(env) = DkgEnvelope::from_bytes(&raw) else {
         return;
@@ -430,14 +437,23 @@ pub fn pool_add(chain_id: u64, raw: Vec<u8>) {
         return;
     }
     let taken = slot(&env, &signer);
-    let occupied = pool.iter().any(|e| {
-        let held: Hash = e[..32].try_into().expect("32 bytes");
-        DkgEnvelope::from_bytes(&e[32..])
-            .ok()
-            .and_then(|other| slot(&other, &held))
-            == taken
-    });
-    if occupied || !sound(&env) {
+    let slots: Vec<_> = pool
+        .iter()
+        .map(|e| {
+            let held: Hash = e[..32].try_into().expect("32 bytes");
+            DkgEnvelope::from_bytes(&e[32..])
+                .ok()
+                .and_then(|other| slot(&other, &held))
+        })
+        .collect();
+    let crowded = env.kind == envelope::EVIDENCE
+        && slots
+            .iter()
+            .flatten()
+            .filter(|s| s.0 == EVIDENCE_SLOT)
+            .count()
+            >= POOL_EVIDENCE;
+    if crowded || slots.contains(&taken) || !sound(&env) {
         return;
     }
     pool.push([&signer[..], &raw].concat());
@@ -792,10 +808,17 @@ pub fn pool_prune(executed: u64) {
 }
 
 /// The envelopes a proposal with `room` bytes left carries: the first
-/// `MAX_DKG` of the pool, leaving out each that no longer fits (spec 08 §5).
+/// `MAX_DKG` of the pool, leaving out each that no longer fits (spec 08 §5),
+/// evidence after all others. Evidence holds the whole proposal its offender
+/// signed, which can be as long as this one, while the run's messages have
+/// bounded lengths and a deadline.
 pub fn for_proposal(mut room: usize) -> Seq<Vec<u8>> {
     let mut chosen = Vec::new();
-    for envelope in pool() {
+    let mut pool = pool();
+    pool.sort_by_cached_key(|raw| {
+        DkgEnvelope::from_bytes(raw).is_ok_and(|env| env.kind == envelope::EVIDENCE)
+    });
+    for envelope in pool {
         let len = crate::driver::bytes_len(envelope.len());
         if chosen.len() < MAX_DKG && len <= room {
             room -= len;

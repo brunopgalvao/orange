@@ -3313,3 +3313,129 @@ fn an_unbonding_period_past_the_last_epoch_never_ends() {
         );
     }
 }
+
+/// What `key` makes against itself in `epoch`: a piece of evidence with
+/// each share it holds of key set 0, for a partial over `fake`, whose anchor
+/// root the chain never had.
+fn evidence_against(
+    node: &Node,
+    key: &SigningKey,
+    epoch: u64,
+    fake: &Proposal,
+) -> Vec<ConsensusMessage> {
+    let subject = fake.to_bytes();
+    let message = certificate_message_v2(CHAIN_ID, 0, fake.height, &keccak256(&subject));
+    partials_of(node, key, 0, &message)
+        .into_iter()
+        .map(|p| {
+            let evidence = ThresholdEvidence {
+                kind: offence::ANCHOR,
+                key_set: 0,
+                index: p.index,
+                signature: p.signature,
+                subject: subject.clone(),
+            };
+            envelope_of(key, epoch, envelope::EVIDENCE, evidence.to_bytes())
+        })
+        .collect()
+}
+
+/// How many pieces of evidence `node`'s pool holds.
+fn pooled_evidence(node: &Node) -> usize {
+    persisted_entries(node, b"dkg/pool")
+        .iter()
+        .filter(|e| DkgEnvelope::from_bytes(&e[32..]).unwrap().kind == envelope::EVIDENCE)
+        .count()
+}
+
+/// Evidence, which holds the whole proposal its offender signed, takes only
+/// what the run's messages leave of a proposal (spec 15 §6.2): a shareholder
+/// that makes a piece as long as a proposal with each of its shares holds up
+/// no run.
+#[test]
+fn evidence_leaves_the_run_its_room() {
+    let keys = keys(1);
+    let genesis = genesis(&keys, &[0], &[STAKE], &staking(16, 4));
+    let config = NodeConfig {
+        key: Some(keys[0].clone()),
+        ..at(10_000)
+    };
+    let mut node = Node::open(kernel_module(), &genesis, config).unwrap();
+    node.start(None).unwrap();
+    let past = |node: &mut Node, height: u64| {
+        while node.block_number().unwrap() < height {
+            let now = node.now_ms() + SLOT_MS;
+            node.tick(now).unwrap();
+        }
+    };
+    past(&mut node, 16);
+    assert!(key_set(&node, 0).is_some());
+    // So long that its evidence leaves an empty proposal room for nothing else.
+    let mut fake = Proposal {
+        height: 90,
+        anchor_height: 2,
+        anchor_root: [0x66; 32],
+        txs: Seq(vec![vec![7; 2_000_000]]),
+        ..Proposal::default()
+    };
+    let room = |m: &ConsensusMessage| {
+        let ConsensusMessage::Dkg { envelope } = m else {
+            panic!("not an envelope")
+        };
+        let empty = Proposal::default().to_bytes().len();
+        orange_abi::chain::consensus::MAX_PROPOSAL_BYTES - empty - 3 - envelope.len()
+    };
+    let spare = room(&evidence_against(&node, &keys[0], 1, &fake)[0]);
+    fake.txs.0[0].resize(2_000_000 + spare - 20, 7);
+    let evidence = evidence_against(&node, &keys[0], 1, &fake);
+    assert_eq!((evidence.len(), room(&evidence[0])), (4, 20));
+    for m in &evidence[..2] {
+        node.deliver([9; 32], TOPIC, m.to_bytes()).unwrap();
+    }
+    assert_eq!(pooled_evidence(&node), 2);
+    // The run's messages go out one phase a block all the same, with the
+    // handoff behind them, and then the evidence.
+    past(&mut node, 19);
+    assert!(key_set(&node, 1).is_some());
+    assert_eq!(pooled_evidence(&node), 2);
+    past(&mut node, 23);
+    assert_eq!(pooled_evidence(&node), 0);
+    assert!(record_of(&mut node, &keys[0]).jailed);
+}
+
+/// The pool keeps at most 16 pieces of evidence, however many shares their
+/// offender holds, so that the run's messages always find a place (spec 15
+/// §6.2).
+#[test]
+fn evidence_takes_a_part_of_the_pool() {
+    let keys = keys(5);
+    let weights = [1_000, 1, 1, 1, 1];
+    let genesis = genesis(&keys, &[0, 1, 2, 3, 4], &weights, &staking(40, 4));
+    let mut node = Node::open(kernel_module(), &genesis, at(10_000)).unwrap();
+    node.start(None).unwrap();
+    // The one member with shares makes the key alone.
+    assert_eq!(dkg_run(&node, 0).shares.0, [19]);
+    for (height, phase) in [(1, 0), (2, 1), (3, 3)] {
+        let body = duty_of(&node, &keys[0], 0, 1, phase);
+        let kind = if phase == 3 {
+            envelope::CONFIRM
+        } else {
+            envelope::MESSAGE
+        };
+        let m = envelope_of(&keys[0], 0, kind, body);
+        execute(&mut node, height, vec![], &[m]);
+    }
+    assert!(key_set(&node, 0).is_some());
+    let fake = Proposal {
+        height: 90,
+        anchor_height: 2,
+        anchor_root: [0x66; 32],
+        ..Proposal::default()
+    };
+    let evidence = evidence_against(&node, &keys[0], 0, &fake);
+    assert_eq!(evidence.len(), 19);
+    for m in &evidence {
+        node.deliver([9; 32], TOPIC, m.to_bytes()).unwrap();
+    }
+    assert_eq!(pooled_evidence(&node), 16);
+}
