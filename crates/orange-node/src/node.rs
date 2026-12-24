@@ -1294,17 +1294,7 @@ impl Node {
                 max_bytes,
                 max_gas,
                 skip,
-            } => {
-                #[cfg(feature = "mirror")]
-                if let Some(txs) = self.mirrored.take() {
-                    return Ok(Some(Input::MempoolContents { txs: Seq(txs) }));
-                }
-                let base_fee = u128::from(self.fees.base_fee);
-                let txs = self
-                    .pool
-                    .take(max_bytes as usize, max_gas, &skip.0, base_fee);
-                Some(Input::MempoolContents { txs: Seq(txs) })
-            }
+            } => Some(self.take(max_bytes as usize, max_gas, &skip.0)),
             Effect::MempoolReject { tx_hash, .. } => {
                 self.pool.remove(&tx_hash);
                 None
@@ -1353,6 +1343,18 @@ impl Node {
             }),
             Effect::PeerScore { peer, delta } => self.outbound(Outbound::PeerScore { peer, delta }),
         })
+    }
+
+    /// The next proposal's transactions, from the pool.
+    fn take(&mut self, max_bytes: usize, max_gas: u64, skip: &[Vec<u8>]) -> Input {
+        #[cfg(feature = "mirror")]
+        if let Some(txs) = self.mirrored.take() {
+            return Input::MempoolContents { txs: Seq(txs) };
+        }
+        let base_fee = u128::from(self.fees.base_fee);
+        Input::MempoolContents {
+            txs: Seq(self.pool.take(max_bytes, max_gas, skip, base_fee)),
+        }
     }
 
     fn outbound(&mut self, message: Outbound) -> Option<Input> {

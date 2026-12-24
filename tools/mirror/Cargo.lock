@@ -1911,6 +1911,7 @@ dependencies = [
  "orange-bls",
  "orange-host",
  "orange-trie",
+ "orange-upgrade",
  "redb",
 ]
 

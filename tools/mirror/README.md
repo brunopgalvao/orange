@@ -30,6 +30,11 @@ transaction the chains disagree on. After a restart it replays the blocks it sav
 Execution uses the native backend, as `orange node` does; `ORANGE_MIRROR_INTERPRET=1` runs the
 interpreter instead, to compare the two.
 
+## Timing
+
+`bench.py` times the same blocks on orange and on a copy of a Polkadot SDK node's database
+(`benchmark block`); its header says what each side's time covers.
+
 ## What differs from a real orange chain
 
 - **Gas limits.** The source may meter gas in other units (pallet-revive: billions for a
