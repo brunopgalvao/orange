@@ -4,37 +4,44 @@
 //!
 //! | Table | Key | Value |
 //! |---|---|---|
-//! | `state` | the stored key | its value: the flat state, `local/` keys included |
-//! | `nodes` | node hash | `references (u32) ‖ preimage (65 bytes)`: a trie node, with how many live parents and roots name it |
-//! | `history` | `(key, version)` | `0x00` (absent) or `0x01 ‖ value`: what the key held before `version`'s span first wrote it |
-//! | `written` | `(version, key)` | `()`: the keys each version's span wrote, to prune by |
-//! | `versions` | version | `root? ‖ written (u32) ‖ entries (u64)`: the header root the version's trie is kept for, if any, how many keys its span wrote and how many committed entries it holds |
-//! | `meta` | name | `latest`, `oldest`, `current` (the root of the state as it is), `kernel` (the code hash of the kernel that wrote last), `genesis` (the genesis root), `format` |
+//! | `state` | the stored key | `marks (12 bytes) ‖ value`: the flat state, `local/` keys included, each committed key with the versions that wrote it last |
+//! | `gone` | the stored key | the marks of a deleted key that a kept version may have held |
+//! | `past` | `(version, batch, first key)` | what the keys `version`'s span wrote held before it, in key order, a page's worth to a row (`past.rs`) |
+//! | `chunks` | chunk id | up to 63 trie nodes that one transaction wrote (`chunks.rs`) |
+//! | `stale` | `(version, part)` | the places of the nodes no version after `version` reaches |
+//! | `dead` | chunk id | the nodes dropped from a chunk whose row still has them, and those the row has |
+//! | `versions` | version | `root? ‖ written (u32) ‖ entries (u64) ‖ place (u64)`: the header root the version's trie is kept for, if any, and its place, how many keys its span wrote and how many committed entries it holds |
+//! | `meta` | name | `latest`, `oldest`, `current` (the root of the state as it is) and `at` (its place), `entries`, `chunk` (the next chunk id), `held` (nodes), `spanned` (keys the open span has flushed), `kernel` (the code hash of the kernel that wrote last), `genesis` (the genesis root), `format` |
 //!
 //! A *version* is a sealed block height: the genesis state is version 0 and
 //! each executed block seals its height. Between seals the store buffers the
 //! kernel's writes in memory and reads through them; [`DiskStore::seal`]
 //! writes the block's state, history, trie nodes and version row in one
 //! transaction and [`DiskStore::flush`] writes the buffer without sealing
-//! (after `kernel_init`, a finalization or a kernel switch). Trie nodes are
-//! content-addressed and reference-counted: a block writes the nodes on the
-//! paths of the keys it changed, counting each new parent, and pruning a
-//! version releases its root, deleting what no live root reaches.
+//! (after `kernel_init`, a finalization or a kernel switch).
+//!
+//! Everything a block adds besides the flat state lies together, in the
+//! order blocks came: its trie nodes in chunks, each node naming the places
+//! of its children, and its history under its version. What a block leaves
+//! behind it finds by comparing the tries before and after, and lists under
+//! the last version that needs it; pruning reads those lists. No node has a
+//! count, and none is looked up by its hash.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use orange_host::storage::committed;
 use orange_host::{Storage, Writes};
-use orange_trie::{
-    BRANCH_TAG, EMPTY, Hash, NODE_LEN, NodeSource, PathNode, SortedRoot, Trie, node_halves,
-};
+use orange_trie::{EMPTY, Fresh, Hash, NODE_LEN, NodeSource, SortedRoot, Stored, Trie};
 use redb::{
-    Database, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable,
-    ReadableTableMetadata, Table, TableDefinition,
+    Database, ReadOnlyTable, ReadTransaction, ReadableDatabase, ReadableTable, Table,
+    TableDefinition, TableHandle, WriteTransaction,
 };
+
+use crate::chunks::{self, CHUNKS, CLAIMED, DEAD, FIRST_CHUNK, Layout, Loader, STALE, Writer};
+use crate::past::{self, GONE, MARKS, Marks, PAST, PastRead, Record, Runs, Then};
 
 /// The file under the data directory that holds the chain store.
 pub const CHAIN_FILE: &str = "chain.redb";
@@ -51,8 +58,9 @@ pub struct NotKept(pub Option<(u64, u64)>);
 /// Where a new store file is laid out before it is renamed to [`CHAIN_FILE`].
 pub const CREATING_FILE: &str = "chain.redb.new";
 
-/// The store layout this release writes; a file of another format is refused.
-pub const FORMAT: u32 = 1;
+/// The store layout this release writes; a file of another format is refused
+/// and left as it was. Format 1 kept trie nodes under their hashes.
+pub const FORMAT: u32 = 2;
 
 /// A file whose freed pages outweigh its live ones by this many bytes is
 /// compacted when it is opened.
@@ -63,6 +71,11 @@ pub const COMPACTION_SLACK: u64 = 8 << 20;
 /// pages it wrote once and never reads again included.
 pub const CACHE_BYTES: usize = 64 << 20;
 
+/// The most versions one transaction of a prune forgets: a node that leaves
+/// `--archive`, or shortens its window, has any number to forget, and a
+/// transaction holds what it changes in memory.
+pub const PRUNE_STEP: u64 = 64;
+
 /// The engine, its page cache bounded by [`CACHE_BYTES`].
 fn builder() -> redb::Builder {
     let mut builder = redb::Builder::new();
@@ -71,11 +84,10 @@ fn builder() -> redb::Builder {
 }
 
 const STATE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("state");
-const NODES: TableDefinition<&[u8; 32], &[u8]> = TableDefinition::new("nodes");
-const HISTORY: TableDefinition<(&[u8], u64), &[u8]> = TableDefinition::new("history");
-const WRITTEN: TableDefinition<(u64, &[u8]), ()> = TableDefinition::new("written");
 const VERSIONS: TableDefinition<u64, &[u8]> = TableDefinition::new("versions");
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+
+type StateTable<'txn> = Table<'txn, &'static [u8], &'static [u8]>;
 
 /// Why the store could not do what was asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,10 +108,21 @@ impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StoreError::Db(why) => write!(f, "chain store: {why}"),
-            StoreError::Format(found) => write!(
-                f,
-                "chain store: format {found}, this release reads format {FORMAT}"
-            ),
+            StoreError::Format(found) => {
+                write!(
+                    f,
+                    "chain store: format {found}, this release reads format {FORMAT}; \
+                     the file is left as it was"
+                )?;
+                if *found < FORMAT {
+                    write!(
+                        f,
+                        ": to go on, stop the old host and join from a snapshot into a new \
+                         data directory (--sync-from-peers or --snapshot)"
+                    )?;
+                }
+                Ok(())
+            }
             StoreError::Corrupt(what) => write!(f, "chain store is corrupt: {what}"),
             #[cfg(any(test, feature = "fault-injection"))]
             StoreError::Injected => write!(f, "chain store: injected fault"),
@@ -109,12 +132,9 @@ impl fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
-/// Any `redb` error, as a store error: call sites convert theirs with
-/// `redb::Error::from` first, so this stays one function, not one per type,
-/// and it takes the error by value so that `map_err` takes it as a function.
-#[allow(clippy::needless_pass_by_value)]
-fn db(e: redb::Error) -> StoreError {
-    StoreError::Db(e.to_string())
+/// `r` with the database's error, whichever of its types, as a store error.
+pub(crate) fn ok<T, E: Into<redb::Error>>(r: Result<T, E>) -> Result<T, StoreError> {
+    r.map_err(|e| StoreError::Db(e.into().to_string()))
 }
 
 /// A file system error, as a store error; by value, as `map_err` takes it.
@@ -125,7 +145,7 @@ fn io_error(e: std::io::Error) -> StoreError {
 
 /// A read the store cannot survive failing: a disk that errors under a
 /// kernel call leaves the node nothing to answer with.
-fn read<T>(r: Result<T, redb::StorageError>) -> T {
+pub(crate) fn read<T>(r: Result<T, redb::StorageError>) -> T {
     r.expect("chain store read")
 }
 
@@ -138,6 +158,9 @@ pub enum Fault {
     /// The next transaction is built and then dropped instead of committed,
     /// as a crash in the middle of a block's write leaves the file.
     DropNextCommit,
+    /// The next transaction commits and the store is told it failed, as when
+    /// the disk fails right after the commit reached it.
+    LoseNextCommit,
 }
 
 /// What the store has done, for telemetry (spec 11 §4).
@@ -155,13 +178,14 @@ pub struct StoreStats {
     pub nodes_written: u64,
     /// Versions the store keeps, oldest to latest.
     pub versions: u64,
-    /// Trie nodes the file holds, over every kept root.
+    /// Trie nodes the file holds: those the kept roots reach, and those only
+    /// versions below them reached until a prune drops them.
     pub nodes: u64,
 }
 
-type NodesRead = ReadOnlyTable<&'static [u8; 32], &'static [u8]>;
+type NodesRead = ReadOnlyTable<u64, &'static [u8]>;
 
-/// Where the lazily loaded tries read their nodes: the `nodes` table as of
+/// Where the lazily loaded tries read their nodes: the `chunks` table as of
 /// the last commit, shared by the store and every trie it hands out and
 /// renewed after each commit. Empty while the file is compacted and once
 /// the store is dropped, when a trie that outlived it finds nothing.
@@ -170,11 +194,17 @@ struct Nodes {
     table: RwLock<Option<NodesRead>>,
 }
 
+impl Nodes {
+    fn renew(&self, table: Option<NodesRead>) {
+        *self.table.write().unwrap_or_else(PoisonError::into_inner) = table;
+    }
+}
+
 impl NodeSource for Nodes {
-    fn node(&self, hash: &Hash) -> Option<Vec<u8>> {
+    fn node(&self, _: &Hash, at: u64) -> Option<Stored> {
         let table = self.table.read().unwrap_or_else(PoisonError::into_inner);
-        let row = read(table.as_ref()?.get(hash));
-        row.map(|r| r.value()[4..].to_vec())
+        let row = read(table.as_ref()?.get(chunks::chunk_of(at)))?;
+        chunks::node_in(row.value(), at)
     }
 }
 
@@ -183,7 +213,8 @@ impl NodeSource for Nodes {
 struct Reader {
     txn: ReadTransaction,
     state: ReadOnlyTable<&'static [u8], &'static [u8]>,
-    history: ReadOnlyTable<(&'static [u8], u64), &'static [u8]>,
+    gone: ReadOnlyTable<&'static [u8], &'static [u8]>,
+    past: PastRead,
     versions: ReadOnlyTable<u64, &'static [u8]>,
 }
 
@@ -192,125 +223,72 @@ impl Reader {
     /// same snapshot's node table.
     fn open(database: &Database, nodes: &Nodes) -> Result<Reader, StoreError> {
         let reader = Reader::begin(database)?;
-        let table = reader
-            .txn
-            .open_table(NODES)
-            .map_err(redb::Error::from)
-            .map_err(db)?;
-        *nodes.table.write().unwrap_or_else(PoisonError::into_inner) = Some(table);
+        nodes.renew(Some(ok(reader.txn.open_table(CHUNKS))?));
         Ok(reader)
     }
 
     /// A reader on the database as it is, leaving the node table alone.
     fn begin(database: &Database) -> Result<Reader, StoreError> {
-        let txn = database
-            .begin_read()
-            .map_err(redb::Error::from)
-            .map_err(db)?;
-        let state = txn
-            .open_table(STATE)
-            .map_err(redb::Error::from)
-            .map_err(db)?;
-        let history = txn
-            .open_table(HISTORY)
-            .map_err(redb::Error::from)
-            .map_err(db)?;
-        let versions = txn
-            .open_table(VERSIONS)
-            .map_err(redb::Error::from)
-            .map_err(db)?;
+        let txn = ok(database.begin_read())?;
         Ok(Reader {
+            state: ok(txn.open_table(STATE))?,
+            gone: ok(txn.open_table(GONE))?,
+            past: ok(txn.open_table(PAST))?,
+            versions: ok(txn.open_table(VERSIONS))?,
             txn,
-            state,
-            history,
-            versions,
         })
     }
-}
 
-/// What reads as of a version see: the committed tables of one read
-/// transaction and the writes buffered above them.
-struct View<'a> {
-    reader: &'a Reader,
-    pending: &'a Writes,
-    pending_old: &'a BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-    kept: Option<(u64, u64)>,
-}
-
-impl View<'_> {
-    /// The value `key` held when version `at` was sealed, given `current`.
-    fn value_at(&self, key: &[u8], at: u64, current: Option<Vec<u8>>) -> Option<Vec<u8>> {
-        let later = read(
-            self.reader
-                .history
-                .range::<(&[u8], u64)>((key, at + 1)..=(key, u64::MAX)),
-        )
-        .next();
-        if let Some(row) = later {
-            let (_, old) = read(row);
-            return decode_old(old.value());
+    /// The value of the committed `key` when version `at` was sealed, given
+    /// its state row, if it has one. Writes buffered since the last commit
+    /// change no sealed version, so the answer is the file's alone.
+    fn as_of(&self, key: &[u8], at: u64, row: Option<&[u8]>) -> Option<Vec<u8>> {
+        if let Some(row) = row {
+            return match past::before(&self.past, key, at, Marks::decode(row)) {
+                Then::Same => Some(row[MARKS..].to_vec()),
+                Then::Was(old) => old,
+            };
         }
-        match self.pending_old.get(key) {
-            Some(old) => old.clone(),
-            None => current,
+        let marks = Marks::decode(read(self.gone.get(key))?.value());
+        match past::before(&self.past, key, at, marks) {
+            Then::Same => None,
+            Then::Was(old) => old,
         }
     }
 
-    /// See [`DiskStore::each_entry_at`].
+    /// See [`DiskStore::each_entry_at`]; `kept` are the versions kept.
     fn each_entry_at<E: From<NotKept>>(
         &self,
+        kept: Option<(u64, u64)>,
         version: u64,
         mut f: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
-        if !self
-            .kept
-            .is_some_and(|(oldest, latest)| (oldest..=latest).contains(&version))
-        {
-            return Err(NotKept(self.kept).into());
+        if !kept.is_some_and(|(oldest, latest)| (oldest..=latest).contains(&version)) {
+            return Err(NotKept(kept).into());
         }
-        // The state as it is: the table, overlaid by the pending writes.
-        let table = read(self.reader.state.iter()).map(|row| {
-            let (key, value) = read(row);
-            (key.value().to_vec(), Some(value.value().to_vec()))
-        });
-        let pending = self.pending.iter().map(|(k, v)| (k.clone(), v.clone()));
-        let mut current = merge(table, pending, |a, b| a.0.cmp(&b.0))
-            .filter(|(key, _)| committed(key))
-            .peekable();
-        // The keys written since `version`: their value then is in history.
-        let written = read(self.reader.history.iter()).filter_map(|row| {
-            let (key, _) = read(row);
-            let (key, at) = key.value();
-            (at > version).then(|| key.to_vec())
-        });
-        let mut rewound = merge(written, self.pending_old.keys().cloned(), Ord::cmp).peekable();
+        // Every key the state holds, and every one it held in a kept version
+        // and no longer does; none is among both.
+        let mut state = read(self.state.iter()).map(read).peekable();
+        let mut gone = read(self.gone.iter()).map(read).peekable();
         loop {
-            let next_current = current.peek().map(|(k, _)| k.clone());
-            let next_rewound = rewound.peek().cloned();
-            let from_current = match (&next_current, &next_rewound) {
-                (None, None) => return Ok(()),
-                (Some(c), Some(r)) => c < r,
-                (c, _) => c.is_some(),
+            let from_state = match (state.peek(), gone.peek()) {
+                (Some((s, _)), Some((g, _))) => s.value() < g.value(),
+                (s, _) => s.is_some(),
             };
-            let (key, value) = if from_current {
-                current.next().expect("peeked")
+            let next = if from_state {
+                state.next()
             } else {
-                // Every row of the key goes; the value as of `version`
-                // starts from the current one when the state has it.
-                let r = next_rewound.expect("peeked");
-                while rewound.peek() == Some(&r) {
-                    rewound.next();
-                }
-                let now = if next_current.as_ref() == Some(&r) {
-                    current.next().and_then(|(_, v)| v)
-                } else {
-                    None
-                };
-                let then = self.value_at(&r, version, now);
-                (r, then)
+                gone.next()
             };
-            if let Some(value) = value {
-                f(&key, &value)?;
+            let Some((key, row)) = next else {
+                return Ok(());
+            };
+            let key = key.value();
+            if committed(key) {
+                let row = from_state.then(|| row.value());
+                if let Some(value) = self.as_of(key, version, row) {
+                    f(key, &value)?;
+                }
             }
         }
     }
@@ -321,8 +299,6 @@ impl View<'_> {
 /// on (spec 22 §7.4).
 pub struct Frozen {
     reader: Reader,
-    pending: Writes,
-    pending_old: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     kept: Option<(u64, u64)>,
 }
 
@@ -337,204 +313,106 @@ impl Frozen {
         version: u64,
         f: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
-        View {
-            reader: &self.reader,
-            pending: &self.pending,
-            pending_old: &self.pending_old,
-            kept: self.kept,
-        }
-        .each_entry_at(version, f)
+        self.reader.each_entry_at(self.kept, version, f)
     }
 }
 
-/// The encoding of a history row.
-fn encode_old(old: Option<&[u8]>) -> Vec<u8> {
-    match old {
-        None => vec![0],
-        Some(value) => {
-            let mut out = Vec::with_capacity(value.len() + 1);
-            out.push(1);
-            out.extend_from_slice(value);
-            out
-        }
-    }
-}
-
-fn decode_old(row: &[u8]) -> Option<Vec<u8>> {
-    match row.first() {
-        Some(1) => Some(row[1..].to_vec()),
-        _ => None,
-    }
-}
-
-/// A version row: whether the root is a header root, the root, the writes
-/// of the span and the committed entries at the version.
+/// A version row: whether the root is a header root, the root and its place,
+/// the writes of the span and the committed entries at the version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct VersionRow {
     root: Option<Hash>,
+    at: u64,
     written: u32,
     entries: u64,
 }
 
 impl VersionRow {
-    fn encode(&self) -> [u8; 45] {
-        let mut out = [0u8; 45];
+    fn encode(&self) -> [u8; 53] {
+        let mut out = [0u8; 53];
         if let Some(root) = self.root {
             out[0] = 1;
             out[1..33].copy_from_slice(&root);
         }
         out[33..37].copy_from_slice(&self.written.to_le_bytes());
-        out[37..].copy_from_slice(&self.entries.to_le_bytes());
+        out[37..45].copy_from_slice(&self.entries.to_le_bytes());
+        out[45..].copy_from_slice(&self.at.to_le_bytes());
         out
     }
 
     fn decode(bytes: &[u8]) -> Option<VersionRow> {
-        let bytes: &[u8; 45] = bytes.try_into().ok()?;
+        let bytes: &[u8; 53] = bytes.try_into().ok()?;
         let mut root = EMPTY;
         root.copy_from_slice(&bytes[1..33]);
         Some(VersionRow {
             root: (bytes[0] == 1).then_some(root),
             written: u32::from_le_bytes(bytes[33..37].try_into().expect("4 bytes")),
-            entries: u64::from_le_bytes(bytes[37..].try_into().expect("8 bytes")),
+            entries: u64::from_le_bytes(bytes[37..45].try_into().expect("8 bytes")),
+            at: u64::from_le_bytes(bytes[45..].try_into().expect("8 bytes")),
         })
     }
 }
 
-fn node_row(refs: u32, preimage: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + NODE_LEN);
-    out.extend_from_slice(&refs.to_le_bytes());
-    out.extend_from_slice(preimage);
-    out
+/// The nodes a transaction writes, in the order of their places. Dropped
+/// before the transaction landed, by an error or a panic, it takes the
+/// places back: nothing holds the nodes, so the next try must write them.
+struct Laid {
+    nodes: Vec<Fresh>,
+    /// The first chunk after them.
+    free: u64,
+    landed: bool,
 }
 
-fn node_refs(row: &[u8]) -> u32 {
-    u32::from_le_bytes(row[..4].try_into().expect("4 bytes"))
+impl Laid {
+    /// Lays out what the file does not hold yet of the trie behind a header
+    /// root and of the current one, from the start of `chunk`: the nodes
+    /// nearest the root first, since the next block replaces those first.
+    fn out(header: Option<&Trie>, current: &Trie, chunk: u64) -> Laid {
+        let mut laid = Laid {
+            nodes: Vec::new(),
+            free: chunk,
+            landed: false,
+        };
+        for trie in header.into_iter().chain([current]) {
+            // Claimed, a node the two tries share is listed once.
+            let fresh = trie.fresh();
+            for node in &fresh {
+                node.place(CLAIMED);
+            }
+            laid.nodes.extend(fresh);
+        }
+        laid.nodes.sort_by_key(Fresh::depth);
+        let mut layout = Layout::from(chunk);
+        for node in &laid.nodes {
+            node.place(layout.next(node.is_leaf()));
+        }
+        laid.free = layout.free();
+        laid
+    }
 }
 
-/// Writes the nodes a block created into the `nodes` table, counting the
-/// references of each new parent (spec 22 §3.2). A node is new when its row
-/// does not exist yet; the walk down a key's path stops at the first node
-/// whose row exists and was not written on this walk, since its subtree is
-/// on disk and counted. Every node a block creates lies on the path of a key
-/// the block wrote, so the walks over those keys reach them all.
-#[derive(Default)]
-struct Persist {
-    /// Path nodes written or passed in this transaction.
-    done: HashSet<Hash>,
-    /// References to nodes whose rows are not written yet.
-    deferred: HashMap<Hash, u32>,
+impl Drop for Laid {
+    fn drop(&mut self) {
+        if !self.landed {
+            for node in &self.nodes {
+                node.place(0);
+            }
+        }
+    }
+}
+
+/// What a commit wrote besides the trie nodes.
+struct Written {
+    /// Committed entries in the state, and keys the open span has written.
+    entries: u64,
+    spanned: u64,
     bytes: u64,
-    nodes: u64,
 }
 
-type NodesTable<'txn> = Table<'txn, &'static [u8; 32], &'static [u8]>;
-
-impl Persist {
-    fn path(&mut self, table: &mut NodesTable<'_>, path: &[PathNode]) -> Result<(), StoreError> {
-        for node in path {
-            let Some(preimage) = node.preimage else { break };
-            if self.done.contains(&node.hash) {
-                continue;
-            }
-            if table
-                .get(&node.hash)
-                .map_err(redb::Error::from)
-                .map_err(db)?
-                .is_some()
-            {
-                break;
-            }
-            let refs = self.deferred.remove(&node.hash).unwrap_or(0);
-            table
-                .insert(&node.hash, node_row(refs, &preimage).as_slice())
-                .map_err(redb::Error::from)
-                .map_err(db)?;
-            self.bytes += 32 + 4 + NODE_LEN as u64;
-            self.nodes += 1;
-            if preimage[0] == BRANCH_TAG {
-                let (left, right) = node_halves(&preimage);
-                for child in [left, right] {
-                    if child != EMPTY {
-                        self.bump(table, &child)?;
-                    }
-                }
-            }
-            self.done.insert(node.hash);
-        }
-        Ok(())
-    }
-
-    /// One more parent or root names `hash`.
-    fn bump(&mut self, table: &mut NodesTable<'_>, hash: &Hash) -> Result<(), StoreError> {
-        if *hash == EMPTY {
-            return Ok(());
-        }
-        let row = table
-            .get(hash)
-            .map_err(redb::Error::from)
-            .map_err(db)?
-            .map(|r| r.value().to_vec());
-        match row {
-            Some(row) => {
-                let refs = node_refs(&row) + 1;
-                table
-                    .insert(hash, node_row(refs, &row[4..]).as_slice())
-                    .map_err(redb::Error::from)
-                    .map_err(db)?;
-                self.bytes += 4;
-            }
-            None => *self.deferred.entry(*hash).or_default() += 1,
-        }
-        Ok(())
-    }
-
-    fn finish(self) -> Result<(u64, u64), StoreError> {
-        if !self.deferred.is_empty() {
-            return Err(StoreError::Corrupt(
-                "a trie node was named before it was written",
-            ));
-        }
-        Ok((self.bytes, self.nodes))
-    }
+/// `value` behind `marks`, as a state row.
+fn state_row(marks: Marks, value: &[u8]) -> Vec<u8> {
+    [&marks.encode()[..], value].concat()
 }
-
-/// One root fewer names `hash`: deletes what no live root reaches any more.
-fn release(table: &mut NodesTable<'_>, hash: &Hash) -> Result<u64, StoreError> {
-    let mut freed = 0;
-    let mut stack = vec![*hash];
-    while let Some(hash) = stack.pop() {
-        if hash == EMPTY {
-            continue;
-        }
-        let row = table
-            .get(&hash)
-            .map_err(redb::Error::from)
-            .map_err(db)?
-            .map(|r| r.value().to_vec());
-        let row = row.ok_or(StoreError::Corrupt("a live root names a missing node"))?;
-        let refs = node_refs(&row);
-        if refs > 1 {
-            table
-                .insert(&hash, node_row(refs - 1, &row[4..]).as_slice())
-                .map_err(redb::Error::from)
-                .map_err(db)?;
-            continue;
-        }
-        table.remove(&hash).map_err(redb::Error::from).map_err(db)?;
-        freed += 1;
-        if row[4] == BRANCH_TAG {
-            let (left, right) = node_halves(&row[4..]);
-            stack.push(left);
-            stack.push(right);
-        }
-    }
-    Ok(freed)
-}
-
-/// What [`DiskStore::prepare`] reads: the metadata and the node count, and
-/// nothing whose size grows with the chain, so that an open takes the same
-/// time at any height.
-type Prepared = (BTreeMap<String, Vec<u8>>, u64);
 
 /// The chain store of one node.
 pub struct DiskStore {
@@ -546,13 +424,21 @@ pub struct DiskStore {
     reader: Option<Reader>,
     /// The trie of the state as it is, pending writes included.
     trie: Trie,
-    /// The root the `current` meta row holds: the trie as of the last commit.
-    current: Hash,
+    /// The trie as of the last commit, every node of it placed: what the
+    /// next commit compares with to find what it leaves behind.
+    saved: Trie,
+    /// The next chunk of trie nodes.
+    chunk: u64,
     /// Writes since the last commit, by key.
     pending: Writes,
-    /// What each committed key written since the last seal held before the
-    /// span's first write of it.
-    pending_old: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    /// Committed keys the open span has written to the file already.
+    spanned: u64,
+    /// Whether the last commit may or may not have reached the disk: until
+    /// the store is opened again nothing more is written, since what the
+    /// fields here say may be a commit behind the file.
+    unsure: bool,
+    /// [`PRUNE_STEP`]; the crash tests take smaller ones.
+    prune_step: u64,
     oldest: u64,
     latest: u64,
     /// Whether any version has been sealed: a fresh store has none.
@@ -592,10 +478,7 @@ impl DiskStore {
         if !path.exists() {
             Self::create(dir, &path)?;
         }
-        let database = builder()
-            .create(&path)
-            .map_err(redb::Error::from)
-            .map_err(db)?;
+        let database = ok(builder().create(&path))?;
         Self::over(path, database)
     }
 
@@ -607,10 +490,7 @@ impl DiskStore {
         let creating = dir.join(CREATING_FILE);
         // What an earlier crash left half laid out.
         let _ = std::fs::remove_file(&creating);
-        let mut database = builder()
-            .create(&creating)
-            .map_err(redb::Error::from)
-            .map_err(db)?;
+        let mut database = ok(builder().create(&creating))?;
         Self::prepare(&mut database)?;
         drop(database);
         std::fs::rename(&creating, path).map_err(io_error)?;
@@ -623,15 +503,8 @@ impl DiskStore {
     /// [`DiskStore::open`] does once the file is open, and what the crash
     /// tests do over a database whose writes they cut short.
     fn over(path: PathBuf, mut database: Database) -> Result<DiskStore, StoreError> {
-        let (meta, nodes) = Self::prepare(&mut database)?;
+        let meta = Self::prepare(&mut database)?;
         let db = database;
-        let format = meta
-            .get("format")
-            .and_then(|b| b.as_slice().try_into().ok())
-            .map_or(0, u32::from_le_bytes);
-        if format != FORMAT {
-            return Err(StoreError::Format(format));
-        }
         let number = |name: &str| {
             meta.get(name)
                 .and_then(|b| b.as_slice().try_into().ok())
@@ -647,6 +520,7 @@ impl DiskStore {
         let reader = Some(Reader::open(&db, &node_table)?);
         let trie = Trie::from_root(
             current,
+            number("at").unwrap_or(0),
             usize::try_from(entries).unwrap_or(usize::MAX),
             orange_trie::keccak256,
             node_table.clone(),
@@ -658,10 +532,13 @@ impl DiskStore {
             db,
             nodes: node_table,
             reader,
+            saved: trie.clone(),
             trie,
-            current,
+            chunk: number("chunk").unwrap_or(FIRST_CHUNK),
             pending: Writes::new(),
-            pending_old: BTreeMap::new(),
+            spanned: number("spanned").unwrap_or(0),
+            unsure: false,
+            prune_step: PRUNE_STEP,
             oldest,
             latest,
             sealed,
@@ -672,7 +549,7 @@ impl DiskStore {
             stats: StoreStats {
                 size_bytes,
                 versions: if sealed { latest - oldest + 1 } else { 0 },
-                nodes,
+                nodes: number("held").unwrap_or(0),
                 ..StoreStats::default()
             },
             #[cfg(any(test, feature = "fault-injection"))]
@@ -680,67 +557,61 @@ impl DiskStore {
         })
     }
 
-    /// The first transaction of an open: creates every table, so that reads
-    /// can open them, stamps a new file's format, reads the metadata and
-    /// the per-version write counts, and compacts a file whose freed pages
+    /// The first look at an open file: refuses one of another format before
+    /// anything is written to it, then creates every table in a new one, so
+    /// that reads can open them, and stamps its format; reads the metadata,
+    /// nothing whose size grows with the chain, so that an open takes the
+    /// same time at any height; and compacts a file whose freed pages
     /// outweigh its live bytes by [`COMPACTION_SLACK`] (pruning frees pages
     /// the database reuses; when far more is free than live, the file gives
     /// the space back).
-    fn prepare(database: &mut Database) -> Result<Prepared, StoreError> {
-        let txn = database
-            .begin_write()
-            .map_err(redb::Error::from)
-            .map_err(db)?;
-        txn.open_table(STATE)
-            .map_err(redb::Error::from)
-            .map_err(db)?;
-        txn.open_table(HISTORY)
-            .map_err(redb::Error::from)
-            .map_err(db)?;
-        txn.open_table(WRITTEN)
-            .map_err(redb::Error::from)
-            .map_err(db)?;
-        txn.open_table(VERSIONS)
-            .map_err(redb::Error::from)
-            .map_err(db)?;
-        let meta: BTreeMap<String, Vec<u8>> = {
-            let mut table = txn
-                .open_table(META)
-                .map_err(redb::Error::from)
-                .map_err(db)?;
-            if table
-                .get("format")
-                .map_err(redb::Error::from)
-                .map_err(db)?
-                .is_none()
-            {
-                table
-                    .insert("format", FORMAT.to_le_bytes().as_slice())
-                    .map_err(redb::Error::from)
-                    .map_err(db)?;
-            }
-            table
-                .iter()
-                .map_err(redb::Error::from)
-                .map_err(db)?
-                .map(|r| r.map(|(k, v)| (k.value().to_owned(), v.value().to_vec())))
-                .collect::<Result<_, _>>()
-                .map_err(redb::Error::from)
-                .map_err(db)?
-        };
-        let stats = txn.stats().map_err(redb::Error::from).map_err(db)?;
-        let nodes = txn
-            .open_table(NODES)
-            .map_err(redb::Error::from)
-            .map_err(db)?
-            .len()
-            .map_err(redb::Error::from)
-            .map_err(db)?;
-        txn.commit().map_err(redb::Error::from).map_err(db)?;
-        if stats.fragmented_bytes() > stats.stored_bytes() + COMPACTION_SLACK {
-            database.compact().map_err(redb::Error::from).map_err(db)?;
+    fn prepare(database: &mut Database) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
+        if let Some(format) = Self::format_of(database)?
+            && format != FORMAT
+        {
+            return Err(StoreError::Format(format));
         }
-        Ok((meta, nodes))
+        let txn = ok(database.begin_write())?;
+        ok(txn.open_table(STATE))?;
+        ok(txn.open_table(GONE))?;
+        ok(txn.open_table(PAST))?;
+        ok(txn.open_table(CHUNKS))?;
+        ok(txn.open_table(STALE))?;
+        ok(txn.open_table(DEAD))?;
+        ok(txn.open_table(VERSIONS))?;
+        let mut meta = BTreeMap::new();
+        {
+            let mut table = ok(txn.open_table(META))?;
+            ok(table.insert("format", FORMAT.to_le_bytes().as_slice()))?;
+            for row in ok(table.iter())? {
+                let (name, value) = ok(row)?;
+                meta.insert(name.value().to_owned(), value.value().to_vec());
+            }
+        }
+        let stats = ok(txn.stats())?;
+        ok(txn.commit())?;
+        if stats.fragmented_bytes() > stats.stored_bytes() + COMPACTION_SLACK {
+            ok(database.compact())?;
+        }
+        Ok(meta)
+    }
+
+    /// The format a file is stamped with, 0 for a database that names none;
+    /// `None` for a new file, which holds no table.
+    fn format_of(database: &Database) -> Result<Option<u32>, StoreError> {
+        let txn = ok(database.begin_read())?;
+        let tables: Vec<String> = ok(txn.list_tables())?
+            .map(|table| table.name().to_owned())
+            .collect();
+        if tables.is_empty() {
+            return Ok(None);
+        }
+        if !tables.iter().any(|name| name == META.name()) {
+            return Ok(Some(0));
+        }
+        let stamp = ok(ok(txn.open_table(META))?.get("format"))?;
+        let stamp = stamp.and_then(|b| b.value().try_into().ok());
+        Ok(Some(stamp.map_or(0, u32::from_le_bytes)))
     }
 
     /// Compacts the file now, giving freed pages back to the file system.
@@ -749,14 +620,11 @@ impl DiskStore {
     /// # Errors
     /// When the database refuses.
     pub fn compact(&mut self) -> Result<bool, StoreError> {
+        self.writable()?;
         // Compaction needs the database to itself: no transaction open.
         self.reader = None;
-        *self
-            .nodes
-            .table
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = None;
-        let compacted = self.db.compact().map_err(redb::Error::from).map_err(db);
+        self.nodes.renew(None);
+        let compacted = ok(self.db.compact());
         self.reader = Some(Reader::open(&self.db, &self.nodes)?);
         self.stats.size_bytes = std::fs::metadata(&self.path).map_or(0, |m| m.len());
         compacted
@@ -888,66 +756,66 @@ impl DiskStore {
         let row = VersionRow::decode(row.value())?;
         Some(Trie::from_root(
             row.root?,
+            row.at,
             usize::try_from(row.entries).unwrap_or(usize::MAX),
             orange_trie::keccak256,
             self.nodes.clone(),
         ))
     }
 
-    /// Records the value `key` holds before a write, the first time it is
-    /// written since the last seal. The genesis notes nothing: no version
-    /// before it is ever read, and [`DiskStore::prune`], which drops the
-    /// spans above the oldest version, would never reach its rows.
-    fn note(&mut self, key: &[u8]) {
-        if self.sealed && committed(key) && !self.pending_old.contains_key(key) {
-            // A flush before a restart may have journaled the span's old
-            // value already; the first write's value is the span's.
-            let journaled = read(self.reader().history.get((key, self.latest + 1)))
-                .map(|row| decode_old(row.value()));
-            let old = journaled.unwrap_or_else(|| self.current_value(key));
-            self.pending_old.insert(key.to_vec(), old);
-        }
-    }
-
     /// The value as it is, pending writes included, whatever the view.
     fn current_value(&self, key: &[u8]) -> Option<Vec<u8>> {
         match self.pending.get(key) {
             Some(value) => value.clone(),
-            None => read(self.reader().state.get(key)).map(|v| v.value().to_vec()),
-        }
-    }
-
-    /// The value `key` held when version `at` was sealed, given `current`.
-    fn value_at(&self, key: &[u8], at: u64, current: Option<Vec<u8>>) -> Option<Vec<u8>> {
-        self.view().value_at(key, at, current)
-    }
-
-    /// What reads as of a version see: the committed tables and the buffer.
-    fn view(&self) -> View<'_> {
-        View {
-            reader: self.reader(),
-            pending: &self.pending,
-            pending_old: &self.pending_old,
-            kept: self.versions(),
+            None => read(self.reader().state.get(key)).map(|v| v.value()[MARKS..].to_vec()),
         }
     }
 
     /// The store as it is now, frozen: a read transaction of its own over
-    /// what is committed and a copy of what is buffered, that another
-    /// thread walks while this store goes on executing, sealing and
-    /// pruning. The engine keeps the pages it reads alive until it is
-    /// dropped, so a long walk holds the file's freed space that long; a
-    /// compaction waits until it is gone.
+    /// what is committed, that another thread walks while this store goes on
+    /// executing, sealing and pruning. What is buffered belongs to no version
+    /// yet, so it leaves it out. The engine keeps the pages it reads alive
+    /// until it is dropped, so a long walk holds the file's freed space that
+    /// long; a compaction waits until it is gone.
     ///
     /// # Errors
     /// When the database refuses a read transaction.
     pub fn frozen(&self) -> Result<Frozen, StoreError> {
         Ok(Frozen {
             reader: Reader::begin(&self.db)?,
-            pending: self.pending.clone(),
-            pending_old: self.pending_old.clone(),
             kept: self.versions(),
         })
+    }
+
+    /// Refuses to write after a commit whose outcome is not known.
+    fn writable(&self) -> Result<(), StoreError> {
+        if self.unsure {
+            return Err(StoreError::Db(
+                "a commit failed and may have reached the disk; open the store again".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Commits `txn`, synced to disk, and reopens the read side on it.
+    /// Failing at either leaves the outcome open, and the store read-only.
+    fn land(&mut self, txn: WriteTransaction) -> Result<(), StoreError> {
+        #[cfg(any(test, feature = "fault-injection"))]
+        let fault = self.fault.take();
+        #[cfg(any(test, feature = "fault-injection"))]
+        if fault == Some(Fault::DropNextCommit) {
+            drop(txn);
+            return Err(StoreError::Injected);
+        }
+        self.unsure = true;
+        ok(txn.commit())?;
+        #[cfg(any(test, feature = "fault-injection"))]
+        if fault == Some(Fault::LoseNextCommit) {
+            return Err(StoreError::Injected);
+        }
+        self.reader = Some(Reader::open(&self.db, &self.nodes)?);
+        self.unsure = false;
+        Ok(())
     }
 
     /// Seals `version`: writes the pending state, its history as
@@ -958,8 +826,9 @@ impl DiskStore {
     /// one, its root then being the state's.
     ///
     /// # Errors
-    /// When the database refuses or a fault was injected; nothing of the
-    /// block is then on disk, and the buffer is kept for another try.
+    /// When the database refuses or a fault was injected. The buffer is kept
+    /// for another try, which a store whose commit itself failed refuses:
+    /// the block may be on disk then, whole, and only opening it again tells.
     pub fn seal(&mut self, version: u64, committed: Option<&Trie>) -> Result<(), StoreError> {
         self.commit(Some(version), committed)
     }
@@ -972,262 +841,215 @@ impl DiskStore {
         self.commit(None, None)
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn commit(
-        &mut self,
-        version: Option<u64>,
-        header_trie: Option<&Trie>,
-    ) -> Result<(), StoreError> {
-        let txn = self
-            .db
-            .begin_write()
-            .map_err(redb::Error::from)
-            .map_err(db)?;
-        let span = version.unwrap_or(self.latest + 1);
-        let mut bytes = 0u64;
-        let mut entries = self.entries;
-        let committed_root = header_trie.map(Trie::root);
-        let (node_bytes, nodes_written, node_count) = {
-            let mut state = txn
-                .open_table(STATE)
-                .map_err(redb::Error::from)
-                .map_err(db)?;
-            for (key, value) in &self.pending {
-                let was = if let Some(value) = value {
-                    bytes += (key.len() + value.len()) as u64;
-                    state
-                        .insert(key.as_slice(), value.as_slice())
-                        .map_err(redb::Error::from)
-                        .map_err(db)?
-                        .is_some()
-                } else {
-                    bytes += key.len() as u64;
-                    state
-                        .remove(key.as_slice())
-                        .map_err(redb::Error::from)
-                        .map_err(db)?
-                        .is_some()
-                };
-                if committed(key) {
-                    match (was, value.is_some()) {
-                        (false, true) => entries += 1,
-                        (true, false) => entries -= 1,
-                        _ => {}
-                    }
-                }
-            }
-            let mut history = txn
-                .open_table(HISTORY)
-                .map_err(redb::Error::from)
-                .map_err(db)?;
-            let mut written = txn
-                .open_table(WRITTEN)
-                .map_err(redb::Error::from)
-                .map_err(db)?;
-            for (key, old) in &self.pending_old {
-                let row = encode_old(old.as_deref());
-                bytes += (key.len() + row.len() + 16) as u64;
-                history
-                    .insert((key.as_slice(), span), row.as_slice())
-                    .map_err(redb::Error::from)
-                    .map_err(db)?;
-                written
-                    .insert((span, key.as_slice()), ())
-                    .map_err(redb::Error::from)
-                    .map_err(db)?;
-            }
-            let mut nodes = txn
-                .open_table(NODES)
-                .map_err(redb::Error::from)
-                .map_err(db)?;
-            let mut persist = Persist::default();
-            let keys: Vec<&[u8]> = self
-                .pending
-                .keys()
-                .map(Vec::as_slice)
-                .filter(|k| committed(k))
-                .collect();
-            if let Some(trie) = header_trie {
-                for key in &keys {
-                    persist.path(&mut nodes, &trie.path_nodes(key))?;
-                }
-            }
-            for key in &keys {
-                persist.path(&mut nodes, &self.trie.path_nodes(key))?;
-            }
-            // The version's root and the current root each hold a reference;
-            // the previous current root gives its own back.
-            // The genesis's root is the state's own unless the genesis
-            // header carries an earlier one.
-            let version_root = match version {
-                Some(_) if self.sealed => committed_root,
-                Some(_) => committed_root.or(Some(self.trie.root())),
-                None => None,
-            };
-            if let Some(root) = &version_root {
-                persist.bump(&mut nodes, root)?;
-            }
-            persist.bump(&mut nodes, &self.trie.root())?;
-            release(&mut nodes, &self.current)?;
-            let mut versions = txn
-                .open_table(VERSIONS)
-                .map_err(redb::Error::from)
-                .map_err(db)?;
-            let mut meta = txn
-                .open_table(META)
-                .map_err(redb::Error::from)
-                .map_err(db)?;
-            if let Some(v) = version {
-                let span_writes = written
-                    .range::<(u64, &[u8])>((span, &[][..])..(span + 1, &[][..]))
-                    .map_err(redb::Error::from)
-                    .map_err(db)?
-                    .count();
-                let row = VersionRow {
-                    root: version_root,
-                    written: u32::try_from(span_writes).unwrap_or(u32::MAX),
-                    entries,
-                };
-                versions
-                    .insert(v, row.encode().as_slice())
-                    .map_err(redb::Error::from)
-                    .map_err(db)?;
-                meta.insert("latest", v.to_le_bytes().as_slice())
-                    .map_err(redb::Error::from)
-                    .map_err(db)?;
-                if !self.sealed {
-                    meta.insert("oldest", v.to_le_bytes().as_slice())
-                        .map_err(redb::Error::from)
-                        .map_err(db)?;
-                    meta.insert("genesis", version_root.unwrap_or(EMPTY).as_slice())
-                        .map_err(redb::Error::from)
-                        .map_err(db)?;
-                }
-            }
-            meta.insert("current", self.trie.root().as_slice())
-                .map_err(redb::Error::from)
-                .map_err(db)?;
-            meta.insert("entries", entries.to_le_bytes().as_slice())
-                .map_err(redb::Error::from)
-                .map_err(db)?;
-            if let Some(kernel) = &self.kernel {
-                meta.insert("kernel", kernel.as_slice())
-                    .map_err(redb::Error::from)
-                    .map_err(db)?;
-            }
-            let (node_bytes, nodes_written) = persist.finish()?;
-            (
-                node_bytes,
-                nodes_written,
-                nodes.len().map_err(redb::Error::from).map_err(db)?,
-            )
+    fn commit(&mut self, version: Option<u64>, header: Option<&Trie>) -> Result<(), StoreError> {
+        self.writable()?;
+        let mut laid = Laid::out(header, &self.trie, self.chunk);
+        let txn = ok(self.db.begin_write())?;
+        let mut written = self.write_state(&txn, version.unwrap_or(self.latest + 1))?;
+        written.bytes += self.write_nodes(&txn, version, header, &laid)?;
+        let nodes = self.stats.nodes + laid.nodes.len() as u64;
+        // The genesis's root is the state's own unless the genesis header
+        // carries an earlier one.
+        let root = match version {
+            Some(_) if self.sealed => header,
+            Some(_) => header.or(Some(&self.trie)),
+            None => None,
         };
-        #[cfg(any(test, feature = "fault-injection"))]
-        if self.fault.take() == Some(Fault::DropNextCommit) {
-            drop(txn);
-            return Err(StoreError::Injected);
+        {
+            let mut meta = ok(txn.open_table(META))?;
+            if let Some(v) = version {
+                let row = VersionRow {
+                    root: root.map(Trie::root),
+                    at: root.map_or(0, Trie::root_at),
+                    written: u32::try_from(written.spanned).unwrap_or(u32::MAX),
+                    entries: written.entries,
+                };
+                ok(ok(txn.open_table(VERSIONS))?.insert(v, row.encode().as_slice()))?;
+                written.spanned = 0;
+                ok(meta.insert("latest", v.to_le_bytes().as_slice()))?;
+                if !self.sealed {
+                    ok(meta.insert("oldest", v.to_le_bytes().as_slice()))?;
+                    let genesis = root.map_or(EMPTY, Trie::root);
+                    ok(meta.insert("genesis", genesis.as_slice()))?;
+                }
+            }
+            ok(meta.insert("current", self.trie.root().as_slice()))?;
+            for (name, number) in [
+                ("at", self.trie.root_at()),
+                ("entries", written.entries),
+                ("chunk", laid.free),
+                ("held", nodes),
+                ("spanned", written.spanned),
+            ] {
+                ok(meta.insert(name, number.to_le_bytes().as_slice()))?;
+            }
+            if let Some(kernel) = &self.kernel {
+                ok(meta.insert("kernel", kernel.as_slice()))?;
+            }
         }
-        txn.commit().map_err(redb::Error::from).map_err(db)?;
-        self.reader = Some(Reader::open(&self.db, &self.nodes)?);
-        self.current = self.trie.root();
-        self.entries = entries;
+        let genesis = root.map(Trie::root);
+        self.land(txn)?;
+        laid.landed = true;
+        self.saved = self.trie.clone();
+        self.chunk = laid.free;
+        self.entries = written.entries;
+        self.spanned = written.spanned;
         self.pending.clear();
         if let Some(v) = version {
             if !self.sealed {
                 self.oldest = v;
-                self.genesis = committed_root.or(Some(self.trie.root()));
+                self.genesis = genesis;
             }
             self.sealed = true;
             self.latest = v;
-            self.pending_old.clear();
         }
-        bytes += node_bytes;
-        self.stats.write_bytes += bytes;
-        self.stats.last_commit_bytes = bytes;
-        self.stats.commits += 1;
-        self.stats.nodes_written += nodes_written;
-        self.stats.nodes = node_count;
-        self.stats.versions = self.latest - self.oldest + 1;
-        self.stats.size_bytes = std::fs::metadata(&self.path).map_or(0, |m| m.len());
+        self.stats.nodes_written += laid.nodes.len() as u64;
+        self.stats.nodes = nodes;
+        self.committed(written.bytes);
         Ok(())
     }
 
+    /// Counts a commit that wrote `bytes`.
+    fn committed(&mut self, bytes: u64) {
+        self.stats.write_bytes += bytes;
+        self.stats.last_commit_bytes = bytes;
+        self.stats.commits += 1;
+        self.stats.versions = self.latest - self.oldest + 1;
+        self.stats.size_bytes = std::fs::metadata(&self.path).map_or(0, |m| m.len());
+    }
+
+    /// Writes the buffer into the flat state as part of `span`, with the
+    /// history of the keys the span had not written before (spec 22 §3.4).
+    /// The genesis keeps none: no version before it is ever read.
+    fn write_state(&self, txn: &WriteTransaction, span: u64) -> Result<Written, StoreError> {
+        let mut state: StateTable<'_> = ok(txn.open_table(STATE))?;
+        let mut gone = ok(txn.open_table(GONE))?;
+        let mut past = ok(txn.open_table(PAST))?;
+        let mut runs = Runs::next(&past, span)?;
+        let mut entries = self.entries;
+        let mut bytes = 0;
+        for (key, value) in &self.pending {
+            let key = key.as_slice();
+            bytes += key.len() as u64;
+            let mut marks = Marks::default();
+            if committed(key) {
+                let row = ok(state.get(key))?.map(|row| row.value().to_vec());
+                let buried = match &row {
+                    Some(_) => None,
+                    None => ok(gone.get(key))?.map(|marks| Marks::decode(marks.value())),
+                };
+                marks = row
+                    .as_deref()
+                    .map(Marks::decode)
+                    .or(buried)
+                    .unwrap_or_default();
+                if self.sealed {
+                    if !marks.has(span) {
+                        let old = row.as_deref().map(|row| &row[MARKS..]);
+                        runs.add(&mut past, &Record { key, old, marks })?;
+                        marks = marks.with(span);
+                    }
+                    if value.is_none() {
+                        ok(gone.insert(key, marks.encode().as_slice()))?;
+                    } else if buried.is_some() {
+                        ok(gone.remove(key))?;
+                    }
+                }
+                entries += u64::from(value.is_some());
+                entries -= u64::from(row.is_some());
+            }
+            if let Some(value) = value {
+                let row = state_row(marks, value);
+                bytes += row.len() as u64;
+                ok(state.insert(key, row.as_slice()))?;
+            } else {
+                ok(state.remove(key))?;
+            }
+        }
+        runs.close(&mut past)?;
+        Ok(Written {
+            entries,
+            spanned: self.spanned + runs.count,
+            bytes: bytes + runs.bytes,
+        })
+    }
+
+    /// Writes the nodes laid out and lists the ones the commit leaves behind,
+    /// each under the last version that reaches it (spec 22 §3.2); returns
+    /// the bytes written.
+    fn write_nodes(
+        &self,
+        txn: &WriteTransaction,
+        version: Option<u64>,
+        header: Option<&Trie>,
+        laid: &Laid,
+    ) -> Result<u64, StoreError> {
+        let mut table = ok(txn.open_table(CHUNKS))?;
+        let mut writer = Writer::from(self.chunk);
+        for node in &laid.nodes {
+            let stored = node.stored();
+            chunks::check_children(&stored, laid.free)?;
+            writer.put(&mut table, &stored)?;
+        }
+        for trie in header.into_iter().chain([&self.trie]) {
+            chunks::check_placed(&trie.root(), trie.root_at(), laid.free)?;
+        }
+        let (_, mut bytes) = writer.finish(&mut table)?;
+        let mut stale = ok(txn.open_table(STALE))?;
+        let mut left = self.saved.gone_in(&self.trie);
+        let before = version.map_or(self.latest, |v| v.saturating_sub(1));
+        if let Some(header) = header {
+            // What the block's own trie still has goes with the block, not
+            // with the version before.
+            let mut unheld = self.saved.gone_in(header);
+            unheld.sort_unstable();
+            left.retain(|at| unheld.binary_search(at).is_ok());
+            let last = version.unwrap_or(self.latest);
+            bytes += chunks::leave(&mut stale, last, header.gone_in(&self.trie))?;
+        }
+        bytes += chunks::leave(&mut stale, before, left)?;
+        Ok(bytes)
+    }
+
     /// Forgets what reading as a version below `oldest` needs: the history
-    /// rows of the versions up to `oldest`, and the tries of the versions
-    /// below it, whose nodes are deleted where no kept root reaches them
-    /// (see [`orange_host::MemStorage::prune`]).
+    /// of the versions up to `oldest`, and the trie nodes that only versions
+    /// below it reach (see [`orange_host::MemStorage::prune`]). A long way
+    /// is gone in steps of [`PRUNE_STEP`] versions, a transaction each, so a
+    /// crash or an error on the way leaves the store at one of them.
     ///
     /// # Errors
     /// When the database refuses.
     pub fn prune(&mut self, oldest: u64) -> Result<(), StoreError> {
+        self.writable()?;
         let oldest = oldest.min(self.latest);
-        if !self.sealed || oldest <= self.oldest {
-            return Ok(());
+        while self.sealed && self.oldest < oldest {
+            self.forget(oldest.min(self.oldest + self.prune_step))?;
         }
-        let txn = self
-            .db
-            .begin_write()
-            .map_err(redb::Error::from)
-            .map_err(db)?;
-        {
-            let mut history = txn
-                .open_table(HISTORY)
-                .map_err(redb::Error::from)
-                .map_err(db)?;
-            let mut written = txn
-                .open_table(WRITTEN)
-                .map_err(redb::Error::from)
-                .map_err(db)?;
-            let mut keys = Vec::new();
-            for version in self.oldest + 1..=oldest {
-                let rows = written
-                    .extract_from_if::<(u64, &[u8]), _>(
-                        (version, &[][..])..(version + 1, &[][..]),
-                        |_, ()| true,
-                    )
-                    .map_err(redb::Error::from)
-                    .map_err(db)?;
-                for row in rows {
-                    let (key, _) = row.map_err(redb::Error::from).map_err(db)?;
-                    keys.push((key.value().1.to_vec(), version));
-                }
-            }
-            for (key, version) in keys {
-                history
-                    .remove((key.as_slice(), version))
-                    .map_err(redb::Error::from)
-                    .map_err(db)?;
-            }
-            let mut versions = txn
-                .open_table(VERSIONS)
-                .map_err(redb::Error::from)
-                .map_err(db)?;
-            let mut nodes = txn
-                .open_table(NODES)
-                .map_err(redb::Error::from)
-                .map_err(db)?;
+        Ok(())
+    }
+
+    /// One step of [`DiskStore::prune`].
+    fn forget(&mut self, oldest: u64) -> Result<(), StoreError> {
+        let txn = ok(self.db.begin_write())?;
+        let nodes = {
+            let mut past = ok(txn.open_table(PAST))?;
+            past::forget(&mut past, &mut ok(txn.open_table(GONE))?, oldest)?;
+            let mut versions = ok(txn.open_table(VERSIONS))?;
             for version in self.oldest..oldest {
-                let row = versions
-                    .remove(version)
-                    .map_err(redb::Error::from)
-                    .map_err(db)?;
-                let row = row.and_then(|r| VersionRow::decode(r.value()));
-                if let Some(root) = row.and_then(|r| r.root) {
-                    release(&mut nodes, &root)?;
-                }
+                ok(versions.remove(version))?;
             }
-            let mut meta = txn
-                .open_table(META)
-                .map_err(redb::Error::from)
-                .map_err(db)?;
-            meta.insert("oldest", oldest.to_le_bytes().as_slice())
-                .map_err(redb::Error::from)
-                .map_err(db)?;
-            self.stats.nodes = nodes.len().map_err(redb::Error::from).map_err(db)?;
-        }
-        txn.commit().map_err(redb::Error::from).map_err(db)?;
-        self.reader = Some(Reader::open(&self.db, &self.nodes)?);
+            let places = chunks::take(&mut ok(txn.open_table(STALE))?, oldest)?;
+            let mut table = ok(txn.open_table(CHUNKS))?;
+            chunks::drop_nodes(&mut table, &mut ok(txn.open_table(DEAD))?, &places)?;
+            let nodes = self.stats.nodes - places.len() as u64;
+            let mut meta = ok(txn.open_table(META))?;
+            ok(meta.insert("held", nodes.to_le_bytes().as_slice()))?;
+            ok(meta.insert("oldest", oldest.to_le_bytes().as_slice()))?;
+            nodes
+        };
+        self.land(txn)?;
         self.oldest = oldest;
+        self.stats.nodes = nodes;
         self.stats.commits += 1;
         self.stats.versions = self.latest - self.oldest + 1;
         Ok(())
@@ -1251,22 +1073,19 @@ impl DiskStore {
     /// Calls `f` with every committed entry as it was when `version` was
     /// sealed, in key order, without `local/` keys: what a snapshot of that
     /// version holds. The entries stream from the file: the state table and
-    /// the history rows written after `version` are walked side by side,
-    /// so the memory used does not grow with the state (spec 22 §7.1).
+    /// the deleted keys are walked side by side, each value taken from the
+    /// history when a later version wrote the key, so the memory used does
+    /// not grow with the state (spec 22 §7.1).
     ///
     /// # Errors
     /// [`NotKept`] when `version` is not among the versions the store can
     /// read as; the first error `f` returns, which ends the walk.
-    ///
-    /// # Panics
-    /// Never: an entry is taken only from a walk that was just seen to
-    /// hold one.
     pub fn each_entry_at<E: From<NotKept>>(
         &self,
         version: u64,
         f: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
-        self.view().each_entry_at(version, f)
+        self.reader().each_entry_at(self.versions(), version, f)
     }
 
     /// Replaces the state with `entries`, the whole committed state of
@@ -1308,61 +1127,25 @@ impl DiskStore {
         if !self.sealed || self.latest != 0 || !self.pending.is_empty() || version == 0 {
             return Err(StoreError::Corrupt("a snapshot loads over the genesis alone").into());
         }
-        let txn = self
-            .db
-            .begin_write()
-            .map_err(redb::Error::from)
-            .map_err(db)?;
+        self.writable()?;
+        let txn = ok(self.db.begin_write())?;
         let mut kernel = self.kernel;
-        let (count, bytes, nodes_written, node_count) = {
-            let mut state = txn
-                .open_table(STATE)
-                .map_err(redb::Error::from)
-                .map_err(db)?;
-            let mut nodes = txn
-                .open_table(NODES)
-                .map_err(redb::Error::from)
-                .map_err(db)?;
-            let mut versions = txn
-                .open_table(VERSIONS)
-                .map_err(redb::Error::from)
-                .map_err(db)?;
-            // The genesis goes: its rows, its history and its trie, which
-            // its version row and the current root hold.
-            state
-                .retain(|_, _| false)
-                .map_err(redb::Error::from)
-                .map_err(db)?;
-            txn.open_table(HISTORY)
-                .map_err(redb::Error::from)
-                .map_err(db)?
-                .retain(|_, _| false)
-                .map_err(redb::Error::from)
-                .map_err(db)?;
-            txn.open_table(WRITTEN)
-                .map_err(redb::Error::from)
-                .map_err(db)?
-                .retain(|_, ()| false)
-                .map_err(redb::Error::from)
-                .map_err(db)?;
-            let roots: Vec<Hash> = versions
-                .iter()
-                .map_err(redb::Error::from)
-                .map_err(db)?
-                .filter_map(|row| VersionRow::decode(read(row).1.value()).and_then(|r| r.root))
-                .collect();
-            for root in roots.iter().chain([&self.current]) {
-                release(&mut nodes, root)?;
-            }
-            versions
-                .retain(|_, _| false)
-                .map_err(redb::Error::from)
-                .map_err(db)?;
+        // The genesis goes: its state, its history and its trie.
+        ok(ok(txn.open_table(PAST))?.retain(|_, _| false))?;
+        ok(ok(txn.open_table(GONE))?.retain(|_, _| false))?;
+        ok(ok(txn.open_table(STALE))?.retain(|_, _| false))?;
+        ok(ok(txn.open_table(DEAD))?.retain(|_, _| false))?;
+        let (count, bytes, nodes, at, chunk) = {
+            let mut state: StateTable<'_> = ok(txn.open_table(STATE))?;
+            let mut table = ok(txn.open_table(CHUNKS))?;
+            ok(state.retain(|_, _| false))?;
+            ok(table.retain(|_, _| false))?;
+            let mut loader = Loader::from(self.chunk);
             let mut builder = SortedRoot::new(orange_trie::keccak256);
             // The nodes one entry completes, at most one per bit of a path
             // and its leaf, written before the next entry.
             let mut done: Vec<(Hash, [u8; NODE_LEN])> = Vec::new();
-            let mut nodes_written = 0u64;
+            let mut nodes = 0u64;
             let mut bytes = 0u64;
             for entry in entries {
                 let (key, value) = entry?;
@@ -1371,12 +1154,10 @@ impl DiskStore {
                         StoreError::Corrupt("a snapshot holds committed entries only").into(),
                     );
                 }
-                bytes += (key.len() + value.len()) as u64;
                 kernel = writer(&key, &value).or(kernel);
-                state
-                    .insert(key.as_slice(), value.as_slice())
-                    .map_err(redb::Error::from)
-                    .map_err(db)?;
+                let row = state_row(Marks::default(), &value);
+                bytes += (key.len() + row.len()) as u64;
+                ok(state.insert(key.as_slice(), row.as_slice()))?;
                 builder
                     .push(
                         orange_trie::keccak256(&key),
@@ -1386,16 +1167,16 @@ impl DiskStore {
                     .map_err(|_| {
                         StoreError::Corrupt("the snapshot's entries are not in path order")
                     })?;
+                nodes += done.len() as u64;
                 for (hash, preimage) in done.drain(..) {
-                    adopt(&mut nodes, &hash, &preimage)?;
-                    nodes_written += 1;
+                    loader.add(&mut table, hash, preimage)?;
                 }
             }
             let count = builder.len();
             let built = builder.finish(&mut |hash, preimage| done.push((*hash, *preimage)));
-            for (hash, preimage) in done.drain(..) {
-                adopt(&mut nodes, &hash, &preimage)?;
-                nodes_written += 1;
+            nodes += done.len() as u64;
+            for (hash, preimage) in done {
+                loader.add(&mut table, hash, preimage)?;
             }
             if built != *root {
                 return Err(
@@ -1403,115 +1184,61 @@ impl DiskStore {
                 );
             }
             for (key, value) in local {
-                state
-                    .insert(key.as_slice(), value.as_slice())
-                    .map_err(redb::Error::from)
-                    .map_err(db)?;
+                let row = state_row(Marks::default(), value);
+                ok(state.insert(key.as_slice(), row.as_slice()))?;
             }
+            let (at, chunk, node_bytes) = loader.finish(&mut table, root)?;
+            (count, bytes + node_bytes, nodes, at, chunk)
+        };
+        {
             let row = VersionRow {
                 root: None,
+                at: 0,
                 written: 0,
                 entries: count,
             };
-            versions
-                .insert(version, row.encode().as_slice())
-                .map_err(redb::Error::from)
-                .map_err(db)?;
-            let mut meta = txn
-                .open_table(META)
-                .map_err(redb::Error::from)
-                .map_err(db)?;
-            for (name, value) in [
-                ("latest", version.to_le_bytes().as_slice()),
-                ("oldest", version.to_le_bytes().as_slice()),
-                ("current", root.as_slice()),
-                ("entries", count.to_le_bytes().as_slice()),
+            let mut versions = ok(txn.open_table(VERSIONS))?;
+            ok(versions.retain(|_, _| false))?;
+            ok(versions.insert(version, row.encode().as_slice()))?;
+            let mut meta = ok(txn.open_table(META))?;
+            ok(meta.insert("current", root.as_slice()))?;
+            for (name, number) in [
+                ("latest", version),
+                ("oldest", version),
+                ("at", at),
+                ("entries", count),
+                ("chunk", chunk),
+                ("held", nodes),
+                // The writes a span over the genesis flushed went with it.
+                ("spanned", 0),
             ] {
-                meta.insert(name, value)
-                    .map_err(redb::Error::from)
-                    .map_err(db)?;
+                ok(meta.insert(name, number.to_le_bytes().as_slice()))?;
             }
             if let Some(kernel) = &kernel {
-                meta.insert("kernel", kernel.as_slice())
-                    .map_err(redb::Error::from)
-                    .map_err(db)?;
+                ok(meta.insert("kernel", kernel.as_slice()))?;
             }
-            (
-                count,
-                bytes + nodes_written * (32 + 4 + NODE_LEN as u64),
-                nodes_written,
-                nodes.len().map_err(redb::Error::from).map_err(db)?,
-            )
-        };
-        txn.commit().map_err(redb::Error::from).map_err(db)?;
-        self.reader = Some(Reader::open(&self.db, &self.nodes)?);
-        self.current = *root;
+        }
+        self.land(txn)?;
         self.kernel = kernel;
         self.entries = count;
+        self.chunk = chunk;
+        self.spanned = 0;
         self.oldest = version;
         self.latest = version;
-        self.pending_old.clear();
         // Later paths load from the file rather than keep the whole state.
         self.trie = Trie::from_root(
             *root,
+            at,
             usize::try_from(count).unwrap_or(usize::MAX),
             orange_trie::keccak256,
             self.nodes.clone(),
         );
-        self.stats.write_bytes += bytes;
-        self.stats.last_commit_bytes = bytes;
-        self.stats.commits += 1;
-        self.stats.nodes_written += nodes_written;
-        self.stats.nodes = node_count;
-        self.stats.versions = 1;
-        self.stats.size_bytes = std::fs::metadata(&self.path).map_or(0, |m| m.len());
+        self.saved = self.trie.clone();
+        self.stats.nodes_written += nodes;
+        self.stats.nodes = nodes;
+        self.committed(bytes);
         Ok(())
     }
-}
-
-/// The node `hash` with `preimage`, named by one parent or, for the root,
-/// by the current state: one reference more. A loaded trie's nodes are each
-/// named once, and the genesis trie is released before they are written,
-/// so no row is there already, unless an earlier build, which counted a
-/// header root twice, left the genesis header's trie behind: its row then
-/// keeps the references its own parents give it.
-fn adopt(
-    table: &mut NodesTable<'_>,
-    hash: &Hash,
-    preimage: &[u8; NODE_LEN],
-) -> Result<(), StoreError> {
-    let refs = table
-        .get(hash)
-        .map_err(redb::Error::from)
-        .map_err(db)?
-        .map_or(0, |row| node_refs(row.value()));
-    table
-        .insert(hash, node_row(refs + 1, preimage).as_slice())
-        .map_err(redb::Error::from)
-        .map_err(db)?;
-    Ok(())
-}
-
-/// Merges two iterators sorted by `cmp` into one, `b` first on a tie.
-fn merge<T, A: Iterator<Item = T>, B: Iterator<Item = T>>(
-    a: A,
-    b: B,
-    cmp: impl Fn(&T, &T) -> std::cmp::Ordering,
-) -> impl Iterator<Item = T> {
-    let mut a = a.peekable();
-    let mut b = b.peekable();
-    std::iter::from_fn(move || match (a.peek(), b.peek()) {
-        (Some(x), Some(y)) => match cmp(x, y) {
-            std::cmp::Ordering::Less => a.next(),
-            std::cmp::Ordering::Equal => {
-                a.next();
-                b.next()
-            }
-            std::cmp::Ordering::Greater => b.next(),
-        },
-        (Some(_), None) => a.next(),
-        (None, _) => b.next(),
-    })
 }
 
 impl Drop for DiskStore {
@@ -1519,25 +1246,23 @@ impl Drop for DiskStore {
         // A trie that outlives the store must not keep a read transaction
         // on a database that is gone.
         self.reader = None;
-        *self
-            .nodes
-            .table
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = None;
+        self.nodes.renew(None);
     }
 }
 
 impl Storage for DiskStore {
     fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
-        let current = self.current_value(key);
         match self.view {
-            Some(at) if committed(key) => self.value_at(key, at, current),
-            _ => current,
+            Some(at) if committed(key) => {
+                let reader = self.reader();
+                let row = read(reader.state.get(key));
+                reader.as_of(key, at, row.as_ref().map(redb::AccessGuard::value))
+            }
+            _ => self.current_value(key),
         }
     }
 
     fn set(&mut self, key: &[u8], value: &[u8]) {
-        self.note(key);
         self.pending.insert(key.to_vec(), Some(value.to_vec()));
         if committed(key) {
             self.trie.insert(key, value);
@@ -1546,7 +1271,6 @@ impl Storage for DiskStore {
 
     fn delete(&mut self, key: &[u8]) -> bool {
         let existed = self.current_value(key).is_some();
-        self.note(key);
         self.pending.insert(key.to_vec(), None);
         if committed(key) {
             self.trie.remove(key);
@@ -1555,40 +1279,39 @@ impl Storage for DiskStore {
     }
 
     fn scan(&self, prefix: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let reader = self.reader();
+        // As of a version the committed keys are the file's; node-local ones
+        // are as they are, whatever the view.
+        let view = |key: &[u8]| self.view.filter(|_| committed(key));
         let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
-        for row in read(self.reader().state.range::<&[u8]>(prefix..)) {
-            let (key, value) = read(row);
-            if !key.value().starts_with(prefix) {
+        for row in read(reader.state.range::<&[u8]>(prefix..)) {
+            let (key, row) = read(row);
+            let key = key.value();
+            if !key.starts_with(prefix) {
                 break;
             }
-            merged.insert(key.value().to_vec(), Some(value.value().to_vec()));
+            let value = match view(key) {
+                Some(at) => reader.as_of(key, at, Some(row.value())),
+                None => Some(row.value()[MARKS..].to_vec()),
+            };
+            merged.insert(key.to_vec(), value);
         }
         for (key, value) in self.pending.range(prefix.to_vec()..) {
             if !key.starts_with(prefix) {
                 break;
             }
-            merged.insert(key.clone(), value.clone());
+            if view(key).is_none() {
+                merged.insert(key.clone(), value.clone());
+            }
         }
         if let Some(at) = self.view {
-            let mut rewound = BTreeSet::new();
-            for row in read(self.reader().history.range::<(&[u8], u64)>((prefix, 0)..)) {
-                let (key, _) = read(row);
-                let (key, _) = key.value();
+            for row in read(reader.gone.range::<&[u8]>(prefix..)) {
+                let key = read(row).0;
+                let key = key.value();
                 if !key.starts_with(prefix) {
                     break;
                 }
-                rewound.insert(key.to_vec());
-            }
-            for key in self.pending_old.range(prefix.to_vec()..) {
-                if !key.0.starts_with(prefix) {
-                    break;
-                }
-                rewound.insert(key.0.clone());
-            }
-            for key in rewound {
-                let current = merged.get(&key).cloned().flatten();
-                let then = self.value_at(&key, at, current);
-                merged.insert(key, then);
+                merged.insert(key.to_vec(), reader.as_of(key, at, None));
             }
         }
         merged
@@ -1604,26 +1327,30 @@ impl Storage for DiskStore {
 
     /// Buffers the writes and adopts `trie`, which already holds them.
     fn merge_layer(&mut self, writes: Writes, trie: Trie) {
-        for key in writes.keys() {
-            self.note(key);
-        }
         self.pending.extend(writes);
         self.trie = trie;
     }
 }
 
 #[cfg(test)]
+mod crash;
+
+#[cfg(test)]
 mod tests {
+    use std::collections::{HashMap, HashSet};
+
     use orange_host::Overlay;
+    use orange_trie::{BRANCH_TAG, node_halves};
+    use redb::ReadableTableMetadata;
 
     use super::*;
 
-    fn scratch(name: &str) -> PathBuf {
+    pub(super) fn scratch(name: &str) -> PathBuf {
         orange_scratch::Scratch::new("chain-store", name).keep()
     }
 
     /// The root by definition: a fresh trie over the committed entries.
-    fn rebuilt(entries: &[(Vec<u8>, Vec<u8>)]) -> Hash {
+    pub(super) fn rebuilt(entries: &[(Vec<u8>, Vec<u8>)]) -> Hash {
         let mut t = Trie::new();
         for (k, v) in entries {
             if committed(k) {
@@ -1631,6 +1358,125 @@ mod tests {
             }
         }
         t.root()
+    }
+
+    /// Every node the root `hash` kept at `at` reaches, each checked against
+    /// its hash the first time it is seen, which `nodes` remembers.
+    fn reached(
+        s: &DiskStore,
+        nodes: &mut HashMap<u64, (Hash, Stored)>,
+        hash: Hash,
+        at: u64,
+    ) -> HashSet<u64> {
+        let mut seen = HashSet::new();
+        let mut stack = vec![(hash, at)];
+        while let Some((hash, at)) = stack.pop() {
+            if hash == EMPTY {
+                continue;
+            }
+            assert!(seen.insert(at), "a node with two parents in one trie");
+            assert!(chunks::chunk_of(at) < s.chunk);
+            let (found, node) = nodes.entry(at).or_insert_with(|| {
+                let node = s.nodes.node(&hash, at).expect("a reachable node is held");
+                (orange_trie::keccak256(&node.preimage), node)
+            });
+            assert_eq!(*found, hash);
+            if node.preimage[0] == BRANCH_TAG {
+                let (left, right) = node_halves(&node.preimage);
+                stack.extend([(left, node.children.0), (right, node.children.1)]);
+            }
+        }
+        seen
+    }
+
+    /// Holds the file against what spec 22 §3 says of it: every kept root
+    /// whole, every node either in the current trie or listed once under the
+    /// last version that reaches it, no history but that of kept versions,
+    /// and no marks that lead nowhere or that nothing needs.
+    pub(super) fn audit(s: &DiskStore) {
+        let txn = s.db.begin_read().unwrap();
+        let mut held = HashSet::new();
+        let mut in_rows = BTreeMap::new();
+        for row in txn.open_table(CHUNKS).unwrap().iter().unwrap() {
+            let (chunk, row) = row.unwrap();
+            for at in (0..64).map(|slot| chunk.value() << 6 | slot) {
+                if chunks::node_in(row.value(), at).is_some() {
+                    held.insert(at);
+                    *in_rows.entry(chunk.value()).or_insert(0u64) |= 1 << (at & 63);
+                }
+            }
+        }
+        for row in txn.open_table(DEAD).unwrap().iter().unwrap() {
+            let (chunk, row) = row.unwrap();
+            let (dropped, present) = row.value();
+            assert_eq!(in_rows[&chunk.value()], present);
+            assert_eq!(dropped & !present, 0);
+            assert!(dropped.count_ones() * 2 < present.count_ones());
+            held.retain(|at| at >> 6 != chunk.value() || dropped >> (at & 63) & 1 == 0);
+        }
+        assert_eq!(held.len() as u64, s.stats.nodes, "the count of nodes held");
+        let mut listed = BTreeMap::new();
+        for row in txn.open_table(STALE).unwrap().iter().unwrap() {
+            let (last, row) = row.unwrap();
+            assert!(last.value().0 >= s.oldest, "a list a prune left");
+            for at in row.value().chunks_exact(8) {
+                let at = u64::from_le_bytes(at.try_into().unwrap());
+                assert!(held.contains(&at), "a listed node is held");
+                assert!(listed.insert(at, last.value().0).is_none(), "listed twice");
+            }
+        }
+        let mut nodes = HashMap::new();
+        let current = reached(s, &mut nodes, s.saved.root(), s.saved.root_at());
+        assert!(current.iter().all(|at| !listed.contains_key(at)));
+        assert_eq!(current.len() + listed.len(), held.len(), "a node leaked");
+        let mut writes = BTreeMap::new();
+        for row in txn.open_table(VERSIONS).unwrap().iter().unwrap() {
+            let (version, row) = row.unwrap();
+            let (version, row) = (version.value(), VersionRow::decode(row.value()).unwrap());
+            assert!((s.oldest..=s.latest).contains(&version));
+            writes.insert(version, u64::from(row.written));
+            for at in reached(s, &mut nodes, row.root.unwrap_or(EMPTY), row.at) {
+                let last = listed.get(&at).copied().unwrap_or(u64::MAX);
+                assert!(last >= version, "a node of {version} goes with {last}");
+            }
+        }
+        writes.insert(s.latest + 1, s.spanned);
+        writes.remove(&s.oldest);
+        // The history: as many records as each span wrote keys, none older.
+        let mut records = BTreeMap::new();
+        for row in txn.open_table(PAST).unwrap().iter().unwrap() {
+            let (at, run) = row.unwrap();
+            for record in past::records(run.value()) {
+                let new = records.insert((record.key.to_vec(), at.value().0), record.marks);
+                assert!(new.is_none(), "a key twice in one span");
+            }
+        }
+        for (_, version) in records.keys() {
+            *writes.get_mut(version).expect("history of a kept version") -= 1;
+        }
+        assert!(writes.values().all(|left| *left == 0), "{writes:?}");
+        // Marks lead to every record of their key, the last write first.
+        let gone = txn.open_table(GONE).unwrap();
+        for row in gone.iter().unwrap() {
+            let (key, marks) = row.unwrap();
+            assert!(read(s.reader().state.get(key.value())).is_none());
+            assert!(
+                Marks::decode(marks.value()).last() > s.oldest,
+                "marks leaked"
+            );
+        }
+        let marks_of = |key: &[u8]| match read(s.reader().state.get(key)) {
+            Some(row) => Marks::decode(row.value()),
+            None => Marks::decode(gone.get(key).unwrap().expect("marks").value()),
+        };
+        let mut later: Option<(Vec<u8>, Marks)> = None;
+        for ((key, version), marks) in records.into_iter().rev() {
+            let next = later.filter(|(k, _)| *k == key).map(|(_, marks)| marks);
+            let next = next.unwrap_or_else(|| marks_of(&key));
+            assert_eq!((next.has(version), next.last()), (true, version));
+            assert_eq!(marks.with(version), next);
+            later = Some((key, marks));
+        }
     }
 
     /// Executes one "block" the way the node does: the writes in a layer,
@@ -1697,7 +1543,7 @@ mod tests {
         assert_eq!(stats.versions, 1);
         // Nothing is read as before the genesis, so it leaves no history,
         // which no prune would reach.
-        assert_eq!(read(store.reader().history.iter()).count(), 0);
+        assert_eq!(read(store.reader().past.iter()).count(), 0);
         drop(store);
         let again = DiskStore::open(&dir).unwrap();
         assert_eq!(again.head(), 0);
@@ -1871,11 +1717,8 @@ mod tests {
                 fresh.insert(&k, &v);
             }
         }
-        let mut on_paths = BTreeSet::new();
-        for (k, _) in s.scan(&[]) {
-            on_paths.extend(fresh.path_nodes(&k).iter().map(|n| n.hash));
-        }
-        assert_eq!(s.stats().nodes, on_paths.len() as u64);
+        assert_eq!(s.stats().nodes, fresh.fresh().len() as u64);
+        audit(&s);
         drop(s);
         let s = DiskStore::open(&dir).unwrap();
         assert_eq!(s.versions(), Some((4, 4)));
@@ -1949,233 +1792,11 @@ mod tests {
             "chain store: injected fault"
         );
         assert!(StoreError::Db("x".into()).to_string().contains('x'));
-        assert!(StoreError::Format(3).to_string().contains("format 3"));
+        let newer = StoreError::Format(3).to_string();
+        assert!(newer.contains("format 3") && !newer.contains("snapshot"));
+        let older = StoreError::Format(1).to_string();
+        assert!(older.contains("format 1") && older.contains("--sync-from-peers"));
         assert!(StoreError::Corrupt("why").to_string().contains("why"));
-    }
-
-    /// A disk that loses power. What the database writes lands in the page
-    /// cache (`seen`); what it syncs reaches the platter (`durable`). After
-    /// `budget` writes, resizes and syncs the power fails: that call and
-    /// every later one is refused, and nothing more reaches either.
-    #[derive(Debug, Default)]
-    struct Platter {
-        durable: Vec<u8>,
-        seen: Vec<u8>,
-        ops: u64,
-        budget: Option<u64>,
-    }
-
-    /// The backend the crash tests open the store over: a [`Platter`]
-    /// shared with the test, which reads it after the crash.
-    #[derive(Debug, Clone, Default)]
-    struct PowerLoss(Arc<std::sync::Mutex<Platter>>);
-
-    impl PowerLoss {
-        /// A disk whose platter holds `image`, losing power after `budget`
-        /// operations, or never.
-        fn holding(image: Vec<u8>, budget: Option<u64>) -> PowerLoss {
-            PowerLoss(Arc::new(std::sync::Mutex::new(Platter {
-                durable: image.clone(),
-                seen: image,
-                ops: 0,
-                budget,
-            })))
-        }
-
-        fn platter(&self) -> std::sync::MutexGuard<'_, Platter> {
-            self.0.lock().unwrap_or_else(PoisonError::into_inner)
-        }
-
-        /// Counts one operation, or refuses it once the power is gone.
-        fn operate(&self) -> Result<std::sync::MutexGuard<'_, Platter>, std::io::Error> {
-            let mut p = self.platter();
-            if p.budget.is_some_and(|budget| p.ops >= budget) {
-                return Err(std::io::Error::other("power lost"));
-            }
-            p.ops += 1;
-            Ok(p)
-        }
-
-        /// Opens the store over this disk.
-        fn open(&self) -> Result<DiskStore, StoreError> {
-            let database = redb::Builder::new()
-                .create_with_backend(self.clone())
-                .map_err(redb::Error::from)
-                .map_err(db)?;
-            DiskStore::over(PathBuf::from("power-loss"), database)
-        }
-    }
-
-    impl redb::StorageBackend for PowerLoss {
-        fn len(&self) -> Result<u64, std::io::Error> {
-            Ok(self.platter().seen.len() as u64)
-        }
-
-        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), std::io::Error> {
-            let p = self.platter();
-            let start = usize::try_from(offset).expect("an offset in memory");
-            out.copy_from_slice(&p.seen[start..start + out.len()]);
-            Ok(())
-        }
-
-        fn set_len(&self, len: u64) -> Result<(), std::io::Error> {
-            let mut p = self.operate()?;
-            p.seen
-                .resize(usize::try_from(len).expect("a length in memory"), 0);
-            Ok(())
-        }
-
-        fn sync_data(&self) -> Result<(), std::io::Error> {
-            let mut p = self.operate()?;
-            p.durable = p.seen.clone();
-            Ok(())
-        }
-
-        fn write(&self, offset: u64, data: &[u8]) -> Result<(), std::io::Error> {
-            let mut p = self.operate()?;
-            let start = usize::try_from(offset).expect("an offset in memory");
-            p.seen[start..start + data.len()].copy_from_slice(data);
-            Ok(())
-        }
-    }
-
-    /// Everything a store answers from what it committed: the versions it
-    /// keeps, the whole state as it is and as each kept version sealed it,
-    /// the current root and the kernel.
-    type Image = (Option<(u64, u64)>, Vec<Entries>, Hash, Option<Hash>);
-
-    fn image(s: &mut DiskStore) -> Image {
-        let mut states = vec![s.scan(&[])];
-        if let Some((oldest, latest)) = s.versions() {
-            for version in oldest..=latest {
-                s.set_view(Some(version)).unwrap();
-                states.push(s.scan(&[]));
-            }
-            s.set_view(None).unwrap();
-        }
-        (s.versions(), states, s.state_trie().root(), s.kernel())
-    }
-
-    type Step = fn(&mut DiskStore) -> Result<(), StoreError>;
-
-    /// What the crash sweep cuts short: a genesis, blocks that write,
-    /// delete and restore keys, a finalization's flush of a local key, a
-    /// kernel switch's flush of committed keys before the next block, a
-    /// prune that releases tries and a compaction.
-    const WORKLOAD: [Step; 9] = [
-        |s| {
-            s.set(b"acct/a", b"1");
-            s.set(b"acct/b", b"2");
-            s.set(b"local/finalized", b"0");
-            s.set_kernel([1; 32]);
-            s.seal(0, None)
-        },
-        |s| {
-            s.set(b"acct/c", b"3");
-            s.set(b"acct/a", b"4");
-            let header = s.state_trie();
-            s.set(b"block/1", b"h1");
-            s.seal(1, Some(&header))
-        },
-        |s| {
-            s.set(b"local/finalized", b"1");
-            s.flush()
-        },
-        |s| {
-            s.delete(b"acct/b");
-            let header = s.state_trie();
-            s.set(b"block/2", b"h2");
-            s.seal(2, Some(&header))
-        },
-        |s| {
-            // Back to the genesis values: the old nodes, counted again.
-            s.set(b"acct/b", b"2");
-            s.set(b"acct/a", b"1");
-            let header = s.state_trie();
-            s.seal(3, Some(&header))
-        },
-        |s| {
-            s.set(b"meta/switch", b"v2");
-            s.set_kernel([2; 32]);
-            s.flush()
-        },
-        |s| {
-            s.set(b"meta/switch", b"v2 active");
-            s.set(b"acct/d", b"5");
-            let header = s.state_trie();
-            s.seal(4, Some(&header))
-        },
-        |s| s.prune(3),
-        |s| s.compact().map(drop),
-    ];
-
-    /// Runs [`WORKLOAD`] over `disk`, recording the image after the open
-    /// and after every step, until the end or the first error.
-    fn run_workload(disk: &PowerLoss, images: &mut Vec<Image>) -> Result<(), StoreError> {
-        let mut s = disk.open()?;
-        images.push(image(&mut s));
-        for step in WORKLOAD {
-            step(&mut s)?;
-            images.push(image(&mut s));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn a_power_loss_at_any_write_leaves_the_commit_before_or_after_it_whole() {
-        // A new file is created whole by `DiskStore::open` (see the test
-        // below); the sweep starts from one just created.
-        let created = PowerLoss::default();
-        drop(created.open().unwrap());
-        let created = created.platter().durable.clone();
-        let mut whole = Vec::new();
-        let counting = PowerLoss::holding(created.clone(), None);
-        run_workload(&counting, &mut whole).unwrap();
-        let total = counting.platter().ops;
-        assert_eq!(whole.len(), WORKLOAD.len() + 1);
-        assert!(total > 50, "{total}");
-        let mut cut_short = BTreeSet::new();
-        for budget in 0..total {
-            let disk = PowerLoss::holding(created.clone(), Some(budget));
-            let mut images = Vec::new();
-            // The last operations come when the store is dropped, after the
-            // last step: a crash there leaves the last commit.
-            let _ = run_workload(&disk, &mut images);
-            // Every commit before the crash is the one the full run made.
-            let done = images.len();
-            cut_short.insert(done);
-            assert_eq!(images, whole[..done]);
-            let (durable, cached) = {
-                let p = disk.platter();
-                (p.durable.clone(), p.seen.clone())
-            };
-            // What the platter holds after the crash, and what it holds if
-            // the cache had reached it too: either way the store reopens as
-            // the last commit before the crash or the one in flight, whole.
-            for platter in [durable, cached] {
-                let mut s = PowerLoss::holding(platter, None).open().unwrap();
-                let got = image(&mut s);
-                let around = &whole[done.saturating_sub(1)..=done.min(WORKLOAD.len())];
-                assert!(around.contains(&got), "torn at operation {budget}");
-                // Every trie node the current root reaches is on the platter.
-                let root = s.state_trie().root();
-                for (key, value) in s.scan(&[]).iter().filter(|(k, _)| committed(k)) {
-                    let proof = s.state_trie().prove(key);
-                    assert_eq!(
-                        proof.verify(orange_trie::keccak256, &root, key),
-                        Ok(Some(orange_trie::keccak256(value)))
-                    );
-                }
-                // And the node goes on from it.
-                let next = s.versions().map_or(0, |(_, latest)| latest + 1);
-                s.set(b"acct/after", b"crash");
-                let header = s.state_trie();
-                s.seal(next, Some(&header)).unwrap();
-                assert_eq!(s.head(), next);
-            }
-        }
-        // The crashes cut every step short, the open's own commit included.
-        assert_eq!(cut_short, (0..=WORKLOAD.len() + 1).collect());
     }
 
     #[test]
@@ -2281,29 +1902,8 @@ mod tests {
         assert_eq!(s.get(b"acct/genesis"), Some(b"g".to_vec()));
         assert_eq!(s.state_trie().root(), state);
         assert_eq!(s.kernel(), Some([1; 32]));
-        // A row of the snapshot's trie that an earlier build left behind
-        // keeps the count it had and gains the snapshot's reference.
-        let mut trie = Trie::new();
-        for (k, v) in &entries {
-            trie.insert(k, v);
-        }
-        let leaf = *trie.path_nodes(b"acct/2").last().unwrap();
-        let txn = s.db.begin_write().unwrap();
-        txn.open_table(NODES)
-            .unwrap()
-            .insert(&leaf.hash, node_row(1, &leaf.preimage.unwrap()).as_slice())
-            .unwrap();
-        txn.commit().unwrap();
         s.load(7, &root, by_path(&entries), &local, writer).unwrap();
-        let txn = s.db.begin_read().unwrap();
-        let refs = txn
-            .open_table(NODES)
-            .unwrap()
-            .get(&leaf.hash)
-            .unwrap()
-            .map(|row| node_refs(row.value()));
-        assert_eq!(refs, Some(2));
-        drop(txn);
+        audit(&s);
         assert_eq!(s.versions(), Some((7, 7)));
         assert_eq!(s.head(), 7);
         assert_eq!(s.genesis_root(), Some(genesis));
@@ -2316,11 +1916,11 @@ mod tests {
         assert_eq!(s.history_keys(), 0);
         // The file holds the snapshot's trie and nothing of the genesis's:
         // a node per leaf and branch.
-        let mut on_paths = BTreeSet::new();
-        for (k, _) in &entries {
-            on_paths.extend(trie.path_nodes(k).iter().map(|n| n.hash));
+        let mut trie = Trie::new();
+        for (k, v) in &entries {
+            trie.insert(k, v);
         }
-        assert_eq!(s.stats().nodes, on_paths.len() as u64);
+        assert_eq!(s.stats().nodes, trie.fresh().len() as u64);
         assert_eq!(s.stats().versions, 1);
         assert!(s.stats().nodes_written >= s.stats().nodes);
         refused(
@@ -2350,6 +1950,7 @@ mod tests {
         // Pruning the loaded version releases nothing the current state
         // needs: every key still proves.
         o.base_mut().prune(8).unwrap();
+        audit(o.base());
         let current = o.base().state_trie();
         for key in [&b"acct/1"[..], b"acct/2", b"meta/height"] {
             assert!(current.get(key).is_some());
@@ -2449,28 +2050,31 @@ mod tests {
 
     #[test]
     fn rows_that_do_not_decode_and_files_of_another_format_are_refused() {
-        assert!(VersionRow::decode(&[0; 44]).is_none());
+        assert!(VersionRow::decode(&[0; 52]).is_none());
         let row = VersionRow {
             root: Some([5; 32]),
+            at: 77,
             written: 3,
             entries: 9,
         };
         assert_eq!(VersionRow::decode(&row.encode()), Some(row));
-        assert_eq!(decode_old(&[]), None);
-        assert_eq!(decode_old(&[0]), None);
-        assert_eq!(decode_old(&[1, 2]), Some(vec![2]));
-        assert_eq!(encode_old(None), vec![0]);
         let dir = scratch("format");
         drop(DiskStore::open(&dir).unwrap());
-        let db = Database::open(dir.join(CHAIN_FILE)).unwrap();
-        let txn = db.begin_write().unwrap();
-        txn.open_table(META)
-            .unwrap()
-            .insert("format", 9u32.to_le_bytes().as_slice())
-            .unwrap();
-        txn.commit().unwrap();
-        drop(db);
+        let set = |change: fn(&mut Table<'_, &'static str, &'static [u8]>)| {
+            let db = Database::open(dir.join(CHAIN_FILE)).unwrap();
+            let txn = db.begin_write().unwrap();
+            change(&mut txn.open_table(META).unwrap());
+            txn.commit().unwrap();
+        };
+        set(|meta| {
+            drop(
+                meta.insert("format", 9u32.to_le_bytes().as_slice())
+                    .unwrap(),
+            );
+        });
         assert_eq!(DiskStore::open(&dir).err(), Some(StoreError::Format(9)));
+        set(|meta| drop(meta.remove("format").unwrap()));
+        assert_eq!(DiskStore::open(&dir).err(), Some(StoreError::Format(0)));
         // A file where the directory should be, and a store another process
         // (here: another handle) holds.
         let file = scratch("format-file");
@@ -2481,8 +2085,78 @@ mod tests {
         assert!(matches!(DiskStore::open(&held), Err(StoreError::Db(_))));
     }
 
+    /// The rows of a database, by table: keys and values as bytes.
+    type Tables = BTreeMap<String, Vec<(Vec<u8>, Vec<u8>)>>;
+
+    fn tables(path: &Path) -> Tables {
+        const NAMES: [&str; 2] = ["state", "nodes"];
+        let db = Database::open(path).unwrap();
+        let txn = db.begin_read().unwrap();
+        let mut out = Tables::new();
+        for table in txn.list_tables().unwrap() {
+            out.insert(table.name().to_owned(), Vec::new());
+        }
+        for name in NAMES {
+            let table = TableDefinition::<&[u8], &[u8]>::new(name);
+            for row in txn.open_table(table).unwrap().iter().unwrap() {
+                let (key, value) = row.unwrap();
+                let row = (key.value().to_vec(), value.value().to_vec());
+                out.get_mut(name).unwrap().push(row);
+            }
+        }
+        let meta = txn.open_table(META).unwrap();
+        for row in meta.iter().unwrap() {
+            let (key, value) = row.unwrap();
+            let row = (key.value().as_bytes().to_vec(), value.value().to_vec());
+            out.get_mut("meta").unwrap().push(row);
+        }
+        out
+    }
+
     #[test]
-    fn a_root_whose_node_is_gone_is_corruption() {
+    fn a_file_of_the_first_format_is_refused_and_left_as_it_was() {
+        // Its tables as they were.
+        const NODES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("nodes");
+        const HISTORY: TableDefinition<(&[u8], u64), &[u8]> = TableDefinition::new("history");
+        let dir = scratch("format-1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(CHAIN_FILE);
+        let db = Database::create(&path).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut state = txn.open_table(STATE).unwrap();
+            state.insert(&b"acct/1"[..], &b"one"[..]).unwrap();
+            let mut nodes = txn.open_table(NODES).unwrap();
+            nodes.insert(&[4; 32][..], &[1; 69][..]).unwrap();
+            txn.open_table(HISTORY).unwrap();
+            let mut meta = txn.open_table(META).unwrap();
+            meta.insert("format", 1u32.to_le_bytes().as_slice())
+                .unwrap();
+            meta.insert("latest", 0u64.to_le_bytes().as_slice())
+                .unwrap();
+        }
+        txn.commit().unwrap();
+        drop(db);
+        let before = tables(&path);
+        assert_eq!(before.len(), 4);
+        for _ in 0..2 {
+            assert_eq!(DiskStore::open(&dir).err(), Some(StoreError::Format(1)));
+        }
+        assert_eq!(FORMAT, 2);
+        assert_eq!(tables(&path), before);
+        // A database that is no chain store is not taken for a new one.
+        let other = scratch("format-other");
+        std::fs::create_dir_all(&other).unwrap();
+        let db = Database::create(other.join(CHAIN_FILE)).unwrap();
+        let txn = db.begin_write().unwrap();
+        txn.open_table(STATE).unwrap();
+        txn.commit().unwrap();
+        drop(db);
+        assert_eq!(DiskStore::open(&other).err(), Some(StoreError::Format(0)));
+    }
+
+    #[test]
+    fn a_node_that_is_gone_or_another_is_corruption() {
         let dir = scratch("corrupt");
         let mut s = DiskStore::open(&dir).unwrap();
         s.set(b"a", b"1");
@@ -2490,28 +2164,374 @@ mod tests {
         s.seal(0, None).unwrap();
         s.set(b"a", b"3");
         s.seal(1, None).unwrap();
-        let root = s.trie_at(0).unwrap().root();
         drop(s);
+        // The value hash of one leaf of the genesis's trie, one bit off.
         let db = Database::open(dir.join(CHAIN_FILE)).unwrap();
         let txn = db.begin_write().unwrap();
-        txn.open_table(NODES).unwrap().remove(&root).unwrap();
+        {
+            let mut table = txn.open_table(CHUNKS).unwrap();
+            let mut row = table.get(FIRST_CHUNK).unwrap().unwrap().value().to_vec();
+            *row.last_mut().unwrap() ^= 1;
+            table.insert(FIRST_CHUNK, row.as_slice()).unwrap();
+        }
         txn.commit().unwrap();
         drop(db);
         let mut s = DiskStore::open(&dir).unwrap();
+        let trie = s.trie_at(0).unwrap();
+        let prove = |key: &'static [u8]| {
+            let trie = trie.clone();
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || trie.prove(key)))
+        };
+        let broken = [prove(b"a"), prove(b"b")];
+        assert_eq!(broken.iter().filter(|proof| proof.is_err()).count(), 1);
+        // A listed node whose chunk is gone.
+        let txn = s.db.begin_write().unwrap();
+        txn.open_table(CHUNKS)
+            .unwrap()
+            .retain(|_, _| false)
+            .unwrap();
+        txn.commit().unwrap();
         assert_eq!(
             s.prune(1),
-            Err(StoreError::Corrupt("a live root names a missing node"))
+            Err(StoreError::Corrupt("a stale node is gone already"))
         );
-        // A node named before it is written is the same kind of defect.
-        let txn = s.db.begin_write().unwrap();
-        {
-            let mut table = txn.open_table(NODES).unwrap();
-            let mut persist = Persist::default();
-            persist.bump(&mut table, &[4; 32]).unwrap();
-            assert!(persist.finish().is_err());
-        }
-        txn.abort().unwrap();
+        assert_eq!(s.versions(), Some((0, 1)));
     }
+
+    #[test]
+    fn a_trie_that_names_a_node_without_a_place_is_not_written() {
+        struct Nowhere(Stored);
+        impl NodeSource for Nowhere {
+            fn node(&self, _: &Hash, _: u64) -> Option<Stored> {
+                Some(self.0)
+            }
+        }
+        let unplaced = Err(StoreError::Corrupt(
+            "a trie node was named before it was placed",
+        ));
+        let mut s = DiskStore::open(&scratch("unplaced")).unwrap();
+        for i in 0..8u8 {
+            s.set(&[i], &[i]);
+        }
+        let whole = s.state_trie();
+        // The same root, loaded from a source that says no place for the
+        // children, and one of its paths updated.
+        let mut stored = whole.fresh()[0].stored();
+        stored.children = (0, 0);
+        let source = Arc::new(Nowhere(stored));
+        let hasher = orange_trie::keccak256;
+        let mut lost = Trie::from_root(whole.root(), 0, 8, hasher, source.clone());
+        assert_eq!(s.seal(0, Some(&lost)), unplaced);
+        lost = Trie::from_root(whole.root(), 64, 8, hasher, source);
+        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lost.insert(&[0], b"new");
+        }));
+        assert!(found.is_err(), "the source holds one node");
+        // A child past the chunks written, or in no chunk, is refused too.
+        for children in [(0, 64), (64, 1 << 20)] {
+            stored.children = children;
+            assert_eq!(chunks::check_children(&stored, 2), unplaced);
+        }
+        // Nothing was written, no place is left behind, and it goes on.
+        assert!(s.is_fresh());
+        s.seal(0, Some(&whole)).unwrap();
+        audit(&s);
+        assert_eq!(s.trie_at(0).unwrap().get(&[3]), whole.get(&[3]));
+    }
+
+    #[test]
+    fn a_key_deleted_in_the_span_that_wrote_it_leaves_no_marks() {
+        // The write in one transaction, the deletion in the next: the span's
+        // one record says nothing of the deletion.
+        let mut s = DiskStore::open(&scratch("gone")).unwrap();
+        s.set(b"a", b"0");
+        s.set(b"k", b"0");
+        s.seal(0, None).unwrap();
+        s.set(b"k", b"1");
+        s.flush().unwrap();
+        s.delete(b"k");
+        s.seal(1, None).unwrap();
+        assert_eq!(s.entries_at(0).unwrap().len(), 2);
+        let marks = |s: &DiskStore| read(s.reader().gone.len());
+        assert_eq!(marks(&s), 1);
+        s.set(b"a", b"2");
+        s.seal(2, None).unwrap();
+        s.prune(1).unwrap();
+        assert_eq!(marks(&s), 0);
+        audit(&s);
+        // A key deleted, pruned past, written and deleted again.
+        for (version, value) in [(3, Some(b"3")), (4, None), (5, Some(b"5")), (6, None)] {
+            match value {
+                Some(value) => s.set(b"k", value),
+                None => assert!(s.delete(b"k")),
+            }
+            s.seal(version, None).unwrap();
+        }
+        s.set_view(Some(5)).unwrap();
+        assert_eq!(s.get(b"k"), Some(b"5".to_vec()));
+        s.set_view(Some(4)).unwrap();
+        assert_eq!(s.get(b"k"), None);
+        s.set_view(None).unwrap();
+        s.prune(5).unwrap();
+        assert_eq!(marks(&s), 1);
+        audit(&s);
+        s.prune(6).unwrap();
+        assert_eq!(marks(&s), 0);
+    }
+
+    #[test]
+    fn a_loaded_snapshot_starts_its_span_anew() {
+        let dir = scratch("load-span");
+        let mut s = DiskStore::open(&dir).unwrap();
+        s.set(b"a", b"0");
+        s.seal(0, None).unwrap();
+        for i in 0..5u8 {
+            s.set(&[b'z', i], b"x");
+        }
+        s.flush().unwrap();
+        let entries = vec![(b"q".to_vec(), b"1".to_vec())];
+        s.load(9, &rebuilt(&entries), by_path(&entries), &[], |_, _| None)
+            .unwrap();
+        drop(s);
+        // The writes flushed over the genesis do not count for version 10.
+        let mut s = DiskStore::open(&dir).unwrap();
+        s.set(b"q", b"2");
+        s.seal(10, None).unwrap();
+        assert_eq!(s.history_keys(), 1);
+        audit(&s);
+    }
+
+    #[test]
+    fn a_commit_of_unknown_outcome_ends_the_writing() {
+        let writes: [(&str, Step); 4] = [
+            ("seal", |s| s.seal(3, None)),
+            ("flush", DiskStore::flush),
+            ("prune", |s| s.prune(1)),
+            ("load", |s| s.load(9, &EMPTY, Vec::new(), &[], |_, _| None)),
+        ];
+        for (name, write) in writes {
+            let dir = scratch(&format!("unsure-{name}"));
+            let mut s = DiskStore::open(&dir).unwrap();
+            s.set(b"k", b"0");
+            s.seal(0, None).unwrap();
+            if name != "load" {
+                for v in 1..3u8 {
+                    s.set(b"k", &[v]);
+                    s.seal(v.into(), None).unwrap();
+                }
+                s.set(b"k", b"new");
+            }
+            let (versions, state) = (s.versions(), s.entries_at(s.head()));
+            s.inject(Fault::LoseNextCommit);
+            assert_eq!(write(&mut s), Err(StoreError::Injected), "{name}");
+            // It reached the disk, which the store cannot know: a second try
+            // would write over the chunks of the first.
+            let refused = |r: Result<(), StoreError>| {
+                assert!(matches!(&r, Err(StoreError::Db(why)) if why.contains("again")));
+            };
+            refused(write(&mut s));
+            refused(s.flush());
+            refused(s.prune(2));
+            refused(s.compact().map(drop));
+            assert_eq!((s.versions(), s.entries_at(s.head())), (versions, state));
+            drop(s);
+            let mut s = DiskStore::open(&dir).unwrap();
+            audit(&s);
+            assert_ne!(
+                (s.versions(), s.get(b"k")),
+                (versions, Some(vec![2])),
+                "{name} landed"
+            );
+            let next = s.head() + 1;
+            s.set(b"k", b"after");
+            s.seal(next, None).unwrap();
+            audit(&s);
+        }
+    }
+
+    #[test]
+    fn a_long_prune_goes_in_steps() {
+        let mut s = DiskStore::open(&scratch("steps")).unwrap();
+        s.set(b"k", b"0");
+        s.seal(0, None).unwrap();
+        for v in 1..=200u64 {
+            s.set(b"k", &v.to_be_bytes());
+            s.set(&v.to_be_bytes(), b"once");
+            s.seal(v, None).unwrap();
+        }
+        audit(&s);
+        let before = s.stats().commits;
+        s.prune(200).unwrap();
+        assert_eq!(s.stats().commits - before, 200u64.div_ceil(PRUNE_STEP));
+        assert_eq!((s.versions(), s.history_keys()), (Some((200, 200)), 0));
+        audit(&s);
+    }
+
+    #[test]
+    fn a_key_every_block_writes_reads_back_at_every_version() {
+        // Its marks cross three buckets, one of them skipped by a second key;
+        // its value is a page and more, and it is absent now and then.
+        let mut s = DiskStore::open(&scratch("hot")).unwrap();
+        let value =
+            |v: u64| (v % 9 != 4).then(|| [vec![7; 5_000], v.to_be_bytes().to_vec()].concat());
+        s.set(b"hot", &value(0).unwrap());
+        s.set(b"rare", b"0");
+        s.seal(0, None).unwrap();
+        for v in 1..=200u64 {
+            if let Some(value) = value(v) {
+                // Half of the spans in two transactions, the key in both.
+                s.set(b"hot", b"first");
+                if v % 2 == 0 {
+                    s.flush().unwrap();
+                }
+                s.set(b"hot", &value);
+            } else {
+                assert!(s.delete(b"hot"));
+            }
+            if v == 3 || v == 190 {
+                s.set(b"rare", &v.to_be_bytes());
+            }
+            s.seal(v, None).unwrap();
+        }
+        audit(&s);
+        for v in 0..=200u64 {
+            s.set_view(Some(v)).unwrap();
+            assert_eq!(s.get(b"hot"), value(v), "{v}");
+            let rare = match v {
+                0..3 => b"0".to_vec(),
+                3..190 => 3u64.to_be_bytes().to_vec(),
+                _ => 190u64.to_be_bytes().to_vec(),
+            };
+            assert_eq!(s.get(b"rare"), Some(rare), "{v}");
+        }
+    }
+
+    #[test]
+    fn a_frozen_store_reads_on_while_its_versions_are_pruned() {
+        let mut s = DiskStore::open(&scratch("frozen")).unwrap();
+        for i in 0..300u16 {
+            s.set(&i.to_be_bytes(), b"genesis");
+        }
+        s.seal(0, None).unwrap();
+        s.delete(&7u16.to_be_bytes());
+        s.set(b"new", b"1");
+        s.seal(1, None).unwrap();
+        // Buffered writes are no version's, so the frozen store has none.
+        s.set(b"new", b"pending");
+        let (first, second) = (s.entries_at(0).unwrap(), s.entries_at(1).unwrap());
+        let frozen = s.frozen().unwrap();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let reader = std::thread::spawn(move || {
+            let read = |version| {
+                let mut out = Entries::new();
+                let walked = frozen.each_entry_at(version, |k, v| {
+                    // The store writes on between any two entries.
+                    let _ = wait.recv_timeout(std::time::Duration::from_millis(1));
+                    out.push((k.to_vec(), v.to_vec()));
+                    Ok::<(), NotKept>(())
+                });
+                walked.map(|()| out)
+            };
+            (read(0), read(1), read(2))
+        });
+        for v in 2..60u64 {
+            for i in 0..40u16 {
+                s.set(&(i * 7).to_be_bytes(), &v.to_be_bytes());
+            }
+            s.seal(v, None).unwrap();
+            s.prune(v).unwrap();
+            // The reader may be done with it by now.
+            let _ = go.send(());
+        }
+        drop(go);
+        let read = reader.join().unwrap();
+        assert_eq!(read, (Ok(first), Ok(second), Err(NotKept(Some((0, 1))))));
+        audit(&s);
+    }
+
+    #[test]
+    fn random_histories_keep_every_version_and_leak_nothing() {
+        orange_fuzz::run("store-histories", 12, |r| {
+            let dir = scratch("random");
+            let keys = *r.pick(&[6, 40, 300]);
+            let window = *r.pick(&[1, 9, 70]);
+            let mut o = Overlay::new(DiskStore::open(&dir).unwrap());
+            o.base_mut().prune_step = 1 + r.below(5);
+            for k in 0..keys / 2 {
+                o.set(format!("k{k}").as_bytes(), b"g");
+            }
+            o.base_mut().seal(0, None).unwrap();
+            let edit = |o: &mut Overlay<DiskStore>, r: &mut orange_fuzz::Rng, most: u64| {
+                for _ in 0..r.below(most + 1) {
+                    let key = format!("k{}", r.below(keys));
+                    if r.chance(1, 3) {
+                        o.delete(key.as_bytes());
+                    } else {
+                        o.set(key.as_bytes(), &[r.byte() % 3]);
+                    }
+                }
+            };
+            let mut kept = BTreeMap::from([(0, (o.scan(b""), Some(o.state_trie().root())))]);
+            for v in 1..=40u64 {
+                if r.chance(1, 6) {
+                    edit(&mut o, r, 5);
+                    o.base_mut().flush().unwrap();
+                }
+                o.push();
+                edit(&mut o, r, 30);
+                let header = o.state_trie();
+                if r.chance(1, 10) {
+                    o.discard();
+                    o.push();
+                }
+                edit(&mut o, r, 6);
+                o.commit();
+                let header = r.chance(4, 5).then_some(header);
+                if r.chance(1, 10) {
+                    o.base_mut().inject(Fault::DropNextCommit);
+                    assert!(o.base_mut().seal(v, header.as_ref()).is_err());
+                }
+                o.base_mut().seal(v, header.as_ref()).unwrap();
+                kept.insert(v, (o.scan(b""), header.map(|h| h.root())));
+                if r.chance(1, 3) {
+                    o.base_mut()
+                        .prune(v.saturating_sub(r.below(window)))
+                        .unwrap();
+                }
+                audit(o.base());
+                assert_eq!(o.state_trie().root(), rebuilt(&o.scan(b"")));
+                if r.chance(1, 8) {
+                    drop(o);
+                    o = Overlay::new(DiskStore::open(&dir).unwrap());
+                }
+                if r.chance(1, 8) || v == 40 {
+                    let (oldest, latest) = o.base().versions().unwrap();
+                    assert_eq!(latest, v);
+                    // Writes no version has yet.
+                    o.set(b"k1", b"pending");
+                    o.delete(b"k2");
+                    for (at, (state, root)) in kept.range(oldest..) {
+                        let trie = o.base().trie_at(*at);
+                        assert_eq!(trie.map(|t| t.root()), *root);
+                        assert_eq!(&o.base().entries_at(*at).unwrap(), state, "{v} {at}");
+                        o.base_mut().set_view(Some(*at)).unwrap();
+                        assert_eq!(&o.base().scan(b""), state);
+                        for k in 0..6 {
+                            let key = format!("k{k}").into_bytes();
+                            let held = state.iter().find(|e| e.0 == key);
+                            assert_eq!(o.base().get(&key), held.map(|e| e.1.clone()));
+                        }
+                        o.base_mut().set_view(None).unwrap();
+                    }
+                }
+            }
+            drop(o);
+            std::fs::remove_dir_all(&dir).unwrap();
+        });
+    }
+
+    /// A write of the store, as the crash tests repeat it.
+    pub(super) type Step = fn(&mut DiskStore) -> Result<(), StoreError>;
 
     #[test]
     #[should_panic(expected = "a trie node its source holds")]

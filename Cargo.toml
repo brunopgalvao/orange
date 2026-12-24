@@ -60,3 +60,11 @@ opt-level = 3
 
 [profile.dev.package.revm-precompile]
 opt-level = 3
+
+# The crash tests of the chain store reopen, hash and compare a whole store
+# after every single disk operation (spec 22 §4).
+[profile.dev.package.redb]
+opt-level = 3
+
+[profile.dev.package.tiny-keccak]
+opt-level = 3

@@ -19,8 +19,10 @@
 
 #![forbid(unsafe_code)]
 
+mod chunks;
 pub mod disk;
 pub mod keychain;
+mod past;
 pub mod snapshot;
 
 #[cfg(any(test, feature = "fault-injection"))]

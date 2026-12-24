@@ -18,6 +18,7 @@ redb = "4.4"
 k256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 
 [dev-dependencies]
+orange-fuzz = { path = "../orange-fuzz" }
 orange-scratch = { path = "../orange-scratch" }
 
 [features]
