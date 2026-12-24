@@ -50,7 +50,7 @@ Roles: **operators** (one per validator) and one **coordinator**, who may also b
    # genesis hash 0x…
    ```
 
-   `assemble` checks every card's signature (it must recover to the validator it names and be made for this chain id), sorts the validators, lists their DKG keys under `staking.keys`, funds each validator's account (1 000 ether by default, `--operator-funding`) unless the template does, writes `bootnodes` (the template's, the cards' `--p2p`, any `--bootnode`) and runs the genesis through the kernel's `kernel_init`. The output does not depend on the order of the cards: anyone with the template and the cards assembles the same file.
+   `assemble` checks every card's signature (it must recover to the validator it names and be made for this chain id), sorts the validators, lists their DKG keys under `staking.keys`, funds each validator's account (1 000 ether by default, `--operator-funding`) unless the template does, gives every validator the stake `--operator-weight <gwei>` names (1 gwei without it; with it, set `staking.minStake` to no more than the same amount in wei, and count the stake into the supply: it comes on top of `alloc`, spec 15 §2), writes `bootnodes` (the template's, the cards' `--p2p`, any `--bootnode`) and runs the genesis through the kernel's `kernel_init`. The output does not depend on the order of the cards: anyone with the template and the cards assembles the same file.
 
 3. **Publish** `genesis.json`, the genesis hash, `kernel.elf` (with its `sha256sum`), the template and every card, in one place every operator reads (a git repository is fine), and add the network to `../networks.json` with kind `testnet`.
 
@@ -61,7 +61,7 @@ Roles: **operators** (one per validator) and one **coordinator**, who may also b
        --key-file validator.key --operator op-a.json --operator op-b.json ...   # every published card
    ```
 
-   It recomputes the genesis hash under the kernel, checks the operator's own validator is in the set with the DKG key its key derives (a wrong DKG key would leave that validator without a share), checks that the cards given are in the set and that the set holds nobody else (so give every published card: without them only the number of validators printed shows one that the coordinator added), and prints the parameters for a human to read: name, chain id, genesis time, slot, epochs, governance, fees, bootnodes. The genesis hash covers every chain parameter, the name included (spec 20 §3.4); it does not cover `bootnodes`, which are only first addresses to dial: a peer of another chain fails the handshake (spec 09 §3).
+   It recomputes the genesis hash under the kernel, checks the operator's own validator is in the set with the DKG key its key derives (a wrong DKG key would leave that validator without a share), checks that the cards given are in the set and that the set holds nobody else (so give every published card: without them only the number of validators printed shows one that the coordinator added), and prints the parameters for a human to read: name, chain id, genesis time, slot, epochs, governance, fees, bootnodes, and each validator's weight. The genesis hash covers every chain parameter, the name included (spec 20 §3.4); it does not cover `bootnodes`, which are only first addresses to dial: a peer of another chain fails the handshake (spec 09 §3).
 
 ## 3. What to provision per host
 

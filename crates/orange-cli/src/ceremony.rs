@@ -6,7 +6,8 @@
 //! orange genesis operator --key-file <key> --name <name> --chain-id <id> [--p2p <ip:port|host:port>] --out <card.json>
 //! orange genesis assemble --template <template.json> --kernel <kernel> --operator <card.json>...
 //!                       [--bootnode <ip:port|host:port>]... [--genesis-time <unix seconds>]
-//!                       [--operator-funding <wei>] --out <genesis.json>   # the coordinator
+//!                       [--operator-funding <wei>] [--operator-weight <gwei>]
+//!                       --out <genesis.json>                              # the coordinator
 //! orange genesis hash --genesis <genesis.json> --kernel <kernel>
 //! orange genesis verify --genesis <genesis.json> --kernel <kernel> --hash <0x genesis hash>
 //!                     [--key-file <key>] [--operator <card.json>]...     # every operator
@@ -41,7 +42,10 @@
 //! `--operator-funding` wei (a thousand ether by default, for its gate
 //! signals and votes at the base fee) unless the template funds it, and
 //! `bootnodes`: the template's, the cards' `p2p` addresses and any
-//! `--bootnode`. Sorting
+//! `--bootnode`. With `--operator-weight` every validator is listed with that
+//! weight, its stake in gwei, which with staking the kernel credits on top of
+//! the allocations (spec 15 §2); without it the ids are listed alone and
+//! weigh 1 each. Sorting
 //! makes the output independent of the order of the cards, so anyone holding
 //! the published cards and template assembles the same file. It runs the
 //! genesis through the kernel's `kernel_init`, so a genesis the kernel
@@ -55,8 +59,9 @@
 //! no share); with `--operator`, every card given verifies and is in the
 //! set with its DKG key, and the set holds no validator beyond the cards'
 //! and the `--key-file`'s, so an operator gives every published card and a
-//! validator that nobody published shows. It prints what the genesis sets, for the operator
-//! to read before trusting it.
+//! validator that nobody published shows. It prints what the genesis sets,
+//! each validator's weight included, for the operator to read before
+//! trusting it.
 //!
 //! `bootnodes` is read by `orange node`, which dials them for peer exchange
 //! beside its `--bootstrap` addresses (spec 09 §5a). It is not part of the
@@ -249,7 +254,8 @@ pub fn read_card(card: &Value, chain_id: u64) -> Result<Operator, String> {
 }
 
 /// The genesis document of `template` with `operators` as its validators:
-/// their ids under `validators` in the order given, their DKG keys under
+/// their ids under `validators` in the order given, each with `weight` when
+/// there is one (spec 15 §2), their DKG keys under
 /// `staking.keys` when the template has `staking`, their accounts funded
 /// with `funding` wei where the template's `alloc` does not name them, and
 /// `bootnodes`, the template's own, their `p2p` addresses and then
@@ -262,6 +268,7 @@ pub fn assemble(
     template: &Value,
     operators: &[Operator],
     funding: &str,
+    weight: Option<u64>,
     extra_bootnodes: &[PeerAddr],
 ) -> Result<Value, String> {
     let mut genesis = template.clone();
@@ -276,8 +283,13 @@ pub fn assemble(
             return Err(format!("validator {} is on two cards", data(&operator.id)));
         }
     }
-    let ids: Vec<Value> = operators.iter().map(|o| json!(data(&o.id))).collect();
-    fields.insert("validators".to_owned(), Value::Array(ids));
+    let validators = operators.iter().map(|o| match weight {
+        // A string: a reader of doubles would round a number past 2^53.
+        Some(weight) => json!({"id": data(&o.id), "weight": weight.to_string()}),
+        None => json!(data(&o.id)),
+    });
+    let validators = validators.collect();
+    fields.insert("validators".to_owned(), Value::Array(validators));
     if let Some(staking) = fields.get_mut("staking").and_then(Value::as_object_mut) {
         if staking.contains_key("keys") {
             return Err("template: names staking.keys; the operators' cards name them".to_owned());
@@ -432,8 +444,16 @@ fn assemble_command(args: &[String]) -> Result<String, String> {
     crate::parse_balance(&json!(funding)).map_err(|_| {
         format!("--operator-funding {funding}: expected an amount in wei, decimal or 0x hex")
     })?;
+    let weight = arg(args, "--operator-weight")
+        .map(|text| {
+            crate::parse_gwei(&json!(text)).filter(|w| *w != 0).ok_or(format!(
+                "--operator-weight {text}: expected a stake in whole gwei, decimal or 0x hex, from 1 to {}",
+                u64::MAX
+            ))
+        })
+        .transpose()?;
     let extra = p2p_argument(args, "--bootnode")?;
-    let genesis = assemble(&template, &operators, &funding, &extra)?;
+    let genesis = assemble(&template, &operators, &funding, weight, &extra)?;
     let text = serde_json::to_string_pretty(&genesis).expect("json") + "\n";
     let hash = genesis_hash(&kernel, &text)?;
     std::fs::write(&out, &text).map_err(|e| format!("{out}: {e}"))?;
@@ -474,6 +494,25 @@ fn summary(text: &str) -> String {
         n(&["fees"]),
         n(&["bootnodes"]),
     )
+}
+
+/// The weights of `set` and their total, for an operator to compare with
+/// what was agreed: one number when they are equal, else each validator's.
+fn weights(set: &ValidatorSet) -> String {
+    let set = &set.validators.0;
+    let total: u128 = set.iter().map(|v| u128::from(v.weight)).sum();
+    let mut out = format!("  weights, stake in gwei: {total} in all");
+    match set.first() {
+        Some(first) if set.iter().all(|v| v.weight == first.weight) => {
+            let _ = write!(out, ", {} each", first.weight);
+        }
+        _ => {
+            for v in set {
+                let _ = write!(out, "\n    {} {}", data(&v.id), v.weight);
+            }
+        }
+    }
+    out
 }
 
 /// Whether the genesis set `set` holds validator `id` and, where the genesis
@@ -578,6 +617,8 @@ fn verify_command(args: &[String]) -> Result<String, String> {
     }
     report.push('\n');
     report.push_str(&summary(&text));
+    report.push('\n');
+    report.push_str(&weights(&set));
     Ok(report)
 }
 

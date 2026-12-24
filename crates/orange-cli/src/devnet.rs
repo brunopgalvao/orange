@@ -403,7 +403,7 @@ fn init(args: &[String]) -> Result<String, String> {
         .enumerate()
         .map(|(i, k)| Operator::of_key(k, &format!("node-{i}"), None))
         .collect();
-    let genesis = crate::ceremony::assemble(&template, &operators, OPERATOR_FUNDING, &[])?;
+    let genesis = crate::ceremony::assemble(&template, &operators, OPERATOR_FUNDING, None, &[])?;
     let genesis_text = serde_json::to_string_pretty(&genesis).expect("json");
     // What the node will read, parsed as a node parses it and run through
     // `kernel_init` once, so that a genesis the kernel refuses fails here
