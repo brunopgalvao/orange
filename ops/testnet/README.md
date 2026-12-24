@@ -164,7 +164,7 @@ orange devnet wait --rpc <all rpcs> --caught-up --no-equivocations
 ./orange-ops --inventory inv rollback                                # previous binary everywhere, then roll
 ```
 
-Each host is restarted and must be healthy and finalized as far as the others were before the next one goes. A restarted validator resumes the view it left from its driver state and never votes twice in it (spec 08 §7). Operators coordinate so that no more than one validator of the network restarts at a time: below a quorum of stake the chain stops finalizing until they return.
+Before each restart the command says how many equivocations that node had counted (`equivocations counted: 0`): the count is the process's own (spec 08 §9), so the restart resets it, and `orange devnet wait --no-equivocations` afterwards only speaks of what came after. Each host is restarted and must be healthy and finalized as far as the others were before the next one goes. A restarted validator resumes the view it left from its driver state and never votes twice in it (spec 08 §7). Operators coordinate so that no more than one validator of the network restarts at a time: below a quorum of stake the chain stops finalizing until they return.
 
 ## 7. Kernel upgrades and governance
 

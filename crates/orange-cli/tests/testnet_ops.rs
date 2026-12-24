@@ -3,6 +3,8 @@
 //! when a step fails, is run again or finds something it did not leave.
 //! `tools/rehearse-testnet.sh` runs the same scripts over real nodes.
 
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -285,4 +287,70 @@ fn a_genesis_without_a_published_hash_is_refused() {
     assert!(!ok && text.contains("ORANGE_GENESIS_HASH"), "{text}");
     hosts.publish(&format!("{HASH}\n"));
     assert!(hosts.configure().0);
+}
+
+/// A node's JSON-RPC address: `metrics` at `/metrics`, block 5 to any call.
+fn node_rpc(metrics: &'static str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            let _ = reader.read_line(&mut request);
+            let (mut length, mut header) = (0, String::new());
+            while reader.read_line(&mut header).is_ok_and(|n| n > 2) {
+                if let Some(n) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+                header.clear();
+            }
+            let _ = reader.take(length).read_to_end(&mut Vec::new());
+            let body = if request.starts_with("GET /metrics") {
+                metrics
+            } else {
+                r#"{"jsonrpc":"2.0","id":1,"result":{"number":"0x5","hash":"0xab"}}"#
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    addr
+}
+
+/// A restart resets the count of equivocations a node has seen, so a
+/// rolling restart says what each host had counted before it goes.
+#[test]
+fn a_rolling_restart_reports_the_equivocations_it_resets() {
+    let none = node_rpc("orange_p2p_peers 3\n");
+    let two = node_rpc(
+        "orange_emitted_counter_total{origin=\"kernel\",name=\"equivocations\"} 7\n\
+         orange_emitted_counter_total{origin=\"driver\",name=\"equivocations\"} 2\n",
+    );
+    let hosts = Hosts::new(
+        "equivocations",
+        &format!(
+            "a rpc local 127.0.0.1:1 {none}\n\
+             b rpc local 127.0.0.1:2 {two}\n\
+             c rpc local 127.0.0.1:3 127.0.0.1:1\n"
+        ),
+    );
+    let (ok, text) = hosts.ops(&["--hosts", "a,b", "rolling-restart"]);
+    let stopped = hosts.ops(&["stop"]);
+    assert!(ok && stopped.0, "{text}");
+    assert!(
+        text.contains("a: restarting, equivocations counted: 0\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("b: restarting, equivocations counted: 2\n"),
+        "{text}"
+    );
+    // A node that does not answer has not counted none.
+    let (ok, text) = hosts.on("c", &["equivocations"]);
+    assert!(!ok && text.contains("does not answer"), "{text}");
 }

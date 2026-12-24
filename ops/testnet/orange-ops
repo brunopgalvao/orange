@@ -14,7 +14,9 @@
 #   configure --network <dir>     genesis.json, kernel.elf and genesis.hash from <dir>,
 #                                 node.env, each host's key from the inventory; check-config
 #   start | stop | restart | status
-#   rolling-restart               one host at a time, each healthy and caught up before the next
+#   rolling-restart               one host at a time, each healthy and caught up before the next;
+#                                 says how many equivocations each had counted, which its
+#                                 restart resets
 #   upgrade-binary --binary <orange>  install-binary everywhere, then a rolling restart
 #   rollback                      the previous binary everywhere, then a rolling restart
 #   health                        orange doctor on every host, and that they agree on a finalized block
@@ -360,9 +362,16 @@ top_finalized() {
 }
 
 rolling_restart() {
-    local i floor
+    local i floor counted
     for i in $(selected); do
-        log "${NAMES[i]}: restarting"
+        # The restart sets the node's count to zero, and what this one saw a
+        # host before it do would go unsaid.
+        if [ "$DRY" = 1 ]; then
+            on "$i" equivocations
+        else
+            counted=$(on "$i" equivocations 2>/dev/null) || counted=unknown
+            log "${NAMES[i]}: restarting, equivocations counted: $counted"
+        fi
         on "$i" restart
         [ "$DRY" = 0 ] || continue
         floor=$(top_finalized "$i")

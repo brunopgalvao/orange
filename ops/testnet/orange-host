@@ -26,6 +26,7 @@
 #   logs [lines]            the node's recent log
 #   backup-keys             a tar of the key directory on stdout
 #   resources               pid, RSS, CPU time, data size, p2p bytes in/out
+#   equivocations           how many the node has counted since it started
 #
 # Layout (every path under ORANGE_ROOT, empty on a real host):
 #   /opt/orange/bin/orange, orange-<hash>   the binaries, `orange` a symlink
@@ -328,6 +329,14 @@ resources() {
     echo "name=$ORANGE_NAME pid=${pid:-0} rss_kib=${rss:-0} cpu=${cpu:-0} data_kib=${data:-0} p2p_in_bytes=${in:-0} p2p_out_bytes=${out:-0}"
 }
 
+# How many equivocations the node has counted since it started (spec 08 §9).
+equivocations() {
+    local metrics
+    metrics=$(curl -sf -m 10 "http://$ORANGE_RPC/metrics") || die "$ORANGE_RPC does not answer"
+    awk '$1 ~ /^orange_emitted_counter_total/ && $1 ~ /origin="driver"/ && $1 ~ /name="equivocations"/ { n += $2 }
+        END { printf "%d\n", n }' <<<"$metrics"
+}
+
 command=${1:-}
 [ -n "$command" ] || die "usage: orange-host <command> (see the header of this script)"
 shift
@@ -409,5 +418,6 @@ case "$command" in
         ;;
     backup-keys) tar -C "$ETC" -cf - keys ;;
     resources) resources ;;
+    equivocations) equivocations ;;
     *) die "unknown command $command" ;;
 esac
