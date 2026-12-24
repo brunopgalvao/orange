@@ -495,9 +495,11 @@ pub mod keys {
     /// `bnum/` + height (big-endian u64) → the block's 32-byte hash, which
     /// `BLOCKHASH` reads without decoding and hashing the header (spec 19 §4).
     pub const BLOCK_NUMBER: &[u8] = b"bnum/";
-    /// `receipt/` + tx hash → Receipt.
+    /// `receipt/` + tx hash → Receipt, in [`pieces`](crate::pieces) when it is
+    /// longer than one value.
     pub const RECEIPT: &[u8] = b"receipt/";
-    /// `txraw/` + tx hash → raw transaction bytes.
+    /// `txraw/` + tx hash → raw transaction bytes, in
+    /// [`pieces`](crate::pieces) when they are longer than one value.
     pub const TX_RAW: &[u8] = b"txraw/";
     /// `code/` + code hash → contract code.
     pub const CODE: &[u8] = b"code/";

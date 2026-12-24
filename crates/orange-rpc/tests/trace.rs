@@ -1020,3 +1020,33 @@ fn frames_as_geth_writes_them() {
     );
     assert_eq!(call_json(&TxTrace::default()), json!({}));
 }
+
+/// A receipt and a transaction longer than one storage value (spec 20 §3.6)
+/// are served and traced like any other.
+#[test]
+fn long_receipts_and_transactions_are_served() {
+    let w = wallet();
+    let mut rpc = debug_rpc(node_funding(&[&w]));
+    // Creation code that logs 70 000 bytes and deploys nothing.
+    let loud = tx(&w, 0, None, 0, 1_000_000, &hex("620111706000a000"));
+    let loud = send(&mut rpc, &loud);
+    let input = vec![0; 100_000];
+    let long = send(&mut rpc, &tx(&w, 1, Some(dead()), 0, 1_100_000, &input));
+    mine(&mut rpc);
+    let receipt = ok(&mut rpc, "eth_getTransactionReceipt", json!([loud]));
+    assert_eq!(receipt["status"], "0x1");
+    let logged = data(&vec![0; 70_000]);
+    assert_eq!(receipt["logs"][0]["data"], logged);
+    let filter = json!([{ "fromBlock": "0x1", "toBlock": "latest" }]);
+    let logs = ok(&mut rpc, "eth_getLogs", filter);
+    assert_eq!(logs[0]["data"], logged);
+    let view = ok(&mut rpc, "eth_getTransactionByHash", json!([long]));
+    assert_eq!(view["input"], data(&input));
+    let traced = ok(
+        &mut rpc,
+        "debug_traceBlockByNumber",
+        json!(["latest", call_tracer(true)]),
+    );
+    assert_eq!(traced[0]["result"]["logs"][0]["data"], logged);
+    assert_eq!(traced[1]["result"]["input"], data(&input));
+}
