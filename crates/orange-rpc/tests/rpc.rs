@@ -107,6 +107,10 @@ fn encodings() {
         ),
         (reason::MESSAGE_DELIVERED, "message already delivered"),
         (reason::INBOX_PAUSED, "inbox paused"),
+        (
+            reason::SENDER_NOT_APPROVED,
+            "sender not approved: this chain accepts transactions from approved accounts only",
+        ),
         (99, "rejected"),
     ];
     for (code, text) in texts {
