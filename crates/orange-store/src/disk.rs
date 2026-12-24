@@ -1283,6 +1283,12 @@ impl DiskStore {
     /// were in order and they hash to `root`; anything else leaves the
     /// store as it was.
     ///
+    /// `writer` is shown every entry and gives the code hash of the kernel
+    /// that wrote the state, from the entry that names it. The store names
+    /// that kernel from the same transaction on, so that a node killed
+    /// right after it opens with the kernel the state is of; it goes on
+    /// naming the one that wrote the genesis when no entry names another.
+    ///
     /// # Errors
     /// [`StoreError::Corrupt`] when the store holds more than the genesis,
     /// an entry is node-local, the entries are out of path order or do not
@@ -1295,6 +1301,7 @@ impl DiskStore {
         root: &Hash,
         entries: impl IntoIterator<Item = Result<(Vec<u8>, Vec<u8>), E>>,
         local: &[(Vec<u8>, Vec<u8>)],
+        writer: impl Fn(&[u8], &[u8]) -> Option<Hash>,
     ) -> Result<(), E> {
         if !self.sealed || self.latest != 0 || !self.pending.is_empty() || version == 0 {
             return Err(StoreError::Corrupt("a snapshot loads over the genesis alone").into());
@@ -1304,6 +1311,7 @@ impl DiskStore {
             .begin_write()
             .map_err(redb::Error::from)
             .map_err(db)?;
+        let mut kernel = self.kernel;
         let (count, bytes, nodes_written, node_count) = {
             let mut state = txn
                 .open_table(STATE)
@@ -1362,6 +1370,7 @@ impl DiskStore {
                     );
                 }
                 bytes += (key.len() + value.len()) as u64;
+                kernel = writer(&key, &value).or(kernel);
                 state
                     .insert(key.as_slice(), value.as_slice())
                     .map_err(redb::Error::from)
@@ -1420,6 +1429,11 @@ impl DiskStore {
                     .map_err(redb::Error::from)
                     .map_err(db)?;
             }
+            if let Some(kernel) = &kernel {
+                meta.insert("kernel", kernel.as_slice())
+                    .map_err(redb::Error::from)
+                    .map_err(db)?;
+            }
             (
                 count,
                 bytes + nodes_written * (32 + 4 + NODE_LEN as u64),
@@ -1430,6 +1444,7 @@ impl DiskStore {
         txn.commit().map_err(redb::Error::from).map_err(db)?;
         self.reader = Some(Reader::open(&self.db, &self.nodes)?);
         self.current = *root;
+        self.kernel = kernel;
         self.entries = count;
         self.oldest = version;
         self.latest = version;
@@ -2205,6 +2220,9 @@ mod tests {
         ];
         let root = rebuilt(&entries);
         let local = vec![(b"local/finalized".to_vec(), b"7".to_vec())];
+        // The kernel that wrote the state is the one an entry names.
+        let writer = |key: &[u8], _: &[u8]| (key == b"acct/2").then_some([2; 32]);
+        s.set_kernel([1; 32]);
         let refused = |r: Result<(), StoreError>, why: &str| {
             assert!(
                 matches!(&r, Err(StoreError::Corrupt(reason)) if reason.contains(why)),
@@ -2212,7 +2230,10 @@ mod tests {
             );
         };
         // Only over the genesis alone.
-        refused(s.load(7, &root, by_path(&entries), &local), "genesis alone");
+        refused(
+            s.load(7, &root, by_path(&entries), &local, writer),
+            "genesis alone",
+        );
         // The genesis header's trie, which a later write leaves behind.
         let header = s.state_trie();
         s.set(b"meta/height", b"0");
@@ -2221,27 +2242,40 @@ mod tests {
         let genesis = s.genesis_root().unwrap();
         assert_eq!(genesis, header.root());
         assert_ne!(genesis, state);
-        refused(s.load(0, &root, by_path(&entries), &local), "genesis alone");
+        refused(
+            s.load(0, &root, by_path(&entries), &local, writer),
+            "genesis alone",
+        );
         // Whatever fails leaves the genesis as it was: a wrong root, a
         // node-local entry, entries out of path order, an entry the stream
         // could not read.
         refused(
-            s.load(7, &[1; 32], by_path(&entries), &local),
+            s.load(7, &[1; 32], by_path(&entries), &local, writer),
             "do not hash",
         );
         refused(
-            s.load(7, &root, vec![Ok((b"local/x".to_vec(), vec![]))], &local),
+            s.load(
+                7,
+                &root,
+                vec![Ok((b"local/x".to_vec(), vec![]))],
+                &local,
+                writer,
+            ),
             "committed entries only",
         );
         let mut reversed = by_path(&entries);
         reversed.reverse();
-        refused(s.load(7, &root, reversed, &local), "path order");
+        refused(s.load(7, &root, reversed, &local, writer), "path order");
         let mut broken = by_path(&entries);
         broken.insert(1, Err(StoreError::Injected));
-        assert_eq!(s.load(7, &root, broken, &local), Err(StoreError::Injected));
+        assert_eq!(
+            s.load(7, &root, broken, &local, writer),
+            Err(StoreError::Injected)
+        );
         assert_eq!(s.versions(), Some((0, 0)));
         assert_eq!(s.get(b"acct/genesis"), Some(b"g".to_vec()));
         assert_eq!(s.state_trie().root(), state);
+        assert_eq!(s.kernel(), Some([1; 32]));
         // A row of the snapshot's trie that an earlier build left behind
         // keeps the count it had and gains the snapshot's reference.
         let mut trie = Trie::new();
@@ -2255,7 +2289,7 @@ mod tests {
             .insert(&leaf.hash, node_row(1, &leaf.preimage.unwrap()).as_slice())
             .unwrap();
         txn.commit().unwrap();
-        s.load(7, &root, by_path(&entries), &local).unwrap();
+        s.load(7, &root, by_path(&entries), &local, writer).unwrap();
         let txn = s.db.begin_read().unwrap();
         let refs = txn
             .open_table(NODES)
@@ -2284,10 +2318,14 @@ mod tests {
         assert_eq!(s.stats().nodes, on_paths.len() as u64);
         assert_eq!(s.stats().versions, 1);
         assert!(s.stats().nodes_written >= s.stats().nodes);
-        refused(s.load(8, &root, by_path(&entries), &local), "genesis alone");
+        refused(
+            s.load(8, &root, by_path(&entries), &local, writer),
+            "genesis alone",
+        );
         // A block on top proves against its own root after a restart.
         drop(s);
         let mut o = Overlay::new(DiskStore::open(&dir).unwrap());
+        assert_eq!(o.base().kernel(), Some([2; 32]));
         assert_eq!(o.base().state_trie().root(), root);
         assert_eq!(o.base().versions(), Some((7, 7)));
         let r8 = block(
@@ -2316,7 +2354,7 @@ mod tests {
         empty.set(b"acct/genesis", b"g");
         empty.seal(0, None).unwrap();
         empty
-            .load::<StoreError>(3, &EMPTY, Vec::new(), &[])
+            .load::<StoreError>(3, &EMPTY, Vec::new(), &[], |_, _| None)
             .unwrap();
         assert_eq!(empty.state_trie().root(), EMPTY);
         assert_eq!(empty.stats().nodes, 0);

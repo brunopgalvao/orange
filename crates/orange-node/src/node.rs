@@ -493,13 +493,9 @@ impl Node {
         snapshot
             .import(store)
             .map_err(|e| NodeError::Store(e.to_string()))?;
-        // The kernel the chain ran at the snapshot: the latest enacted
-        // upgrade's, if any, whose code is in the state just loaded.
-        let status = self.upgrade_status().unwrap_or_default();
-        let enacted = status.enacted.map(|e| e.code_hash);
-        self.take_up(enacted)?;
-        self.exec.state_mut().base_mut().flush()?;
-        Ok(())
+        // The store now names the kernel the chain ran at the snapshot, the
+        // latest enacted upgrade's, if any, whose code is in the state.
+        self.resume()
     }
 
     /// Prunes the driver's tables below what consensus can still need once

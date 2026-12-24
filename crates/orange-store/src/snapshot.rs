@@ -1224,7 +1224,9 @@ impl Snapshot {
     /// of the chain whose genesis the store holds: its state names the
     /// genesis block's hash at `bnum/` ‖ 0, and that must be the hash of the
     /// genesis block the store's own `kernel_init` stored (spec 22 §7.3,
-    /// spec 20 §3.1), whatever its chain id and certificates say.
+    /// spec 20 §3.1), whatever its chain id and certificates say. The store
+    /// names the kernel of the state's latest enacted upgrade, if any, as
+    /// its writer from the same transaction on.
     ///
     /// # Errors
     /// [`SnapshotError::Verify`] for the state of another genesis; what
@@ -1243,8 +1245,18 @@ impl Snapshot {
             &self.header.state_root,
             entries,
             &self.local_keys(),
+            enacted_kernel,
         )
     }
+}
+
+/// The code hash of the kernel that writes the state the entry `key` =
+/// `value` belongs to, when that is the record of the latest enacted
+/// upgrade (spec 13 §6).
+fn enacted_kernel(key: &[u8], value: &[u8]) -> Option<Hash> {
+    (key == orange_upgrade::keys::ENACTED)
+        .then(|| orange_upgrade::EnactedUpgrade::from_bytes(value).ok())?
+        .map(|enacted| enacted.code_hash)
 }
 
 /// The entries of a snapshot, refused unless they name the genesis hash

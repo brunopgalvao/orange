@@ -854,3 +854,67 @@ fn a_threshold_certificate_vouches_for_a_staking_chains_snapshot() {
         "{refused}"
     );
 }
+
+/// A node killed right after a snapshot of an upgraded chain loaded runs
+/// the upgraded kernel when it comes back (spec 22 §7.3): the kernel's name
+/// reaches the store with the state. Before, the store named the genesis
+/// kernel until a later write, and the node came back running that over
+/// the state of another.
+#[test]
+fn a_snapshot_of_an_upgraded_chain_names_its_kernel_as_it_loads() {
+    let dir = scratch("upgraded-source");
+    let validators = keys(1);
+    let genesis = genesis(&validators, support::governed(1, 4), 10);
+    let config = |dir: &Path, now_ms| NodeConfig {
+        key: Some(keys(1)[0].clone()),
+        now_ms,
+        store: StoreConfig::Disk(dir.to_path_buf()),
+        ..NodeConfig::default()
+    };
+    let mut node = Node::open(v1(), &genesis, config(&dir, 1_000)).unwrap();
+    node.start(None).unwrap();
+    let code_hash = keccak256(support::v2());
+    let mut nonce = 0;
+    let mut act = |node: &mut Node, action: &orange_upgrade::Action| {
+        let raw = support::governance().action(nonce, action);
+        assert_eq!(include(node, &raw).status, 1);
+        nonce += 1;
+    };
+    for action in support::stage_actions(support::v2()) {
+        act(&mut node, &action);
+    }
+    let h = node.block_number().unwrap() + 3;
+    let propose = orange_upgrade::Action::Propose {
+        code_hash,
+        activation_height: h,
+        required_gates: 0,
+    };
+    act(&mut node, &propose);
+    let file = dir.join("upgraded.snap");
+    let mut exported = None;
+    support::run_until(&mut node, 30, &mut |n| {
+        exported = n
+            .export_snapshot(None, &file)
+            .ok()
+            .filter(|s| s.header.height > h);
+        exported.is_some()
+    });
+    let snapshot = exported.unwrap();
+    let now = node.now_ms();
+    drop(node);
+    let target = scratch("upgraded-target");
+    drop(Node::open(v1(), &genesis, config(&target, now)).unwrap());
+    // The load alone, as a kill right after it would leave the store.
+    let mut store = orange_store::DiskStore::open(&target).unwrap();
+    snapshot.import(&mut store).unwrap();
+    drop(store);
+    let mut back = Node::open(v1(), &genesis, config(&target, now)).unwrap();
+    assert_eq!(back.block_number().unwrap(), snapshot.header.height);
+    assert_eq!(back.kernel_hash(), code_hash);
+    // And so does a node that imported it and went on.
+    let other = scratch("upgraded-other");
+    let mut fresh = Node::open(v1(), &genesis, config(&other, now)).unwrap();
+    fresh.import_snapshot(&snapshot).unwrap();
+    assert_eq!(fresh.kernel_hash(), code_hash);
+    assert_eq!(fresh.state_root(), snapshot.header.state_root);
+}
