@@ -16,7 +16,7 @@ use orange_rpc::Rpc;
 use orange_rpc::http::{Handshake, Limits, Request, Server, bind, read_request, serve};
 use orange_rpc::methods::data;
 use orange_rpc::subscriptions::{
-    BLOCKS_PER_TURN, LOG_BYTES_PER_TURN, LOG_MATCHES_PER_TURN, PENDING_MS,
+    BLOCKS_PER_TURN, LOG_BYTES_PER_TURN, LOG_MATCHES_PER_TURN, PENDING_MS, READ_RETRY_MS,
 };
 use orange_rpc::ws::{
     self, Assembler, Event, Frame, MAX_MESSAGE, MAX_SUBSCRIPTIONS, MAX_WS_CONNECTIONS, PING_MS,
@@ -1247,6 +1247,134 @@ fn served(alice: &Wallet) -> (Rpc, Server, SocketAddr) {
     let listener = bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     (rpc, Server::start(listener, Limits::default()), addr)
+}
+
+/// A client subscribed to `kind`, with its subscription's id.
+fn subscribed(server: &Server, rpc: &mut Rpc, addr: SocketAddr, kind: &str) -> (Client, Value) {
+    let mut client = Client::connect(addr, "");
+    opened(server, rpc, &mut client);
+    let answer = ask(
+        server,
+        rpc,
+        &mut client,
+        &request(1, "eth_subscribe", &json!([kind])),
+    );
+    assert!(answer["result"].is_string(), "{answer}");
+    (client, answer["result"].clone())
+}
+
+/// Turns the server for `ms` milliseconds.
+fn turn_for(server: &Server, rpc: &mut Rpc, ms: u64) {
+    let end = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < end {
+        server.turn(rpc, Duration::from_millis(1));
+    }
+}
+
+/// Query budgets that answer the head's number and no header, and every
+/// header and no receipt of a [`large_log`] transaction.
+const NO_HEADERS: i64 = 15_000;
+const NO_LARGE_RECEIPTS: i64 = 100_000;
+
+/// A block that cannot be read is tried again, not skipped: once it can be,
+/// every subscription announces it and the blocks after it, each once
+/// (spec 20 §8.7.3).
+#[test]
+fn a_block_that_cannot_be_read_is_announced_once_it_can() {
+    let alice = Wallet::new(1);
+    let (mut rpc, server, addr) = served(&alice);
+    let s = &server;
+    let (mut heads, _) = subscribed(s, &mut rpc, addr, "newHeads");
+    let (mut logs, _) = subscribed(s, &mut rpc, addr, "logs");
+    let (mut pending, _) = subscribed(s, &mut rpc, addr, "newPendingTransactions");
+    let mut sent = Vec::new();
+    for nonce in 0..2 {
+        sent.push(json!(send_raw(&mut rpc, &large_log(&alice, nonce, 20_000))));
+        mine(&mut rpc);
+    }
+    // No header can be read: nothing is announced, nor skipped.
+    let budget = std::mem::replace(&mut rpc.node_mut().query_gas, NO_HEADERS);
+    turn_for(s, &mut rpc, 2 * PENDING_MS);
+    for client in [&mut heads, &mut logs, &mut pending] {
+        assert!(client.frame().is_none());
+    }
+    // The first block's header can be, its logs not: its head comes, and
+    // both blocks' transactions.
+    rpc.node_mut().query_gas = NO_LARGE_RECEIPTS;
+    let result =
+        |rpc: &mut Rpc, client: &mut Client| message(s, rpc, client)["params"]["result"].clone();
+    assert_eq!(result(&mut rpc, &mut heads)["number"], "0x1");
+    assert!(logs.frame().is_none());
+    rpc.node_mut().query_gas = budget;
+    assert_eq!(result(&mut rpc, &mut heads)["number"], "0x2");
+    for block in ["0x1", "0x2"] {
+        assert_eq!(result(&mut rpc, &mut logs)["blockNumber"], block);
+    }
+    for hash in &sent {
+        assert_eq!(result(&mut rpc, &mut pending), *hash);
+    }
+    // Each once, and the sockets go on.
+    mine(&mut rpc);
+    assert_eq!(result(&mut rpc, &mut heads)["number"], "0x3");
+    turn_for(s, &mut rpc, 2 * PENDING_MS);
+    for client in [&mut heads, &mut logs, &mut pending] {
+        assert!(client.frame().is_none() && !client.eof);
+    }
+}
+
+/// A block that still cannot be read after [`READ_RETRY_MS`] closes the
+/// sockets whose subscriptions need it with status 1011, so that their
+/// clients learn they missed something, and no others (spec 20 §8.7.3).
+#[test]
+fn a_block_that_stays_unreadable_closes_the_sockets_that_need_it() {
+    let alice = Wallet::new(1);
+    let (mut rpc, server, addr) = served(&alice);
+    let s = &server;
+    let (mut heads, _) = subscribed(s, &mut rpc, addr, "newHeads");
+    let (mut logs, _) = subscribed(s, &mut rpc, addr, "logs");
+    let (mut pending, _) = subscribed(s, &mut rpc, addr, "newPendingTransactions");
+    let closed = |rpc: &mut Rpc, client: &mut Client| {
+        let (op, payload) = until(s, rpc, || client.frame());
+        assert_eq!(
+            (op, payload),
+            (opcode::CLOSE, 1011u16.to_be_bytes().to_vec())
+        );
+        until(s, rpc, || {
+            client.pump();
+            client.eof.then_some(())
+        });
+    };
+    send_raw(&mut rpc, &large_log(&alice, 0, 20_000));
+    mine(&mut rpc);
+    mine(&mut rpc);
+    // Without the first block's logs, its head and its transaction come,
+    // and the block after it once the `logs` socket is closed.
+    let budget = std::mem::replace(&mut rpc.node_mut().query_gas, NO_LARGE_RECEIPTS);
+    let start = Instant::now();
+    closed(&mut rpc, &mut logs);
+    assert!(start.elapsed() >= Duration::from_millis(READ_RETRY_MS));
+    for number in ["0x1", "0x2"] {
+        let head = message(s, &mut rpc, &mut heads);
+        assert_eq!(head["params"]["result"]["number"], number);
+    }
+    assert!(message(s, &mut rpc, &mut pending)["params"]["result"].is_string());
+    // Without its header, neither of the others can go on.
+    mine(&mut rpc);
+    rpc.node_mut().query_gas = NO_HEADERS;
+    closed(&mut rpc, &mut heads);
+    closed(&mut rpc, &mut pending);
+    // Nor is anything announced without the head's number; a client that
+    // connects again is served from the new head.
+    rpc.node_mut().query_gas = budget;
+    let (mut again, _) = subscribed(s, &mut rpc, addr, "newHeads");
+    let (mut hashes, _) = subscribed(s, &mut rpc, addr, "newPendingTransactions");
+    rpc.node_mut().query_gas = 1_000;
+    turn_for(s, &mut rpc, 2 * PENDING_MS);
+    assert!(again.frame().is_none() && hashes.frame().is_none());
+    rpc.node_mut().query_gas = budget;
+    mine(&mut rpc);
+    let head = message(s, &mut rpc, &mut again);
+    assert_eq!(head["params"]["result"]["number"], "0x4");
 }
 
 /// The blocks a `logs` subscription's filter names are checked as

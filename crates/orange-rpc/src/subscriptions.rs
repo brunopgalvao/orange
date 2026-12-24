@@ -25,6 +25,10 @@ pub const PENDING_MS: u64 = 200;
 /// Most blocks announced in one turn (spec 20 §8.7.3).
 pub const BLOCKS_PER_TURN: u64 = 16;
 
+/// How long a block that cannot be read is tried again before the sockets
+/// whose subscriptions wait for it are closed (spec 20 §8.7.3).
+pub const READ_RETRY_MS: u64 = 1_000;
+
 /// Most log matches made for `logs` subscriptions in one turn, a block's
 /// logs counted once for each subscription that reads them (spec 20
 /// §8.7.3).
@@ -67,6 +71,8 @@ pub(crate) struct Subscriptions {
     /// The logs of the block being announced, kept while a turn's matches
     /// run out before every subscription has read them.
     read: Option<Read>,
+    /// The block `newHeads` or `logs` could not read, while it cannot be.
+    unread: Option<Unread>,
     /// Random per server, so that ids cannot be guessed.
     seed: u64,
     count: u64,
@@ -82,6 +88,31 @@ struct Look {
     seen: BTreeSet<[u8; 32]>,
     at: Instant,
     next: u64,
+    /// The block at `next`, while it cannot be read.
+    unread: Option<Unread>,
+}
+
+/// A block that could not be read, and since when.
+#[derive(Clone, Copy)]
+struct Unread {
+    height: u64,
+    since: Instant,
+}
+
+impl Unread {
+    /// The block at `height` could not be read; `last` is the block that
+    /// could not be read before, if any.
+    fn again(last: Option<Unread>, height: u64) -> Unread {
+        last.filter(|u| u.height == height).unwrap_or(Unread {
+            height,
+            since: Instant::now(),
+        })
+    }
+
+    /// Whether the block has been tried for [`READ_RETRY_MS`].
+    fn given_up(&self) -> bool {
+        self.since.elapsed() >= Duration::from_millis(READ_RETRY_MS)
+    }
 }
 
 /// The logs of the block at `height`, each with its view, as JSON text,
@@ -89,6 +120,15 @@ struct Look {
 struct Read {
     height: u64,
     logs: Vec<(BlockLog, Option<String>)>,
+}
+
+impl Open {
+    /// Ends the subscriptions and closes the socket once what is queued on
+    /// it is written: its client missed a block, and learns it so.
+    fn fail(&mut self) {
+        self.subscriptions.clear();
+        self.socket.send(ws::close_frame(ws::status::INTERNAL));
+    }
 }
 
 /// The pool's transaction hashes.
@@ -114,6 +154,7 @@ impl Subscriptions {
             matches,
             bytes,
             read: None,
+            unread: None,
             seed: RandomState::new().hash_one(1u8),
             count: 0,
             pool: None,
@@ -157,6 +198,7 @@ impl Subscriptions {
                     None | Some(Value::Null) => Filter::parse(Some(&json!({})))?,
                     given => Filter::parse(given)?,
                 };
+                rpc.check_blocks(&filter.blocks)?;
                 Kind::Logs(filter)
             }
             "newPendingTransactions" if params.get(1).and_then(Value::as_bool) == Some(true) => {
@@ -184,6 +226,7 @@ impl Subscriptions {
                 seen: pool_hashes(rpc),
                 at: Instant::now(),
                 next,
+                unread: None,
             });
         }
         self.count += 1;
@@ -198,7 +241,6 @@ impl Subscriptions {
     }
 
     fn unsubscribe(&mut self, id: u64, params: &[Value]) -> Result<Value, RpcError> {
-                rpc.check_blocks(&filter.blocks)?;
         let sub = param_str(params, 0)?;
         let removed = self
             .sockets
@@ -256,6 +298,10 @@ impl Subscriptions {
     /// [`Subscriptions::bytes`] bytes of their notifications, the
     /// subscriptions that have not read the block yet read it next turn.
     /// A socket closed, as one whose queue overflowed is, is skipped.
+    /// Subscriptions whose block cannot be read stay at it, and the turn
+    /// ends there: the next tries it again, until after [`READ_RETRY_MS`]
+    /// their sockets are closed.
+    #[allow(clippy::too_many_lines)]
     fn blocks(&mut self, rpc: &mut Rpc, first: u64) {
         let Ok(head) = rpc.block_number() else { return };
         let last = head.min(first.saturating_add(BLOCKS_PER_TURN - 1));
@@ -271,17 +317,21 @@ impl Subscriptions {
             };
             let heads = subs().any(|s| matches!(s.kind, Kind::Heads));
             let logs = subs().any(|s| matches!(s.kind, Kind::Logs(_)));
-            let head = heads
-                .then(|| rpc.head_json(height).ok().flatten())
-                .flatten()
-                .map(|head| head.to_string());
+            let head = heads.then(|| rpc.head_json(height)).transpose();
+            let no_head = head.is_err();
+            let head = head.ok().flatten().flatten().map(|head| head.to_string());
             if logs && self.read.as_ref().is_none_or(|r| r.height != height) {
-                let logs = rpc.block_logs(height, &|_| true).unwrap_or_default();
-                let logs = logs.into_iter().map(|log| (log, None)).collect();
-                self.read = Some(Read { height, logs });
+                self.read = rpc.block_logs(height, &|_| true).ok().map(|logs| Read {
+                    height,
+                    logs: logs.into_iter().map(|log| (log, None)).collect(),
+                });
             }
+            let no_logs = logs && self.read.is_none();
+            self.unread = (no_head || no_logs).then(|| Unread::again(self.unread, height));
+            let given_up = self.unread.is_some_and(|u| u.given_up());
             let mut cut = false;
             for open in self.sockets.values_mut() {
+                let mut missed = false;
                 let socket = &open.socket;
                 for (id, sub) in open
                     .subscriptions
@@ -289,6 +339,14 @@ impl Subscriptions {
                     .filter(|(_, s)| s.next <= height && socket.is_alive())
                 {
                     match &sub.kind {
+                        Kind::Heads if no_head => {
+                            missed = true;
+                            continue;
+                        }
+                        Kind::Logs(_) if no_logs => {
+                            missed = true;
+                            continue;
+                        }
                         Kind::Heads => {
                             if let Some(head) = &head {
                                 socket.send(notification(id, head));
@@ -316,8 +374,11 @@ impl Subscriptions {
                     }
                     sub.next = height + 1;
                 }
+                if missed && given_up {
+                    open.fail();
+                }
             }
-            if cut {
+            if cut || self.unread.is_some() {
                 return;
             }
             self.read = None;
@@ -330,18 +391,26 @@ impl Subscriptions {
     /// at the last look: a transaction pooled and mined between two looks
     /// is announced all the same. One seen at a look stays seen until the
     /// blocks executed by then are read, so that it is not announced again
-    /// from a block a later look reads.
+    /// from a block a later look reads. A block that cannot be read is
+    /// where the next look starts, until after [`READ_RETRY_MS`] the
+    /// sockets that subscribe are closed.
     fn pending(&mut self, rpc: &mut Rpc) {
         let Some(look) = &self.pool else { return };
         if look.at.elapsed() < Duration::from_millis(PENDING_MS) {
             return;
         }
-        let head = rpc.block_number().unwrap_or_default();
+        let Ok(head) = rpc.block_number() else { return };
         let last = head.min(look.next.saturating_add(BLOCKS_PER_TURN - 1));
         let mut candidates = Vec::new();
-        for height in look.next..=last {
-            let (header, _) = rpc.header_at(height).ok().flatten().unwrap_or_default();
-            candidates.extend(header.tx_hashes.0);
+        let mut next = look.next;
+        let mut unread = None;
+        while next <= last && unread.is_none() {
+            if let Ok(found) = rpc.header_at(next) {
+                candidates.extend(found.unwrap_or_default().0.tx_hashes.0);
+                next += 1;
+            } else {
+                unread = Some(Unread::again(look.unread, next));
+            }
         }
         let now = pool_hashes(rpc);
         candidates.extend(now.iter().copied());
@@ -352,16 +421,21 @@ impl Subscriptions {
                 new.push(json!(data(&hash)));
             }
         }
-        let next = look.next.max(last + 1);
-        for open in self.sockets.values() {
+        let given_up = unread.is_some_and(|u| u.given_up());
+        for open in self.sockets.values_mut() {
             let pending = open
                 .subscriptions
                 .iter()
                 .filter(|(_, s)| matches!(s.kind, Kind::Pending));
+            let mut missed = false;
             for (id, _) in pending {
+                missed = given_up;
                 for hash in &new {
                     open.socket.send(notification(id, &hash.to_string()));
                 }
+            }
+            if missed {
+                open.fail();
             }
         }
         // While blocks remain to be read, what was seen or announced may
@@ -375,6 +449,7 @@ impl Subscriptions {
             seen,
             at: Instant::now(),
             next,
+            unread,
         });
     }
 }
