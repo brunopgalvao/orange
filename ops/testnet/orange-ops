@@ -8,7 +8,8 @@
 # usage: orange-ops [--dry-run] [--inventory <file>] [--hosts a,b] [--role r] <command> [args]
 #
 #   hosts                         the hosts, as parsed
-#   render <dir>                  each host's node.env, and prometheus.yml, into <dir>
+#   render <dir>                  each host's node.env, and prometheus.yml, into <dir>, with
+#                                 ORANGE_GENESIS_HASH from the environment
 #   install --binary <orange>       orange-host, the systemd unit and the binary on every host
 #   configure --network <dir>     genesis.json, kernel.elf and genesis.hash from <dir>,
 #                                 node.env, each host's key from the inventory; check-config
@@ -444,7 +445,13 @@ case "$COMMAND" in
         for f in genesis.json kernel.elf genesis.hash; do
             [ "$DRY" = 1 ] || [ -f "$network/$f" ] || die "$network/$f: missing"
         done
-        hash=$(cat "$network/genesis.hash" 2>/dev/null || echo "0x<published hash>")
+        if [ -f "$network/genesis.hash" ]; then
+            hash=$(cat "$network/genesis.hash")
+            # An empty one would leave every host with nothing to check against.
+            [[ $hash =~ ^0x[0-9a-f]{64}$ ]] || die "$network/genesis.hash: '$hash' is not a genesis hash (0x and 64 lower-case hex digits)"
+        else
+            hash="0x<published hash>" # a dry run
+        fi
         tmp=$(mktemp -d)
         trap 'rm -rf "$tmp"' EXIT
         for i in $(selected); do

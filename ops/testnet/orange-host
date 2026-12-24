@@ -47,7 +47,8 @@
 #   ORANGE_RPC=<private ip:port of JSON-RPC, /metrics, /status>
 #   ORANGE_BOOTSTRAP="<ip:port|host:port> ..."  beyond the genesis bootnodes;
 #                                     a name is resolved at every dial
-#   ORANGE_GENESIS_HASH=0x...           the published hash check-config checks
+#   ORANGE_GENESIS_HASH=0x...           the published hash check-config checks,
+#                                     and fails without
 #   ORANGE_PUBLIC_RPC=1                 the RPC faces the public: no orange_stop
 #                                       (without it the node gets --rpc-stop)
 #   ORANGE_JOIN=sync                    a data directory without a chain joins
@@ -298,9 +299,10 @@ check_config() {
         owner=$(stat -c %u "$key" 2>/dev/null || stat -f %u "$key")
         [ "$owner" = "$uid" ] || die "$key: owned by uid $owner, not by ${user:-uid $uid}, the user the node runs as"
     fi
+    [ -n "${ORANGE_GENESIS_HASH:-}" ] || die "$ENV_FILE: ORANGE_GENESIS_HASH missing: nothing says this genesis is the published one"
     local hash
     hash=$("$ORANGE_BIN" genesis hash --genesis "$ETC/genesis.json" --kernel "$ETC/kernel.elf")
-    if [ -n "${ORANGE_GENESIS_HASH:-}" ] && [ "$hash" != "$ORANGE_GENESIS_HASH" ]; then
+    if [ "$hash" != "$ORANGE_GENESIS_HASH" ]; then
         die "genesis hash $hash is not the published $ORANGE_GENESIS_HASH"
     fi
     echo "$ORANGE_NAME: configuration ok, $ORANGE_ROLE, genesis $hash"

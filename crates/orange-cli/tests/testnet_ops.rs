@@ -266,3 +266,23 @@ fn a_selection_of_no_host_is_refused() {
     assert!(ok, "{text}");
     assert_eq!(text, "val-a: stopped\nval-b: stopped\n");
 }
+
+/// Without a published hash nothing says the genesis is the right one.
+#[test]
+fn a_genesis_without_a_published_hash_is_refused() {
+    let hosts = Hosts::new("hash", "a rpc local 127.0.0.1:1 127.0.0.1:2\n");
+    for hash in ["", "\n", "0x11", &HASH[2..], "0x<published hash>"] {
+        hosts.publish(hash);
+        let (ok, text) = hosts.configure();
+        assert!(!ok && text.contains("genesis.hash: "), "{hash:?}: {text}");
+        assert!(!text.contains("configuration ok"), "{hash:?}: {text}");
+    }
+    // The host refuses a node.env without one, wherever it came from.
+    let env = hosts.host("a").join("etc/orange/node.env");
+    let text = std::fs::read_to_string(&env).unwrap();
+    std::fs::write(&env, text.replace(HASH, "")).unwrap();
+    let (ok, text) = hosts.on("a", &["check-config"]);
+    assert!(!ok && text.contains("ORANGE_GENESIS_HASH"), "{text}");
+    hosts.publish(&format!("{HASH}\n"));
+    assert!(hosts.configure().0);
+}
