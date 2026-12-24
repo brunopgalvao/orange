@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use orange_abi::staking::KEY_ROLE_THRESHOLD;
+use orange_abi::types::Effect;
 use orange_host::storage::MAX_STORED_KEY_LEN;
 use orange_host::{Extension, Overlay, Storage};
 use orange_vm::host::{Capability, HostContext};
@@ -46,6 +47,11 @@ pub enum Outbound {
     },
 }
 
+/// Ids `net_request` hands out start here, above those a driver gives its
+/// `Request` effects and below the host's own ([`crate::catchup::HOST_IDS`]),
+/// so that an answer never reaches the wrong request (spec 06 §4.2).
+pub const NET_REQUEST_IDS: u64 = 1 << 62;
+
 /// Node-local services the extension reads and writes. Shared with the
 /// [`crate::Node`] so it can fire timers and read persisted state.
 #[derive(Debug, Default)]
@@ -61,11 +67,14 @@ pub struct NodeServices {
     pub persist_writes: Vec<(Vec<u8>, Vec<u8>)>,
     /// Messages waiting for the transport, in order.
     pub outbound: Vec<Outbound>,
+    /// The requests `net_request` made, as the `Request` effects they mean
+    /// the same as, for the node to apply as it applies those.
+    pub requests: Vec<Effect>,
     /// The consensus key (`sign` with key role 0), if this node has one.
     pub key: Option<k256::ecdsa::SigningKey>,
     /// The threshold keystore (`sign` with key role 2).
     pub keystore: crate::keystore::Keystore,
-    /// Request ids handed out by `net_request`.
+    /// Request ids handed out by `net_request`, above [`NET_REQUEST_IDS`].
     pub next_request_id: u64,
     /// The state trie behind each root `storage_commit` returned, in order:
     /// O(1) copy-on-write clones, so the node can keep the trie a block
@@ -311,8 +320,8 @@ impl<S: Storage> Extension<S> for NodeExtension {
                 let peer = read_id(ctx, a0)?;
                 let payload = read(ctx, a1, a2)?;
                 services.next_request_id += 1;
-                let request_id = services.next_request_id;
-                services.outbound.push(Outbound::Request {
+                let request_id = NET_REQUEST_IDS + services.next_request_id;
+                services.requests.push(Effect::Request {
                     peer,
                     request_id,
                     payload,

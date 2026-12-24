@@ -1080,7 +1080,10 @@ impl Node {
         while let Some(input) = queue.pop_front() {
             let effects: Seq<Effect> =
                 self.call_decoded(exports::DRIVER_STEP, &input.to_bytes())?;
-            for effect in effects.0 {
+            // What the driver asked for through host functions is applied as
+            // the effects are, ahead of them: both mean the same (spec 06 §4.2).
+            let requests = std::mem::take(&mut self.services.borrow_mut().requests);
+            for effect in requests.into_iter().chain(effects.0) {
                 if let Some(follow_up) = self.apply_effect(effect)? {
                     queue.push_back(follow_up);
                 }
