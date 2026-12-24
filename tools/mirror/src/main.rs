@@ -16,6 +16,7 @@ use orange_abi::Encode;
 use orange_abi::chain::{Allocation, GenesisParams, Receipt};
 use orange_abi::codec::Seq;
 use orange_abi::types::Genesis;
+use orange_host::Backend;
 use orange_host::hash::keccak256;
 use orange_node::{Node, NodeConfig, Sim, StoreConfig};
 use serde_json::{Value, json};
@@ -23,7 +24,9 @@ use serde_json::{Value, json};
 type Failure = Box<dyn std::error::Error>;
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::from("0x"), |s, b| s + &format!("{b:02x}"))
+    bytes
+        .iter()
+        .fold(String::from("0x"), |s, b| s + &format!("{b:02x}"))
 }
 
 fn unhex(s: &str) -> Result<Vec<u8>, Failure> {
@@ -35,11 +38,15 @@ fn unhex(s: &str) -> Result<Vec<u8>, Failure> {
 }
 
 fn text<'a>(v: &'a Value, key: &str) -> Result<&'a str, Failure> {
-    v[key].as_str().ok_or_else(|| format!("{key}: not a string").into())
+    v[key]
+        .as_str()
+        .ok_or_else(|| format!("{key}: not a string").into())
 }
 
 fn number(v: &Value, key: &str) -> Result<u64, Failure> {
-    v[key].as_u64().ok_or_else(|| format!("{key}: not a number").into())
+    v[key]
+        .as_u64()
+        .ok_or_else(|| format!("{key}: not a number").into())
 }
 
 fn open(genesis: &Value, kernel: &[u8], dir: Option<PathBuf>) -> Result<Node, Failure> {
@@ -48,7 +55,9 @@ fn open(genesis: &Value, kernel: &[u8], dir: Option<PathBuf>) -> Result<Node, Fa
     let mut allocations = Vec::new();
     for (address, wei) in genesis["alloc"].as_object().ok_or("alloc: not an object")? {
         allocations.push(Allocation {
-            address: unhex(address)?.try_into().map_err(|_| "alloc: not an address")?,
+            address: unhex(address)?
+                .try_into()
+                .map_err(|_| "alloc: not an address")?,
             balance: wei.as_str().ok_or("alloc: not a string")?.parse()?,
             ..Allocation::default()
         });
@@ -83,6 +92,10 @@ fn open(genesis: &Value, kernel: &[u8], dir: Option<PathBuf>) -> Result<Node, Fa
             ..NodeConfig::default()
         },
     )?;
+    // As `orange node` runs; the interpreter only with ORANGE_MIRROR_INTERPRET.
+    if std::env::var_os("ORANGE_MIRROR_INTERPRET").is_none() {
+        node.set_backend(Backend::Native);
+    }
     node.start(None)?;
     Ok(node)
 }
@@ -112,7 +125,10 @@ fn report(number: u64, hash: &str, micros: u128, receipt: Option<&Receipt>) -> V
 
 fn run() -> Result<(), Failure> {
     let mut args = std::env::args().skip(1);
-    let kernel = std::fs::read(args.next().ok_or("usage: orange-mirror <kernel.elf> [data-dir]")?)?;
+    let kernel = std::fs::read(
+        args.next()
+            .ok_or("usage: orange-mirror <kernel.elf> [data-dir]")?,
+    )?;
     let mut lines = std::io::stdin().lock().lines();
     let genesis: Value = serde_json::from_str(&lines.next().ok_or("no genesis line")??)?;
     let mut node = open(&genesis, &kernel, args.next().map(PathBuf::from))?;
@@ -126,7 +142,11 @@ fn run() -> Result<(), Failure> {
             let raw = unhex(text(tx, "raw")?)?;
             let hash = keccak256(&raw);
             if hex(&hash) != text(tx, "hash")? {
-                return Err(format!("block {height}: {} is not the hash of its bytes", tx["hash"]).into());
+                return Err(format!(
+                    "block {height}: {} is not the hash of its bytes",
+                    tx["hash"]
+                )
+                .into());
             }
             raws.push(raw);
             hashes.push(hash);
@@ -140,11 +160,19 @@ fn run() -> Result<(), Failure> {
         }
         for hash in &hashes {
             let receipt = node.receipt(hash)?;
-            writeln!(out, "{}", report(height, &hex(hash), micros, receipt.as_ref()))?;
+            writeln!(
+                out,
+                "{}",
+                report(height, &hex(hash), micros, receipt.as_ref())
+            )?;
         }
         out.flush()?;
     }
-    writeln!(out, "{}", json!({"head": node.block_number()?, "stateRoot": hex(&node.state_root())}))?;
+    writeln!(
+        out,
+        "{}",
+        json!({"head": node.block_number()?, "stateRoot": hex(&node.state_root())})
+    )?;
     Ok(())
 }
 

@@ -70,6 +70,28 @@ def raw(t):
     return "0x02" + array([*ints, data(t["to"]), integer(t["value"]), data(t["input"]), access, *tail]).hex()
 
 
+def genesis(chain, accounts):
+    """The genesis line; `accounts` is "0x..[=wei],...", the source's balance without an amount."""
+    given = dict((a.split("=") + [None])[:2] for a in accounts.split(","))
+    funded = [a for a, wei in given.items() if wei is None]
+    chain_id, first, *balances = chain(
+        [("eth_chainId", []), ("eth_getBlockByNumber", ["0x1", False])]
+        + [("eth_getBalance", [a, "0x0"]) for a in funded]
+    )
+    return {
+        "chainId": int(chain_id, 16),
+        "time": int(first["timestamp"], 16) - 1,
+        "alloc": given | {a: str(int(b, 16)) for a, b in zip(funded, balances)},
+    }
+
+
+def blocks(chain, first, last):
+    for b in chain([("eth_getBlockByNumber", [hex(n), True]) for n in range(first, last + 1)]):
+        txs = sorted(b["transactions"], key=lambda t: int(t["transactionIndex"], 16))
+        yield {"number": int(b["number"], 16), "timestamp": int(b["timestamp"], 16),
+               "txs": [{"hash": t["hash"], "raw": raw(t)} for t in txs]}
+
+
 def main():
     args = argparse.ArgumentParser()
     args.add_argument("url")
@@ -78,31 +100,18 @@ def main():
     args.add_argument("--follow", type=float, default=0)
     args = args.parse_args()
     chain = Chain(args.url)
-    given = dict((a.split("=") + [None])[:2] for a in args.funded.split(","))
-    funded = [a for a, wei in given.items() if wei is None]
-    chain_id, first, *balances = chain(
-        [("eth_chainId", []), ("eth_getBlockByNumber", ["0x1", False])]
-        + [("eth_getBalance", [a, "0x0"]) for a in funded]
-    )
-    print(json.dumps({
-        "chainId": int(chain_id, 16),
-        "time": int(first["timestamp"], 16) - 1,
-        "alloc": given | {a: str(int(b, 16)) for a, b in zip(funded, balances)},
-    }))
+    print(json.dumps(genesis(chain, args.funded)))
     height, hashes, last, end = 0, [], 0, None
     while True:
         head = int(chain([("eth_blockNumber", [])])[0], 16)
         while height < head:
             top = min(height + BATCH, head)
-            for b in chain([("eth_getBlockByNumber", [hex(n), True]) for n in range(height + 1, top + 1)]):
-                stamp = int(b["timestamp"], 16)
-                if stamp <= last:
-                    print(f"block {int(b['number'], 16)}: timestamp not after its parent's", file=sys.stderr)
-                last = stamp
-                txs = sorted(b["transactions"], key=lambda t: int(t["transactionIndex"], 16))
-                hashes += [t["hash"] for t in txs]
-                print(json.dumps({"number": int(b["number"], 16), "timestamp": stamp,
-                                  "txs": [{"hash": t["hash"], "raw": raw(t)} for t in txs]}))
+            for b in blocks(chain, height + 1, top):
+                if b["timestamp"] <= last:
+                    print(f"block {b['number']}: timestamp not after its parent's", file=sys.stderr)
+                last = b["timestamp"]
+                hashes += [t["hash"] for t in b["txs"]]
+                print(json.dumps(b))
             height = top
         sys.stdout.flush()
         end = end or time.time() + args.follow

@@ -17,6 +17,19 @@ tools/mirror/compare.py receipts.json orange.jsonl
 
 `source.py --follow <seconds>` goes on with new blocks once it has reached the head.
 
+## Staying in lock-step
+
+```bash
+tools/mirror/lockstep.py <rpc url> <funded account>[=<wei>],... <orange-mirror> <mirror kernel> <directory>
+```
+
+It runs every finalized block on orange as it appears and compares each transaction at once.
+`<directory>/status.json` has the heights, the lag and the counts, and `mismatches.jsonl` every
+transaction the chains disagree on. After a restart it replays the blocks it saved, then goes on.
+
+Execution uses the native backend, as `orange node` does; `ORANGE_MIRROR_INTERPRET=1` runs the
+interpreter instead, to compare the two.
+
 ## What differs from a real orange chain
 
 - **Gas limits.** The source may meter gas in other units (pallet-revive: billions for a

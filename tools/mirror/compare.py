@@ -18,6 +18,19 @@ def events(logs):
     return [(l["address"].lower(), [t.lower() for t in l["topics"]], l["data"].lower()) for l in logs]
 
 
+def verdict(w, g):
+    """What became on orange (`g`) of the transaction with source receipt `w`."""
+    if g is None:
+        return "not replayed"
+    if not g["ran"]:
+        return "refused by orange"
+    if g["status"] != int(w["status"], 16):
+        return "different status"
+    if int(w["status"], 16) and (g["contract"] or None) != ((w.get("contractAddress") or "").lower() or None):
+        return "different contract address"
+    return "match" if events(g["logs"]) == events(w["logs"]) else "different events"
+
+
 def main(source, mirrored):
     want = {r["transactionHash"]: r for r in json.load(open(source))}
     got = {}
@@ -27,19 +40,7 @@ def main(source, mirrored):
             got[r["hash"]] = r
     kinds, shown = collections.Counter(), 0
     for tx, w in want.items():
-        g = got.get(tx)
-        if g is None:
-            kind = "not replayed"
-        elif not g["ran"]:
-            kind = "refused by orange"
-        elif g["status"] != int(w["status"], 16):
-            kind = "different status"
-        elif int(w["status"], 16) and (g["contract"] or None) != ((w.get("contractAddress") or "").lower() or None):
-            kind = "different contract address"
-        elif events(g["logs"]) != events(w["logs"]):
-            kind = "different events"
-        else:
-            kind = "match"
+        kind = verdict(w, got.get(tx))
         kinds[kind] += 1
         if kind not in ("match", "not replayed") and shown < 25:
             shown += 1
@@ -48,7 +49,7 @@ def main(source, mirrored):
     print(dict(kinds))
     if compared:
         print(f"matched {kinds['match']} of {compared} ({100 * kinds['match'] / compared:.2f}%)")
-        gas = [g["gasUsed"] for g in got.values()]
+        gas = [g["gasUsed"] for g in got.values() if "gasUsed" in g]
         ms = [g["blockMicros"] / 1000 for g in got.values() if "blockMicros" in g]
         print(f"orange gas per transaction: median {statistics.median(gas):.0f}, highest {max(gas)}")
         print(f"orange time per block with transactions: median {statistics.median(ms):.2f} ms, highest {max(ms):.2f} ms")
