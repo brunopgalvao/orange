@@ -430,6 +430,29 @@ fn no_start_skips_the_configuration_check() {
     }
 }
 
+/// The systemd unit starts a node again without limit, as a joining node
+/// whose sync keeps failing needs, but not one whose configuration
+/// `orange-host run` refused: that stays failed. systemd asks only the
+/// status of `ExecStart=` about that, so the check is not an `ExecStartPre=`.
+#[test]
+fn the_unit_retries_a_node_but_not_its_configuration() {
+    let unit = include_str!("../../../ops/testnet/orange-node.service");
+    let values = |key: &str| -> Vec<&str> {
+        let of_key = |line: &'static str| line.strip_prefix(key)?.strip_prefix('=');
+        unit.lines().filter_map(of_key).collect()
+    };
+    assert_eq!(values("StartLimitIntervalSec"), ["0"]);
+    assert_eq!(values("Restart"), ["on-failure"]);
+    assert_eq!(values("RestartSec"), ["15"]);
+    let refused = CONFIG_ERROR.to_string();
+    assert_eq!(values("RestartPreventExitStatus"), [refused.as_str()]);
+    assert_eq!(values("ExecStart"), ["/opt/orange/bin/orange-host run"]);
+    assert!(values("ExecStartPre").is_empty());
+    // Without the dash systemd itself fails a start without the file, and
+    // tries again for ever.
+    assert_eq!(values("EnvironmentFile"), ["-/etc/orange/node.env"]);
+}
+
 /// A node's JSON-RPC address: `metrics` at `/metrics`, block 5 to any call.
 fn node_rpc(metrics: &'static str) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
