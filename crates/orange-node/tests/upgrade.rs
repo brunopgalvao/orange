@@ -637,3 +637,40 @@ fn four_validators_switch_together_and_a_crashed_one_catches_up() {
     }
     assert_agreement(&sim, &all);
 }
+
+/// An upgrade this host cannot run, cancelled and proposed again, is an
+/// alert again, though the host does not try it a second time (spec 13
+/// §7.2). Before, the second proposal raised none, and the node halted at
+/// the activation height with no reason.
+#[test]
+fn a_failed_upgrade_proposed_again_alerts_again() {
+    let mut node = start(&genesis(&keys(1), governed(1, 0), 8));
+    let code = b"not a module";
+    let code_hash = keccak256(code);
+    let mut nonce = upload(&mut node, code, 0);
+    let h = node.block_number().unwrap() + 20;
+    include(
+        &mut node,
+        &governance().action(nonce, &propose(code_hash, h)),
+    );
+    let alert = node.upgrades().alert.clone().expect("it cannot load");
+    nonce += 1;
+    let cancel = Action::Cancel { code_hash };
+    include(&mut node, &governance().action(nonce, &cancel));
+    assert_eq!(node.upgrades().alert, None);
+    nonce += 1;
+    let h = node.block_number().unwrap() + 4;
+    include(
+        &mut node,
+        &governance().action(nonce, &propose(code_hash, h)),
+    );
+    assert_eq!(node.upgrades().alert, Some(alert.clone()));
+    assert_eq!(node.status().unwrap().upgrade_alert, Some(alert.clone()));
+    let halted = (0..10).find_map(|_| node.tick(node.now_ms() + SLOT_MS).err());
+    assert_eq!(
+        halted,
+        Some(NodeError::Upgrade(format!(
+            "no runnable kernel at height {h}: {alert}"
+        )))
+    );
+}
