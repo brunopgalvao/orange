@@ -8,8 +8,10 @@ mod common;
 
 use common::{Fields, SLOT_MS, Wallet, genesis_after, kernel_module, node_key, ok};
 use orange_abi::bulk::{BulkLane, MIN_BODY_BLOCKS};
-use orange_abi::chain::{Allocation, Ancestor, GenesisParams};
+use orange_abi::chain::{Allocation, Ancestor, BlockHeader, GenesisParams};
+use orange_abi::codec::Seq;
 use orange_abi::governance::{Call, GOVERNANCE_ADDRESS};
+use orange_abi::types::{Block, Effect};
 use orange_abi::{Decode, Encode};
 use orange_eth::stub::{STUB_TAG, cut};
 use orange_host::hash::keccak256;
@@ -310,4 +312,88 @@ fn only_a_stub_is_read_as_one() {
     // A stub of nothing that decodes.
     let bad = vec![STUB_TAG, 1, 0, 0, 0, 0xC0];
     assert_eq!(Stored::read(&hash, bad.clone()).raw, bad);
+}
+
+/// Executes the next block, of `txs`, as a faulty leader may propose it.
+fn block_of(node: &mut Node, txs: &[Vec<u8>]) {
+    let height = node.block_number().unwrap() + 1;
+    let header = BlockHeader {
+        height,
+        timestamp_ms: 1_000 * height,
+        ..BlockHeader::default()
+    };
+    let block = Block {
+        header: header.to_bytes(),
+        txs: Seq(txs.to_vec()),
+        participation: vec![],
+    };
+    node.apply_effect(Effect::ExecuteBlock { block }).unwrap();
+}
+
+#[test]
+fn an_upload_in_two_blocks_is_whole_in_both() {
+    // The lane refuses it, its body is cut, and only then it runs, to be cut
+    // once more: what a node has of it is in the state of its last receipt.
+    let alice = Wallet::new(1);
+    let ancestor = Ancestor {
+        number: 1_000_000,
+        hash: [7; 32],
+    };
+    let mut genesis = genesis_after(&alice, ancestor);
+    let mut params = GenesisParams::from_bytes(&genesis.params).unwrap();
+    params.upgrades.governance = alice.address;
+    genesis.params = params.to_bytes();
+    let config = NodeConfig {
+        now_ms: 1_000,
+        state_history: ARCHIVE,
+        ..NodeConfig::default()
+    };
+    let mut node = Node::open(&kernel_module(), &genesis, config).unwrap();
+    node.set_backend(orange_host::Backend::Native);
+    let lane = BulkLane {
+        to: TARGET,
+        selector: [1, 2, 3, 4],
+        max_bytes: 262_144,
+        max_gas: 9_000_000,
+        max_txs: 1,
+        body_blocks: MIN_BODY_BLOCKS,
+    };
+    let set = Call::Submit {
+        target: GOVERNANCE_ADDRESS,
+        data: Call::SetBulkLane { lane }.encode(),
+    };
+    let set = alice.legacy(&fields(0, GOVERNANCE_ADDRESS, 200_000, &set.encode()));
+    block_of(&mut node, &[set]);
+    let input: Vec<u8> = [1, 2, 3, 4].into_iter().chain([5; 5_000]).collect();
+    let [first, second] = [1, 2].map(|n| alice.legacy(&fields(n, TARGET, 300_000, &input)));
+    node.submit(&second).unwrap();
+    block_of(&mut node, &[first, second.clone()]);
+    let hash = keccak256(&second);
+    let stubbed = |node: &mut Node| node.transaction(&hash).unwrap().unwrap()[0] == STUB_TAG;
+    for ran in [false, true] {
+        let gas = node.receipt(&hash).unwrap().unwrap().gas_used;
+        assert_eq!(gas > 0, ran);
+        assert!(!stubbed(&mut node));
+        for _ in 0..MIN_BODY_BLOCKS {
+            block_of(&mut node, &[]);
+        }
+        assert!(stubbed(&mut node));
+        if !ran {
+            assert!(node.mempool().get(&hash).is_some());
+            block_of(&mut node, std::slice::from_ref(&second));
+        }
+    }
+    let mut rpc = Rpc::new(node);
+    for (height, index) in [(2, 1), (3 + u64::from(MIN_BODY_BLOCKS), 0)] {
+        let number = quantity(1_000_001 + u128::from(height));
+        let block = ok(&mut rpc, "eth_getBlockByNumber", json!([number, true]));
+        let shown = &block["transactions"][index];
+        assert_eq!(shown["hash"], data(&hash));
+        assert_eq!(shown["input"], data(&input));
+        assert_eq!(shown.get("inputPruned"), None);
+    }
+    assert_eq!(
+        transaction(&mut rpc, &json!(data(&hash)))["input"],
+        data(&input)
+    );
 }
