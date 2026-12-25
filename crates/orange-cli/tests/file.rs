@@ -210,6 +210,7 @@ fn put(rpc: &str, content: &[u8], seconds: u64) -> Result<String, String> {
     Upload {
         rpc,
         storage: [0x77; 20],
+        chain: None,
         key: &SigningKey::from_slice(&[5; 32]).unwrap(),
         content,
         periods: 1,
@@ -458,7 +459,7 @@ fn a_transaction_that_comes_between_is_a_reason_to_look_again() {
     let (rpc, chain) = serve(chain);
     let node = Node::new(&rpc, Instant::now() + Duration::from_mins(1));
     let key = SigningKey::from_slice(&[5; 32]).unwrap();
-    let account = Account::open(&node, &key, Duration::from_secs(20)).unwrap();
+    let account = Account::open(&node, &key, None, Duration::from_secs(20)).unwrap();
     let moving = Arc::clone(&chain);
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(250));
@@ -482,7 +483,7 @@ fn the_price_offered_has_a_bound() {
     let (rpc, _) = serve(chain);
     let node = Node::new(&rpc, Instant::now() + Duration::from_mins(1));
     let key = SigningKey::from_slice(&[5; 32]).unwrap();
-    let account = Account::open(&node, &key, Duration::from_secs(1)).unwrap();
+    let account = Account::open(&node, &key, None, Duration::from_secs(1)).unwrap();
     assert_eq!(account.raised(100), Ok(111));
     assert_eq!(account.raised(3), Ok(100));
     let mut price = 100;
@@ -733,6 +734,32 @@ fn mistakes_on_the_command_line_are_named() {
         assert!(why.contains(message), "{line:?}: {why}");
         assert!(!why.contains(&secret), "{why}");
     }
+}
+
+/// A key that is used on two chains signs for the one that is meant.
+#[test]
+fn nothing_is_signed_for_another_chain() {
+    let (content, mut chain) = three();
+    (chain.state, chain.received) = (2, 0b111);
+    let (rpc, chain) = serve(chain);
+    let before = chain.lock().unwrap().nonce;
+    let dir = Scratch::dir("file", "chain-id");
+    let file = dir.join("file");
+    std::fs::write(&file, &content).unwrap();
+    let file = file.to_str().unwrap();
+    let owner = format!("0x{}", "22".repeat(20));
+    for (act, more) in [
+        ("put", ["--file", file]),
+        ("renew", ["--days", "335"]),
+        ("remove", ["--days", "1"]),
+        ("release", ["--owner", &owner]),
+    ] {
+        let why = change(&rpc, act, &[&more[..], &["--chain-id", "1"]].concat()).unwrap_err();
+        assert!(why.contains("is on chain 1337, not 1"), "{act}: {why}");
+        assert_eq!(chain.lock().unwrap().nonce, before, "{act}");
+    }
+    change(&rpc, "remove", &["--chain-id", "1337"]).unwrap();
+    assert!(chain.lock().unwrap().nonce > before);
 }
 
 #[test]

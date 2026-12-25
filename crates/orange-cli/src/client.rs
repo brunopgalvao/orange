@@ -311,6 +311,21 @@ impl<'a> Node<'a> {
         let block = self.call("eth_getBlockByNumber", &json!(["latest", false]))?;
         quantity(&block["timestamp"])
     }
+
+    /// The id of the node's chain, which has to be `meant` if that is given.
+    ///
+    /// # Errors
+    /// If the node does not answer or is on another chain.
+    pub fn chain(&self, meant: Option<u64>) -> Result<u64, String> {
+        let found = quantity(&self.call("eth_chainId", &json!([]))?)?;
+        match meant.filter(|c| *c != found) {
+            None => Ok(found),
+            Some(meant) => Err(format!(
+                "{} is on chain {found}, not {meant}: nothing was sent",
+                self.rpc()
+            )),
+        }
+    }
 }
 
 /// How long nothing may happen before a transaction that waits is sent
@@ -352,17 +367,19 @@ pub struct Account<'a> {
 }
 
 impl<'a> Account<'a> {
-    /// The account of `key` on the chain of `node`; see [`STALL`] for
-    /// `stall`.
+    /// The account of `key` on the chain of `node`, which has to be `meant`
+    /// if that is given; see [`STALL`] for `stall`.
     ///
     /// # Errors
-    /// If the node does not answer.
+    /// See [`Node::chain`].
     pub fn open(
         node: &'a Node<'a>,
         key: &'a SigningKey,
+        meant: Option<u64>,
         stall: Duration,
     ) -> Result<Account<'a>, String> {
-        let chain = quantity(&node.call("eth_chainId", &json!([]))?)?;
+        // Asked once: what is signed for is the answer that was checked.
+        let chain = node.chain(meant)?;
         Ok(Account {
             node,
             key,

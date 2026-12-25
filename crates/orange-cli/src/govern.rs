@@ -40,8 +40,8 @@ pub fn with_account(
         return Err("this command takes the key from --key-file alone".to_owned());
     }
     let key = key_argument(args)?.ok_or("--key-file is required")?;
-    with_node(args, Some(chain), |node| {
-        act(&Account::open(node, &key, STALL)?)
+    with_node(args, None, |node| {
+        act(&Account::open(node, &key, Some(chain), STALL)?)
     })
 }
 
@@ -58,11 +58,8 @@ pub fn with_node(
     let rpc = arg(args, "--rpc");
     let rpc = rpc.as_deref().unwrap_or(DEFAULT_RPC);
     let node = Node::new(rpc, deadline(args, 600)?);
-    let found = quantity(&node.call("eth_chainId", &json!([]))?)?;
-    if let Some(meant) = chain.filter(|c| *c != found) {
-        return Err(format!(
-            "{rpc} is on chain {found}, not {meant}: nothing was sent"
-        ));
+    if chain.is_some() {
+        node.chain(chain)?;
     }
     act(&node)
 }

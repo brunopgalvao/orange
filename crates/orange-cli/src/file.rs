@@ -15,6 +15,10 @@
 //! command waits until `--timeout` for a node that answered before and went
 //! away, and goes on when it is back.
 //!
+//! `put`, `renew`, `remove` and `release` take `--chain-id` too, and then
+//! send nothing to another chain. Without it they sign for the chain the
+//! node names, so use it with a node that is not yours.
+//!
 //! `--storage` is the address of the chain's `FileStorage` proxy. `put`
 //! requests the file for the account of the key, sends the chunks the chain
 //! does not hold yet, at most `--window` of them at a time, and confirms.
@@ -255,6 +259,8 @@ pub struct Upload<'a> {
     pub rpc: &'a str,
     /// The `FileStorage` proxy.
     pub storage: [u8; 20],
+    /// The chain it has to be, if given.
+    pub chain: Option<u64>,
     /// The key of the owner, who pays.
     pub key: &'a SigningKey,
     /// The file.
@@ -293,7 +299,7 @@ impl Upload<'_> {
         let length = self.content.len() as u64;
         let id = files::file_id(length, &root, &keccak256);
         let node = Node::new(self.rpc, self.deadline);
-        let account = Account::open(&node, self.key, self.stall)?;
+        let account = Account::open(&node, self.key, self.chain, self.stall)?;
         let owner = account.address();
         let storage = Storage {
             node: &node,
@@ -528,7 +534,7 @@ fn change(args: &[String]) -> Result<String, String> {
         rpc.as_deref().unwrap_or(DEFAULT_RPC),
         deadline(args, 3_600)?,
     );
-    let account = Account::open(&node, &key, STALL)?;
+    let account = Account::open(&node, &key, parse_number(args, "--chain-id")?, STALL)?;
     let owner = owner.unwrap_or_else(|| account.address());
     let storage = Storage {
         node: &node,
@@ -661,6 +667,7 @@ pub fn run(args: &[String]) -> Result<String, String> {
             Upload {
                 rpc,
                 storage: hex_argument(args, "--storage")?,
+                chain: parse_number(args, "--chain-id")?,
                 key: &key,
                 content: &content_argument(args)?,
                 periods: small("--periods", 1)?,
