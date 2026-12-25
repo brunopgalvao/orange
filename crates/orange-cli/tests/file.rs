@@ -4,12 +4,13 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use k256::ecdsa::SigningKey;
 use orange_abi::files::{self, CHUNK_LEN};
-use orange_cli::client::Node;
+use orange_cli::client::{Account, MAX_RAISE, Node, Tx};
 use orange_cli::file::{Upload, put_gas};
 use orange_cli::run;
 use orange_host::hash::keccak256;
@@ -58,6 +59,8 @@ struct Chain {
     /// How many of the next answers do not arrive, though the node did what
     /// it was asked.
     silent: u32,
+    /// The price of a byte and second, and of any request; 3 if 0.
+    price: u128,
     /// What the last transaction paid, and to do what.
     paid: (u128, Vec<u8>),
 }
@@ -93,9 +96,10 @@ impl Chain {
             [0xd6, 0xd7, 0x6e, 0xd5] => self.status(),
             [0x25, 0x3b, 0xdc, 0xda] => {
                 let room = num(u128::from(!self.full));
-                words(&[num(1), num(7), num(3), num(0), num(0), num(0), room])
+                let rent = num(self.price.max(7));
+                words(&[num(1), rent, num(3), num(0), num(0), num(0), room])
             }
-            [0xa0, 0x35, 0xb1, 0xfe] => words(&[num(3), num(0), num(0)]),
+            [0xa0, 0x35, 0xb1, 0xfe] => words(&[num(self.price.max(3)), num(0), num(0)]),
             _ => {
                 let index = usize::from(input[67]);
                 let chunk = self.content.chunks(CHUNK_LEN).nth(index).unwrap();
@@ -132,7 +136,10 @@ impl Chain {
             match tx.input[..4] {
                 [0xcb, ..] => self.state = 1,
                 [0xce, ..] => self.state = 2,
-                [0x07, ..] => self.ends += 30 * DAY * u128::from(tx.input[131]),
+                [0x07, ..] => {
+                    self.ends += 30 * DAY * u128::from(tx.input[131]);
+                    self.time += 1;
+                }
                 [0x95 | 0xd7, ..] => self.state = 0,
                 _ => self.received |= 1 << tx.input[67],
             }
@@ -320,7 +327,9 @@ const DAY: u128 = 86_400;
 
 /// One of `renew`, `remove` and `release` for the file of `chain`.
 fn change(rpc: &str, act: &str, more: &[&str]) -> Result<(), String> {
-    let dir = Scratch::dir("file", &format!("change-{act}"));
+    static RUNS: AtomicU32 = AtomicU32::new(0);
+    let run_number = RUNS.fetch_add(1, Ordering::Relaxed);
+    let dir = Scratch::dir("file", &format!("change-{act}-{run_number}"));
     let key = dir.join("key");
     std::fs::write(&key, "11".repeat(32)).unwrap();
     let id = data(&[9; 32]);
@@ -358,7 +367,9 @@ fn a_file_is_renewed_removed_and_released_once() {
     assert_eq!(paid, 33 * 4_096 * 3 * 30 * DAY);
     assert_eq!(input[..4], [0x07, 0xb9, 0x0f, 0x98]);
     assert_eq!(input[100..132], num(1));
-    change(&rpc, "renew", &["--days", "40"]).unwrap();
+    // The second it took to run costs no further period.
+    assert_eq!(sent(), 1);
+    change(&rpc, "renew", &["--days", "39"]).unwrap();
     assert_eq!(sent(), 1);
     // One that ended pays for the days since, too.
     holds(3, 45 * 86_400);
@@ -402,6 +413,85 @@ fn a_file_is_renewed_removed_and_released_once() {
         let text = why(act, more);
         assert!(text.contains(message), "{act} {more:?}: {text}");
     }
+}
+
+/// What ran and does not show, at a node that is behind or lies, is neither
+/// sent nor paid again.
+#[test]
+fn nothing_is_paid_twice_when_its_effect_does_not_show() {
+    let (_, chain) = three();
+    let (rpc, chain) = serve(chain);
+    let mut sent = 0;
+    for (act, more) in [
+        ("renew", &["--days", "40"][..]),
+        ("remove", &[]),
+        ("release", &["--owner", STORAGE]),
+    ] {
+        {
+            let mut chain = chain.lock().unwrap();
+            (chain.state, chain.time, chain.ends) = (2, 60 * 86_400, 50 * DAY);
+            chain.fates = vec![Fate::Fails];
+        }
+        let why = change(&rpc, act, more).unwrap_err();
+        assert!(why.contains("does not show what it did"), "{why}");
+        sent += 1;
+        assert_eq!(chain.lock().unwrap().nonce, sent, "{act}");
+    }
+    // The request; and, after three chunks, the confirmation.
+    for runs in [0, 4] {
+        let (content, mut chain) = three();
+        chain.fates = (0..runs).map(|_| Fate::Runs).collect();
+        chain.fates.push(Fate::Fails);
+        let (rpc, chain) = serve(chain);
+        let why = put(&rpc, &content, 60).unwrap_err();
+        assert!(why.contains("does not show what they did"), "{why}");
+        assert_eq!(chain.lock().unwrap().nonce, runs + 1);
+    }
+}
+
+/// What somebody else sends for the account while a command is about to send
+/// is waited for, and then the command looks again instead.
+#[test]
+fn a_transaction_that_comes_between_is_a_reason_to_look_again() {
+    let (_, mut chain) = three();
+    chain.pending = 1;
+    let (rpc, chain) = serve(chain);
+    let node = Node::new(&rpc, Instant::now() + Duration::from_mins(1));
+    let key = SigningKey::from_slice(&[5; 32]).unwrap();
+    let account = Account::open(&node, &key, Duration::from_secs(20)).unwrap();
+    let moving = Arc::clone(&chain);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(250));
+        let mut chain = moving.lock().unwrap();
+        (chain.nonce, chain.pending) = (1, 0);
+    });
+    let tx = Tx {
+        to: None,
+        value: 0,
+        gas: 21_000,
+        input: &[],
+    };
+    assert_eq!(account.send("it", &tx, 0), Ok(None));
+    assert!(chain.lock().unwrap().prices.is_empty());
+}
+
+/// However long the chain stands still, what waits offers no fortune.
+#[test]
+fn the_price_offered_has_a_bound() {
+    let (_, chain) = three();
+    let (rpc, _) = serve(chain);
+    let node = Node::new(&rpc, Instant::now() + Duration::from_mins(1));
+    let key = SigningKey::from_slice(&[5; 32]).unwrap();
+    let account = Account::open(&node, &key, Duration::from_secs(1)).unwrap();
+    assert_eq!(account.raised(100), Ok(111));
+    assert_eq!(account.raised(3), Ok(100));
+    let mut price = 100;
+    for _ in 0..180 {
+        price = account.raised(price).unwrap();
+    }
+    assert_eq!(price, 101 * MAX_RAISE);
+    // What was offered at a higher time is not taken back.
+    assert_eq!(account.raised(5_000), Ok(5_000));
 }
 
 #[test]
@@ -524,7 +614,7 @@ fn a_contract_that_is_no_file_storage_is_named() {
         data(
             [
                 num(1),
-                num(1 << 40),
+                num(1_000),
                 num(1),
                 num(1),
                 num(0),
@@ -538,6 +628,33 @@ fn a_contract_that_is_no_file_storage_is_named() {
     );
     let why = fetch(&always(long), &[1; 32]).unwrap_err();
     assert!(why.contains("chunk 0: cut short"), "{why}");
+    // More chunks than a file has, or a length no file has; and a file of
+    // another length than the one that goes up, or prices past any money.
+    let huge = u128::MAX;
+    for (length, chunks) in [(1, 300), (1 << 40, 1), (0, 1)] {
+        let mut out = [num(1); 8];
+        (out[1], out[2], out[5]) = (num(length), num(chunks), num(huge));
+        let answer = Box::leak(data(out.as_flattened()).into_boxed_str());
+        let why = fetch(&always(answer), &[1; 32]).unwrap_err();
+        assert!(why.contains("does not answer as file storage"), "{why}");
+    }
+    let (_, mut chain) = three();
+    (chain.state, chain.ends) = (1, 50);
+    let (rpc, chain) = serve(chain);
+    let why = put(&rpc, b"short", 60).unwrap_err();
+    assert!(why.contains("does not answer as file storage"), "{why}");
+    {
+        let mut chain = chain.lock().unwrap();
+        (chain.state, chain.price) = (0, huge);
+    }
+    let why = put(&rpc, b"short", 60).unwrap_err();
+    assert!(why.contains("does not answer as file storage"), "{why}");
+    chain.lock().unwrap().state = 2;
+    let why = change(&rpc, "renew", &["--days", "1"]).unwrap_err();
+    assert!(why.contains("does not answer as file storage"), "{why}");
+    chain.lock().unwrap().ends = huge;
+    let why = change(&rpc, "release", &["--owner", STORAGE]).unwrap_err();
+    assert!(why.contains("can be released from unix time"), "{why}");
 }
 
 #[test]

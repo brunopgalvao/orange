@@ -176,16 +176,20 @@ pub fn meaning(call: &Call) -> String {
     let (Call::Submit { target, data } | Call::SubmitCall { target, data, .. }) = call else {
         return hex(&call.encode());
     };
-    match Install::decode(data).filter(|_| *target == MODULE_ADDRESS) {
-        Some(i) => format!(
+    if let Some(i) = Install::decode(data).filter(|_| *target == MODULE_ADDRESS) {
+        return format!(
             "install  the module {}\n         at {}\n         capabilities {}, init {}",
             hex(&i.code_hash),
             hex(&i.target),
             i.capabilities,
             hex(&i.init)
-        ),
-        None => format!("call     of {}\n         {}", hex(target), hex(data)),
+        );
     }
+    let with = match call {
+        Call::SubmitCall { value, gas, .. } => format!(" with {value} wei and {gas} gas"),
+        _ => String::new(),
+    };
+    format!("call     of {}{with}\n         {}", hex(target), hex(data))
 }
 
 /// The governance call `args` (the words after `orange gov`) name.

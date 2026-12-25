@@ -466,6 +466,7 @@ pub fn deploy(args: &[String]) -> Result<String, String> {
         account.settle()?;
         let mut sent = 0;
         let storage = loop {
+            let seen = account.nonce("latest")?;
             let input = match created(account, &settings, &runtime)? {
                 (_, Some(storage)) => break storage,
                 (Some(implementation), None) => settings.proxy_code(&implementation),
@@ -477,14 +478,16 @@ pub fn deploy(args: &[String]) -> Result<String, String> {
                     data(&settings.module)
                 ));
             }
-            sent += 1;
+            if sent == 2 {
+                return Err("both creations ran, but the node does not show them".to_owned());
+            }
             let tx = Tx {
                 to: None,
                 value: 0,
                 gas: CREATE_GAS,
                 input: &input,
             };
-            account.send("the creation", &tx)?;
+            sent += usize::from(account.send("the creation", &tx, seen)?.is_some());
         };
         let mut checks = Checks::default();
         check_contracts(node, &settings, &storage, &mut checks)?;

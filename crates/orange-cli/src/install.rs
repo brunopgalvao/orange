@@ -103,8 +103,9 @@ impl Module {
         }
     }
 
-    /// Uploads its chunks as the account's own (spec 13 §3).
-    fn stage(&self, account: &Account<'_>) -> Result<(), String> {
+    /// Uploads its chunks as the account's own (spec 13 §3); how many.
+    fn stage(&self, account: &Account<'_>) -> Result<u64, String> {
+        let mut sent = 0;
         for (index, chunk) in (0u32..).zip(self.code.chunks(CHUNK_SIZE)) {
             let action = Action::Stage {
                 code_hash: self.hash,
@@ -123,9 +124,14 @@ impl Module {
                 gas: orange_rpc::call::min_gas(&request),
                 input: &input,
             };
-            while account.send(&format!("chunk {index}"), &tx)?.is_none() {}
+            let what = format!("chunk {index}");
+            while account
+                .send(&what, &tx, account.nonce("latest")?)?
+                .is_none()
+            {}
+            sent += 1;
         }
-        Ok(())
+        Ok(sent)
     }
 }
 
@@ -291,11 +297,35 @@ pub(crate) fn fixed<const N: usize>(
         .transpose()
 }
 
+/// The options of `orange gov install`.
+const OPTIONS: [&str; 11] = [
+    "--code",
+    "--address",
+    "--init",
+    "--hooks",
+    "--code-hash",
+    "--check",
+    "--key",
+    "--key-file",
+    "--chain-id",
+    "--rpc",
+    "--timeout",
+];
+
 /// Runs `orange gov install`; returns what to print.
 ///
 /// # Errors
 /// A message naming the first problem.
 pub fn run(args: &[String]) -> Result<String, String> {
+    // A module is there for good: a slip in `--init` must not pass unseen.
+    if let Some(word) = args
+        .iter()
+        .find(|a| a.starts_with("--") && !OPTIONS.contains(&a.as_str()))
+    {
+        // Up to a `=`: what follows may be a key.
+        let name = word.split('=').next().unwrap_or_default();
+        return Err(format!("gov install has no option {name}"));
+    }
     let path = arg(args, "--code").ok_or("--code is required")?;
     let target = fixed(args, "--address")?.ok_or("--address is required")?;
     if is_system(&target) {

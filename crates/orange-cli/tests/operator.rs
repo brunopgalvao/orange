@@ -7,6 +7,8 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use k256::ecdsa::SigningKey;
@@ -430,7 +432,14 @@ fn announced(chain: &Chain, module: &str) {
     let at = [0x56; 20];
     let admin = data(&address(&key(1)));
     chain.settings("own.json", &json!({"module": data(&at), "admin": admin}));
-    let text = chain.ok("file deploy --settings @own.json --key-file @key6");
+    // Two at once, who find nothing, make one storage.
+    let deploy = "file deploy --settings @own.json --key-file @key6";
+    let (text, other) = std::thread::scope(|scope| {
+        let other = scope.spawn(|| chain.ok(deploy));
+        (chain.ok(deploy), other.join().unwrap())
+    });
+    assert_eq!(field(&text, "storage"), field(&other, "storage"));
+    assert_eq!(chain.nonce(&key(6)), 2);
     let storage = field(&text, "storage");
     let to: [u8; 20] = parse_hex(&storage).unwrap().try_into().unwrap();
     let install = Install {
@@ -524,6 +533,14 @@ fn other_modules(chain: &Chain, module: &str, storage: &str) {
             install(&format!("--address {at} --code-hash 0x01")),
             "--code-hash must be 32",
         ),
+        (
+            install(&format!("--address {at} --int 0x01 {send}")),
+            "gov install has no option --int",
+        ),
+        (
+            install(&format!("--address {at} --key={}", "01".repeat(32))),
+            "gov install has no option --key",
+        ),
         (install(""), "--address is required"),
         (format!("gov install --address {at}"), "--code is required"),
         (
@@ -602,6 +619,7 @@ fn a_long_chain_is_searched_to_its_beginning() {
         }
         _ => json!([{
             "id": "0x3", "call": true, "target": data(&[7; 20]), "data": "0x01", "gas": "0x5208",
+            "value": "0xde0b6b3a7640000000",
             "status": "voting", "votingEnd": "0x9", "executableAt": "0xa", "expiresAt": "0xb",
         }]),
     });
@@ -611,7 +629,10 @@ fn a_long_chain_is_searched_to_its_beginning() {
     let open = proposals(&node).unwrap();
     assert_eq!(
         orange_cli::gov::meaning(&open[0].action),
-        format!("call     of {}\n         0x01", data(&[7; 20]))
+        format!(
+            "call     of {} with 4096000000000000000000 wei and 21000 gas\n         0x01",
+            data(&[7; 20])
+        )
     );
     assert!(open[0].install().is_none());
     let execute = orange_abi::governance::Call::Execute { id: 1 };
@@ -645,6 +666,92 @@ fn an_effect_that_does_not_come_is_an_error() {
         why.contains("0xaa ran, but there is neither an effect nor"),
         "{why}"
     );
+}
+
+/// A proposal as a node shows it, with `change` in place of its fields.
+fn shown(change: &Value) -> Value {
+    let mut v = json!({
+        "id": "0x3", "call": false, "target": STORE, "data": "0x01", "gas": "0x0", "value": "0x0",
+        "status": "passed", "votingEnd": "0x0", "executableAt": "0x1", "expiresAt": "0x9",
+        "votes": [], "delegators": [],
+    });
+    for (name, value) in change.as_object().unwrap() {
+        v[name] = value.clone();
+    }
+    v
+}
+
+/// Whoever votes is shown what the node says, and never something in place
+/// of what does not read.
+#[test]
+fn a_proposal_that_does_not_read_is_an_error() {
+    for (change, name) in [
+        (json!({"target": "0x12"}), "target"),
+        (json!({"target": null}), "target"),
+        (json!({"data": "0x1"}), "data"),
+        (json!({"call": true, "value": 5}), "value"),
+    ] {
+        let rpc = fake(move |_, _| json!([shown(&change)]));
+        let node = Node::new(&rpc, Instant::now() + Duration::from_secs(5));
+        let why = proposals(&node).err().unwrap();
+        assert!(
+            why.contains(&format!("a proposal whose {name} is")),
+            "{why}"
+        );
+    }
+}
+
+/// A vote, an execution and a creation that ran and do not show are errors
+/// after the first; nothing is sent for ever.
+#[test]
+fn what_ran_and_does_not_show_is_sent_once() {
+    let dir = Scratch::dir("operator", "once");
+    let path = dir.join("key");
+    std::fs::write(&path, "11".repeat(32)).unwrap();
+    let settings = dir.join("files.json");
+    let v = json!({
+        "chainId": 1, "module": STORE, "beneficiary": STORE, "guardian": STORE,
+        "price": 3, "capacity": 1, "depositBase": 1, "depositPerChunk": 1,
+        "lane": {"maxBytes": 278_528, "maxGas": 11_000_000, "maxTxs": 8, "bodyBlocks": 1_024},
+    });
+    std::fs::write(&settings, v.to_string()).unwrap();
+    let deploy = format!("file deploy --settings {}", settings.display());
+    for (line, status, times, why) in [
+        (
+            "gov vote 3 yes --chain-id 1",
+            "voting",
+            1,
+            "the vote on proposal 3 ran, but",
+        ),
+        (
+            "gov execute 3 --chain-id 1",
+            "passed",
+            1,
+            "the execution ran, but",
+        ),
+        (&deploy, "", 2, "both creations ran, but"),
+    ] {
+        let sent = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&sent);
+        let rpc = fake(move |method, params| match method {
+            "orange_getProposal" => shown(&json!({"status": status})),
+            "orange_status" => json!({"base": "0x0", "height": "0x5"}),
+            "eth_getCode" => json!("0x"),
+            "eth_call" => json!("0x01"),
+            "eth_getTransactionCount" if params[0] == STORE => json!("0x0"),
+            "eth_sendRawTransaction" => json!(count.fetch_add(1, Ordering::Relaxed)),
+            "eth_getTransactionReceipt" => json!({"status": "0x1"}),
+            _ => json!("0x1"),
+        });
+        let command = format!(
+            "orange {line} --key-file {} --rpc {rpc} --timeout 20",
+            path.display()
+        );
+        let words: Vec<String> = command.split_whitespace().map(str::to_owned).collect();
+        let text = orange_cli::run(&words).unwrap_err();
+        assert!(text.contains(why), "{text}");
+        assert_eq!(sent.load(Ordering::Relaxed), times, "{line}");
+    }
 }
 
 /// A file that is no module for this kernel is named before any node is

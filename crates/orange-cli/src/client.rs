@@ -318,6 +318,9 @@ impl<'a> Node<'a> {
 /// pay more, or the base fee may have passed what it offers.
 pub const STALL: Duration = Duration::from_secs(20);
 
+/// How many times the suggested price a transaction that waits may offer.
+pub const MAX_RAISE: u128 = 10;
+
 /// The pool's answer to a transaction in another's place for too little.
 pub const UNDERPRICED: &str = "underpriced";
 
@@ -392,12 +395,17 @@ impl<'a> Account<'a> {
     }
 
     /// What to offer after `price` had no effect: a tenth more at least, or
-    /// the pool takes no transaction in another's place (spec 14 §2).
+    /// the pool takes no transaction in another's place (spec 14 §2). At
+    /// most [`MAX_RAISE`] times what the node suggests: while the chain
+    /// stands still no price helps, and the last one is paid when it goes on.
     ///
     /// # Errors
     /// See [`Node::call`].
     pub fn raised(&self, price: u128) -> Result<u128, String> {
-        Ok(self.price()?.max(price * 11 / 10 + 1))
+        let suggested = self.price()?;
+        let most = suggested.saturating_add(1).saturating_mul(MAX_RAISE);
+        let more = price.saturating_mul(11) / 10 + 1;
+        Ok(more.min(most).max(price).max(suggested))
     }
 
     /// Hands a signed transaction to the node; its hash.
@@ -440,13 +448,19 @@ impl<'a> Account<'a> {
     /// its receipt. `None` if the account's nonce turns out to be used by
     /// something else, such as what an earlier run sent through a node that
     /// was ahead of this one, or the signal of the validator whose account
-    /// it is (spec 13 §8.2): the caller looks at the chain again.
+    /// it is (spec 13 §8.2): the caller looks at the chain again. So too if
+    /// the nonce is no longer `seen`, which the caller read before it looked:
+    /// something ran since, such as the same command run by somebody else.
     ///
     /// # Errors
     /// If the node refuses it, it reverts, or it does not run in time.
-    pub fn send(&self, what: &str, tx: &Tx<'_>) -> Result<Option<Value>, String> {
+    pub fn send(&self, what: &str, tx: &Tx<'_>, seen: u64) -> Result<Option<Value>, String> {
         self.settle()?;
         let nonce = self.nonce("latest")?;
+        if nonce != seen {
+            self.node.pause(what)?;
+            return Ok(None);
+        }
         let mut price = self.price()?;
         let (mut hashes, mut used) = (Vec::new(), false);
         loop {

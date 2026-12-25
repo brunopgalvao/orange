@@ -161,21 +161,25 @@ impl Storage<'_> {
         out.as_str()
             .and_then(|s| parse_hex(s).ok())
             .filter(|b| b.len() >= 32 * words)
-            .ok_or_else(|| {
-                format!(
-                    "{} does not answer as file storage does",
-                    data(&self.address)
-                )
-            })
+            .ok_or_else(|| self.stranger())
+    }
+
+    fn stranger(&self) -> String {
+        let at = data(&self.address);
+        format!("{at} does not answer as file storage does")
     }
 
     fn status(&self, owner: &[u8; 20], id: &Hash) -> Result<Status, String> {
         let out = self.view(owner, &encode(STATUS, &[padded(owner), *id]), 8)?;
-        let length = word(&out, 1);
+        let length = u64::try_from(word(&out, 1)).unwrap_or(u64::MAX);
+        let chunks = files::chunk_count(length).unwrap_or(0);
+        if (length != 0 && chunks == 0) || word(&out, 2) != chunks.into() {
+            return Err(self.stranger());
+        }
         Ok(Status {
             state: word(&out, 0),
-            length: u64::try_from(length).unwrap_or(u64::MAX),
-            chunks: u16::try_from(word(&out, 2)).unwrap_or(0),
+            length,
+            chunks,
             received: out[96..128].try_into().expect("32 bytes"),
             ends_at: word(&out, 5),
         })
@@ -189,6 +193,7 @@ impl Storage<'_> {
         what: &str,
         value: u128,
         input: &[u8],
+        seen: u64,
     ) -> Result<bool, String> {
         let tx = Tx {
             to: Some(self.address),
@@ -200,20 +205,32 @@ impl Storage<'_> {
             },
             input,
         };
-        Ok(account.send(what, &tx)?.is_some())
+        Ok(account.send(what, &tx, seen)?.is_some())
     }
 
-    /// Buys `periods` more for the account's file `id`.
-    fn renew(&self, account: &Account<'_>, id: &Hash, periods: u128) -> Result<bool, String> {
+    /// Buys `periods` more for the account's file `id`, whose hold was read
+    /// after the account's nonce was `nonce`.
+    fn renew(
+        &self,
+        account: &Account<'_>,
+        id: &Hash,
+        periods: u128,
+        nonce: u64,
+    ) -> Result<bool, String> {
         let owner = account.address();
         let price = word(&self.view(&owner, &encode(PRICE, &[]), 3)?, 0);
         let billed = self.status(&owner, id)?.length.next_multiple_of(4_096);
-        let rent = u128::from(billed) * price * PERIOD * periods;
-        // Its own for each renewal: the account's nonce tells them apart.
-        let nonce = number(account.nonce("latest")?.into());
-        let request = keccak256(&[&b"orange file renew"[..], id, &nonce].concat());
+        let rent = (u128::from(billed) * PERIOD)
+            .checked_mul(periods)
+            .and_then(|time| time.checked_mul(price))
+            .ok_or_else(|| self.stranger())?;
+        // Its own for each renewal: the account's nonce tells them apart, and
+        // makes two commands that found the same hold ask for the same one,
+        // which the contract sells once.
+        let word = number(nonce.into());
+        let request = keccak256(&[&b"orange file renew"[..], id, &word].concat());
         let input = encode(RENEW, &[request, padded(&owner), *id, number(periods)]);
-        self.send(account, "the renewal", rent, &input)
+        self.send(account, "the renewal", rent, &input, nonce)
     }
 
     /// Chunk `index` of the file `id`.
@@ -284,16 +301,27 @@ impl Upload<'_> {
         };
         account.settle()?;
         let mut sent = 0;
+        let (mut requested, mut confirmed) = (false, false);
         let ends_at = loop {
+            let seen = account.nonce("latest")?;
             let status = storage.status(&owner, &id)?;
+            // Nothing that ran is paid for again because it does not show.
+            if (status.state == 0 && requested) || (status.state == 1 && confirmed) {
+                return Err(format!(
+                    "the transactions for {} ran, but the node does not show what they did",
+                    data(&id)
+                ));
+            }
+            if status.state != 0 && status.length != length {
+                return Err(storage.stranger());
+            }
             match status.state {
-                0 => {
-                    self.request(&account, &storage, &id, &root)?;
-                }
+                0 => requested = self.request(&account, &storage, &id, &root, seen)?,
                 1 if status.ends_at > node.time()?.into() => {
                     sent += self.chunks(&account, &storage, &id, &leaves)?;
                     let confirm = encode(CONFIRM, &[padded(&owner), id]);
-                    storage.send(&account, "the confirmation", 0, &confirm)?;
+                    let seen = account.nonce("latest")?;
+                    confirmed = storage.send(&account, "the confirmation", 0, &confirm, seen)?;
                 }
                 2 => break status.ends_at,
                 _ => {
@@ -319,6 +347,7 @@ impl Upload<'_> {
         storage: &Storage<'_>,
         id: &Hash,
         root: &Hash,
+        seen: u64,
     ) -> Result<bool, String> {
         let owner = account.address();
         let length = self.content.len() as u128;
@@ -332,7 +361,7 @@ impl Upload<'_> {
         }
         // The nonce makes it an id of its own: a file whose hold ended can be
         // requested again.
-        let nonce = number(account.nonce("latest")?.into());
+        let nonce = number(seen.into());
         let request = [
             keccak256(&[&b"orange file put"[..], id, &nonce].concat()),
             number(length),
@@ -340,8 +369,16 @@ impl Upload<'_> {
             periods,
             number(self.auto_renew.into()),
         ];
-        let cost = word(&quote, 1) + word(&quote, 2);
-        storage.send(account, "the request", cost, &encode(REQUEST, &request))
+        let cost = word(&quote, 1)
+            .checked_add(word(&quote, 2))
+            .ok_or_else(|| storage.stranger())?;
+        storage.send(
+            account,
+            "the request",
+            cost,
+            &encode(REQUEST, &request),
+            seen,
+        )
     }
 
     /// Sends the chunks the chain does not hold until it holds them all; how
@@ -499,8 +536,12 @@ fn change(args: &[String]) -> Result<String, String> {
     };
     let name = data(&id);
     let mut sent = false;
+    // Of `renew`: until when, by the clock as it was first read, or a period
+    // more would be due for the seconds the first one takes to be bought.
+    let mut until = None;
     account.settle()?;
     loop {
+        let nonce = account.nonce("latest")?;
         let hold = storage.status(&owner, &id)?;
         let now = u128::from(node.time()?);
         if hold.state == 0 {
@@ -513,12 +554,17 @@ fn change(args: &[String]) -> Result<String, String> {
                 )),
             };
         }
-        let ran = match act {
+        let end = *until.get_or_insert(now + u128::from(days) * 86_400);
+        if sent && !(act == "renew" && hold.ends_at >= end) {
+            return Err(format!(
+                "the transaction to {act} {name} ran, but the node does not show what it did"
+            ));
+        }
+        sent = match act {
             "renew" => {
                 if hold.state == 1 {
                     return Err(format!("{name} is not stored yet: `orange file put` it"));
                 }
-                let end = now + u128::from(days) * 86_400;
                 if hold.ends_at >= end {
                     let how = if sent { "renewed" } else { "nothing was sent" };
                     return Ok(format!(
@@ -526,21 +572,21 @@ fn change(args: &[String]) -> Result<String, String> {
                         hold.ends_at
                     ));
                 }
-                storage.renew(&account, &id, (end - hold.ends_at).div_ceil(PERIOD))?
+                storage.renew(&account, &id, (end - hold.ends_at).div_ceil(PERIOD), nonce)?
             }
-            "remove" => storage.send(&account, "the removal", 0, &encode(REMOVE, &[id]))?,
+            "remove" => storage.send(&account, "the removal", 0, &encode(REMOVE, &[id]), nonce)?,
             _ => {
-                let from = hold.ends_at + if hold.state == 1 { 0 } else { GRACE };
+                let grace = if hold.state == 1 { 0 } else { GRACE };
+                let from = hold.ends_at.saturating_add(grace);
                 if now < from {
                     return Err(format!(
                         "{name} can be released from unix time {from}, and it is {now}"
                     ));
                 }
                 let input = encode(RELEASE, &[padded(&owner), id]);
-                storage.send(&account, "the release", 0, &input)?
+                storage.send(&account, "the release", 0, &input, nonce)?
             }
         };
-        sent |= ran;
     }
 }
 

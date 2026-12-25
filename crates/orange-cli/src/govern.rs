@@ -141,16 +141,21 @@ pub struct Open {
 
 impl Open {
     fn read(v: &Value) -> Result<Open, String> {
-        let bytes = |name: &str| v[name].as_str().and_then(|s| parse_hex(s).ok());
-        let target = bytes("target")
-            .and_then(|b| b.try_into().ok())
-            .unwrap_or_default();
-        let data = bytes("data").unwrap_or_default();
+        // Whoever votes goes by what is read here: nothing is made up.
+        let bad = |name: &str| format!("a proposal whose {name} is {}", v[name]);
+        let bytes = |name: &str| {
+            let read = v[name].as_str().and_then(|s| parse_hex(s).ok());
+            read.ok_or_else(|| bad(name))
+        };
+        let target = bytes("target")?.try_into().map_err(|_| bad("target"))?;
+        let data = bytes("data")?;
         let gas = quantity(&v["gas"])?;
         let action = if v["call"] == true {
+            let value = v["value"].as_str().and_then(|s| s.strip_prefix("0x"));
+            let value = value.and_then(|s| u128::from_str_radix(s, 16).ok());
             Call::SubmitCall {
                 target,
-                value: 0,
+                value: value.ok_or_else(|| bad("value"))?,
                 gas,
                 data,
             }
@@ -235,12 +240,14 @@ fn authorized(account: &Account<'_>, governance: &Value) -> Result<(), String> {
     ))
 }
 
-/// Sends a governance call, with the gas it needs besides `more`.
+/// Sends a governance call, with the gas it needs besides `more`; see
+/// [`Account::send`] for `seen`.
 fn send(
     account: &Account<'_>,
     what: &str,
     call: &Call,
     more: u64,
+    seen: u64,
 ) -> Result<Option<Value>, String> {
     let input = call.encode();
     let request = CallRequest {
@@ -254,7 +261,7 @@ fn send(
         gas: orange_rpc::call::min_gas(&request) + more,
         input: &input,
     };
-    account.send(what, &tx)
+    account.send(what, &tx, seen)
 }
 
 /// How to vote on proposal `id`, and to execute it.
@@ -264,8 +271,8 @@ fn next(account: &Account<'_>, id: u64) -> String {
 }
 
 /// Submits `action` unless `done` says that it is in force or a proposal of
-/// the same is open; `ready` runs before it is sent, and only then. What it
-/// did or found, and whether it is in force.
+/// the same is open; `ready` runs before it is sent, and only then, and says
+/// how many transactions it sent. What it did or found, and whether it is in force.
 ///
 /// # Errors
 /// If the account may not submit it, or it fails.
@@ -274,11 +281,12 @@ pub fn submit(
     what: &str,
     action: &Call,
     done: &dyn Fn() -> Result<bool, String>,
-    ready: &dyn Fn(&[Open]) -> Result<(), String>,
+    ready: &dyn Fn(&[Open]) -> Result<u64, String>,
 ) -> Result<(String, bool), String> {
     account.settle()?;
     let mut sent = None;
     loop {
+        let seen = account.nonce("latest")?;
         if done()? {
             let how = sent.map_or("already, nothing was sent".to_owned(), |hash| {
                 format!("by transaction {hash}")
@@ -303,8 +311,9 @@ pub fn submit(
         }
         let governance = account.node.call("orange_getGovernance", &json!([]))?;
         authorized(account, &governance)?;
-        ready(&open)?;
-        sent = send(account, what, action, 0)?.map(|receipt| {
+        // What `ready` sends itself is the account's too.
+        let staged = ready(&open)?;
+        sent = send(account, what, action, 0, seen + staged)?.map(|receipt| {
             receipt["transactionHash"]
                 .as_str()
                 .unwrap_or("?")
@@ -339,6 +348,7 @@ fn vote(account: &Account<'_>, id: u64, support: bool) -> Result<String, String>
     let me = data(&account.address());
     let mut sent = false;
     loop {
+        let seen = account.nonce("latest")?;
         let (open, v) = match proposal(account.node, id) {
             Ok(Found::Open(open, v)) => (open, v),
             Ok(Found::Executed(at)) if sent => {
@@ -363,22 +373,40 @@ fn vote(account: &Account<'_>, id: u64, support: bool) -> Result<String, String>
         }
         // What is voted on, for whoever reads along.
         eprintln!("{}", gov::meaning(&open.action));
+        if sent {
+            return Err(format!(
+                "the vote on proposal {id} ran, but the node does not show it: {}",
+                open.stands()
+            ));
+        }
         let ballot = Call::Vote { id, support };
-        sent |= send(account, "the vote", &ballot, 0)?.is_some();
+        sent = send(account, "the vote", &ballot, 0, seen)?.is_some();
     }
 }
 
 /// Executes proposal `id`, unless it was.
 fn execute(account: &Account<'_>, id: u64) -> Result<String, String> {
     account.settle()?;
-    let mut how = "already, nothing was sent";
+    let mut sent = false;
     loop {
+        let seen = account.nonce("latest")?;
         let open = match proposal(account.node, id)? {
             Found::Open(open, _) => open,
             Found::Executed(at) => {
+                let how = if sent {
+                    "by this command"
+                } else {
+                    "already, nothing was sent"
+                };
                 return Ok(format!("proposal {id} was executed at height {at}, {how}"));
             }
         };
+        if sent {
+            return Err(format!(
+                "the execution ran, but the node shows no effect: {}",
+                open.stands()
+            ));
+        }
         let (_, height) = heights(account.node)?;
         if !open.passed || height + 1 < open.executable_at {
             return Err(format!(
@@ -386,9 +414,10 @@ fn execute(account: &Account<'_>, id: u64) -> Result<String, String> {
                 open.stands()
             ));
         }
-        if send(account, "the execution", &Call::Execute { id }, open.gas)?.is_some() {
-            how = "by this command";
-        }
+        // What is executed, for whoever reads along.
+        eprintln!("{}", gov::meaning(&open.action));
+        let call = Call::Execute { id };
+        sent = send(account, "the execution", &call, open.gas, seen)?.is_some();
     }
 }
 
@@ -406,7 +435,7 @@ fn set_lane(account: &Account<'_>, action: &Call) -> Result<String, String> {
                 lane.max_txs
             ));
         }
-        Ok(())
+        Ok(0)
     };
     submit(account, "the bulk lane", action, &done, &ready).map(|(text, _)| text)
 }
