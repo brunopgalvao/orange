@@ -1382,6 +1382,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn calls_encode_canonically() {
         let calls = [
             Call::Submit {
