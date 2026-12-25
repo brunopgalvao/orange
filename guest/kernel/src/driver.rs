@@ -62,6 +62,9 @@ const AHEAD_PER_SIGNER: usize = 16;
 /// Whether the outstanding sync request was sent for a message nobody
 /// known signed, so any verified trigger may replace it.
 const WEAK_SYNC_KEY: &[u8] = b"simplex/weak_sync";
+/// The last tip found to link to the finalized head through proposals this
+/// node holds (spec 08 §7a), so that a longer chain on it is not walked again.
+const LINKED_KEY: &[u8] = b"simplex/linked";
 /// The height a restarted node re-executes its own finalized blocks up to
 /// (spec 08 §7), while it does; 0 or absent otherwise.
 const REPLAY_KEY: &[u8] = b"simplex/replay";
@@ -937,6 +940,7 @@ impl Ctx {
                 } else {
                     self.count(KIND_VOTE, view, validator, signed);
                 }
+                self.sync_if_unlinked();
             }
             ConsensusMessage::Finalize {
                 view,
@@ -952,7 +956,10 @@ impl Ctx {
             ConsensusMessage::Certificate {
                 certificate,
                 proposal,
-            } => self.on_certificate(certificate, proposal),
+            } => {
+                self.on_certificate(certificate, proposal);
+                self.sync_if_unlinked();
+            }
             ConsensusMessage::Dkg { envelope } => {
                 for envelope in dkg::receive(self.chain_id, envelope, self.sends_dkg()) {
                     self.broadcast(&ConsensusMessage::Dkg { envelope });
@@ -1925,6 +1932,45 @@ impl Ctx {
         persist::get(&key(b"final/", &[&self.s.finalized_height.to_le_bytes()])).unwrap_or(ZERO)
     }
 
+    /// Asks for finalized blocks when a proposal between the finalized head
+    /// and the tip is missing here (spec 08 §7a). A peer's certificates can
+    /// make its tip this node's without the blocks below it, and while no
+    /// quorum is alive nothing else would ask for them. Checked at every
+    /// vote, not only when the tip moves, because entering a view or an epoch
+    /// abandons the request. A node re-executing its own blocks is not behind
+    /// what it holds, and asks once that is over.
+    fn sync_if_unlinked(&mut self) {
+        let next = self.s.finalized_height + 1;
+        if self.s.tip_height <= next
+            || self.sync_outstanding(false)
+            || persist::get::<u64>(REPLAY_KEY).unwrap_or(0) != 0
+        {
+            return;
+        }
+        let linked: Hash = persist::get(LINKED_KEY).unwrap_or(ZERO);
+        if self.s.tip_hash == linked {
+            return;
+        }
+        let mut hash = self.s.tip_hash;
+        while hash != linked {
+            let Some(p) = Self::proposal(&hash) else {
+                self.request_sync();
+                return;
+            };
+            if p.height <= next {
+                break;
+            }
+            hash = p.parent;
+        }
+        persist::set(LINKED_KEY, &self.s.tip_hash);
+    }
+
+    /// Whether a sync request is outstanding that a trigger, `weak` or not,
+    /// does not replace.
+    fn sync_outstanding(&self, weak: bool) -> bool {
+        self.s.sync_pending && (weak || !persist::get::<bool>(WEAK_SYNC_KEY).unwrap_or(false))
+    }
+
     /// Asks the peer of the current input for finalized blocks past ours.
     fn request_sync(&mut self) {
         self.send_sync(false);
@@ -1936,7 +1982,7 @@ impl Ctx {
     /// unverifiable messages and never answers cannot hold up catch-up.
     fn send_sync(&mut self, weak: bool) {
         let Some(peer) = self.peer else { return };
-        if self.s.sync_pending && (weak || !persist::get::<bool>(WEAK_SYNC_KEY).unwrap_or(false)) {
+        if self.sync_outstanding(weak) {
             return;
         }
         persist::set(WEAK_SYNC_KEY, &weak);
@@ -2216,6 +2262,8 @@ pub fn step(input: &Input) -> Seq<Effect> {
                     .max(persist::get(REPLAY_KEY).unwrap_or(0));
             if remembered > executed {
                 c.s.finalized_height = executed;
+                // Found with a higher finalized head: what is between is not known.
+                persist::set(LINKED_KEY, &ZERO);
             } else if executed > c.s.finalized_height {
                 // Chain state is ahead of what the tables remember (a restart
                 // between a block's write and the driver's, or a snapshot): the
