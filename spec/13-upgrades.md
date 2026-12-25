@@ -369,7 +369,7 @@ Under the key track, the key submits `setMode(1)`; the action fails unless the r
 | `gov/open` | `vec<OpenProposal { id: u64, due: u64, proposer: [20], fast_track: bool }>`, the open proposals in id order, `due` the next height the end of a block must look at each (its voting end, then its expiry), with each one's proposer and track, so that a submission counts the bounds of §9.3 without reading the proposals |
 | `gov/proposal/` ‖ id (big-endian u64) | `Proposal` |
 | `gov/vote/` ‖ id ‖ validator id | `bool`, the validator's vote |
-| `gov/voters/` ‖ id | `vec<[32]>`, the validators that voted, so pruning finds every vote |
+| `gov/voters/` ‖ id | `vec<[32]>`, the validators that voted, so pruning finds every vote; past one storage value it is kept in pieces (15 §7.1) |
 | `gov/ballot/` ‖ id ‖ address | `u32`, where the delegator's vote is kept |
 | `gov/ballots/` ‖ id | `u32`, how many delegators voted |
 | `gov/ballot_at/` ‖ id ‖ index (big-endian u32) | `BallotEntry { delegator: [20], support: bool }`, the delegators' votes in the order they first voted |

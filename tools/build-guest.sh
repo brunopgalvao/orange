@@ -9,7 +9,9 @@
 # the `upgrade-test` feature, the next kernel version the upgrade tests switch to.
 # The example module `counter` (spec 16) becomes the module tests' fixture,
 # the bridge's two modules (spec 18) the bridge tests', and `file-store`
-# (spec 24) the file tests'. The kernel embeds
+# (spec 24) the file tests'. `kernel_running.orange` is not built here: it is
+# the older kernel the upgrade tests start a chain on, and stays as it is
+# (crates/orange-node/tests/upgrade.rs says when to replace it). The kernel embeds
 # contracts/build/EthereumInbox.bin-runtime: run tools/build-contracts.sh first
 # when the contracts change.
 #

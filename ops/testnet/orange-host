@@ -12,7 +12,9 @@
 #                           hash the kernel computes is ORANGE_GENESIS_HASH
 #   run                     check-config, then exec the node in the foreground
 #                           (systemd, container); exits 78 when the check
-#                           fails, which starting again would not mend
+#                           fails, which starting again would not mend, and
+#                           1 when the nodes of ORANGE_TRUST_FROM give no
+#                           key to trust, which starting again may
 #   start | stop | restart  through systemd, or as a background process;
 #                           nothing is started, and restart stops nothing,
 #                           when check-config fails
@@ -174,7 +176,9 @@ node_args() {
         printf '%s\n' --sync-from-peers
         local trust=${ORANGE_TRUST_KEY:-}
         if [ -z "$trust" ] && [ -n "${ORANGE_TRUST_FROM:-}" ]; then
-            trust=$("$ORANGE_BIN" snapshot trust-key --rpc "$ORANGE_TRUST_FROM")
+            # Said here: `set -e` does not reach into the $(node_args) of `run`.
+            trust=$("$ORANGE_BIN" snapshot trust-key --rpc "$ORANGE_TRUST_FROM") ||
+                die "no key to trust from ORANGE_TRUST_FROM=$ORANGE_TRUST_FROM: orange snapshot trust-key failed"
         fi
         [ -z "$trust" ] || printf '%s\n' --trust-key "$trust"
     fi
@@ -405,8 +409,10 @@ case "$command" in
             mkdir -p "$DATA"
             : >"$DATA/joining"
         fi
+        # Not read from <(node_args), whose failure nothing would notice.
+        words=$(node_args)
         args=()
-        while IFS= read -r word; do args+=("$word"); done < <(node_args)
+        while IFS= read -r word; do args+=("$word"); done < <(printf '%s\n' "$words")
         exec "${args[@]}"
         ;;
     start) start ;;
