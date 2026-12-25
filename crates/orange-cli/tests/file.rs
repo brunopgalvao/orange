@@ -475,6 +475,34 @@ fn mistakes_on_the_command_line_are_named() {
 }
 
 #[test]
+fn the_command_puts_a_file() {
+    let (content, chain) = three();
+    let (rpc, chain) = serve(chain);
+    let dir = Scratch::dir("file", "put");
+    let (file, key) = (dir.join("file"), dir.join("key"));
+    std::fs::write(&file, &content).unwrap();
+    std::fs::write(&key, "11".repeat(32)).unwrap();
+    let (file, key) = (file.to_str().unwrap(), key.to_str().unwrap());
+    let line = [
+        "orange",
+        "file",
+        "put",
+        "--file",
+        file,
+        "--key-file",
+        key,
+        "--storage",
+        STORAGE,
+        "--rpc",
+        &rpc,
+        "--auto-renew",
+    ];
+    run(&line.map(str::to_owned)).unwrap();
+    let chain = chain.lock().unwrap();
+    assert_eq!((chain.state, chain.received), (2, 0b111));
+}
+
+#[test]
 fn a_short_chunk_claims_little_of_the_lane() {
     assert_eq!((put_gas(1), put_gas(CHUNK_LEN)), (250_038, 2_750_000));
 }
