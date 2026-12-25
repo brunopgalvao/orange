@@ -103,6 +103,20 @@ fn landed(receipt: &Value, what: &str) -> Result<u64, String> {
     quantity(&receipt["blockNumber"])
 }
 
+/// What the chain's block numbers are ahead of its heights, and the head's
+/// height (spec 20 §3.7). A node of a release before `orange_status` is on a
+/// chain without an ancestor, whose block numbers are heights.
+fn heights(rpc: &str) -> Result<(u64, u64), String> {
+    match call(rpc, "orange_status", &json!([])) {
+        Ok(status) => Ok((quantity(&status["base"])?, quantity(&status["height"])?)),
+        Err(e) if e.contains("method not found") => {
+            let head = quantity(&call(rpc, "eth_blockNumber", &json!([]))?)?;
+            Ok((0, head))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Stages `code` and proposes it; see the module documentation.
 ///
 /// # Errors
@@ -140,7 +154,7 @@ pub fn submit(
     }
     // Receipts count in block numbers, the kernel's activation heights in
     // heights, which are `base` below them (spec 20 §3.7).
-    let base = quantity(&call(rpc, "orange_status", &json!([]))?["base"])?;
+    let (base, _) = heights(rpc)?;
     let chain_id = quantity(&call(rpc, "eth_chainId", &json!([]))?)?;
     let gas_price = u128::from(quantity(&call(rpc, "eth_gasPrice", &json!([]))?)?);
     let account = json!([data(&sender), "pending"]);
@@ -170,7 +184,7 @@ pub fn submit(
     let mut slack = SLACK;
     let mut resent = 0;
     let (proposed_at, activation_height) = loop {
-        let head = quantity(&call(rpc, "orange_status", &json!([]))?["height"])?;
+        let (_, head) = heights(rpc)?;
         let activation_height = head + delay + slack;
         let propose = Action::Propose {
             code_hash,

@@ -593,6 +593,54 @@ fn the_client_names_every_bad_answer() {
     assert!(client::status("127.0.0.1:1").is_err());
 }
 
+/// A node of a release before `orange_status` is on a chain without an
+/// ancestor: its block numbers are heights, and an upgrade is what moves such
+/// a network on.
+#[test]
+fn an_upgrade_is_proposed_to_a_node_that_does_not_know_orange_status() {
+    let key = parse_key(STRANGER).unwrap();
+    let result = |v: String| http(&format!(r#"{{"jsonrpc":"2.0","id":1,"result":{v}}}"#));
+    let quantity = |n: u64| result(format!(r#""{n:#x}""#));
+    let receipt = |block: u64| result(format!(r#"{{"status":"0x1","blockNumber":"{block:#x}"}}"#));
+    let error = |code: i64, message: &str| {
+        http(&format!(
+            r#"{{"jsonrpc":"2.0","id":1,"error":{{"code":{code},"message":"{message}"}}}}"#
+        ))
+    };
+    let status = result(format!(
+        r#"{{"pending":null,"params":{{"governance":"{}","minDelay":2}}}}"#,
+        data(&client::address(&key))
+    ));
+    let unknown = error(-32601, "method not found: orange_status");
+    let hash = result(r#""0xabc""#.to_owned());
+    let submit = |replies: Vec<&'static str>| {
+        let node = fake_node(replies, None);
+        orange_cli::upgrade::submit(&node, &key, b"a kernel", None, 0, Duration::from_secs(30))
+    };
+    let report = submit(vec![
+        status,
+        unknown,
+        quantity(4),
+        quantity(1337),
+        quantity(1_000_000_000),
+        quantity(0),
+        hash,
+        receipt(5),
+        unknown,
+        quantity(5),
+        hash,
+        receipt(6),
+    ])
+    .unwrap();
+    assert!(
+        report.ends_with("in blocks 5..5\nproposed   block 6\nactivation 9"),
+        "{report}"
+    );
+    // Any other error is the node's, and ends the command.
+    let failed = submit(vec![status, error(-32000, "out of order")]).unwrap_err();
+    assert!(failed.ends_with("orange_status: out of order"), "{failed}");
+}
+
 #[test]
 fn a_proposal_that_lands_too_late_is_sent_again_with_more_slack() {
     let key = parse_key(STRANGER).unwrap();
