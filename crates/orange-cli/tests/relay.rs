@@ -536,7 +536,8 @@ fn wave(nets: &[Net; 2], from: usize, sent: &mut Vec<Sent>) {
     add(&lost, true, true);
 }
 
-/// The long form: about five minutes.
+/// The long form: about fourteen minutes in a debug build, whose nodes take
+/// seconds for a full block.
 #[test]
 #[ignore = "runs eight nodes for minutes"]
 fn two_relayers_through_full_blocks_and_restarts() {
@@ -615,7 +616,13 @@ fn two_relayers_through_full_blocks_and_restarts() {
     assert!(nets[0].current(&nets[1]) || nets[1].current(&nets[0]));
     for n in 0..2 {
         let log = std::fs::read_to_string(dir.join(format!("relay-{n}.log"))).unwrap();
-        let count = |what: &str| log.matches(what).count();
+        let done = |line: &&str| !line.contains("reverted, not done");
+        let count = |what: &str| {
+            log.lines()
+                .filter(done)
+                .filter(|l| l.contains(what))
+                .count()
+        };
         eprintln!(
             "relayer {n}: {} roots, {} key sets, {} delivered, {} timed out, {} confirmed, {} reverted",
             count("submitted"),
@@ -623,7 +630,7 @@ fn two_relayers_through_full_blocks_and_restarts() {
             count("delivered"),
             count("timed out"),
             count("confirmed"),
-            count("reverted"),
+            log.matches("reverted, not done").count(),
         );
     }
 }
