@@ -92,7 +92,8 @@ fn files_are_stored_on_a_network_of_processes() {
 fn the_validators_vote(net: &Net) {
     let validators: Vec<_> = (0..4).map(|i| net.validator(i)).collect();
     net.fund(&validators.iter().map(address).collect::<Vec<_>>());
-    net.govern(&["set-params", "20", "3", "5000", "0"]);
+    // Long enough to recompile the module twice on a busy machine meanwhile.
+    net.govern(&["set-params", "60", "3", "5000", "0"]);
     net.govern(&["set-mode", "stake"]);
     net.level(0);
     let gateway = data(&net.storage);
