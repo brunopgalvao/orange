@@ -6,12 +6,13 @@
 //! any change never verifies to a different answer; and proof decoding is
 //! canonical on random bytes. See `orange-fuzz` for the long mode.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 use orange_fuzz::{Rng, evolve, zero_seeds};
 use orange_trie::{
-    EMPTY, Hash, HashFn, NodeSource, Proof, SortedRoot, Trie, bit, branch_hash, keccak256,
+    BRANCH_TAG, EMPTY, Hash, HashFn, NodeSource, Proof, SortedRoot, Stored, Trie, bit, branch_hash,
+    keccak256, node_halves,
 };
 
 /// A hash that is the identity, zero-padded, on inputs up to 32 bytes, so
@@ -26,13 +27,55 @@ fn short(data: &[u8]) -> Hash {
     }
 }
 
-/// Nodes by hash, as a store keeps them.
+/// Nodes by place, as a store keeps them, and the last place given.
 #[derive(Default)]
-struct Nodes(Mutex<HashMap<Hash, Vec<u8>>>);
+struct Nodes(Mutex<(BTreeMap<u64, Stored>, u64)>);
 
 impl NodeSource for Nodes {
-    fn node(&self, hash: &Hash) -> Option<Vec<u8>> {
-        self.0.lock().unwrap().get(hash).cloned()
+    fn node(&self, _: &Hash, at: u64) -> Option<Stored> {
+        self.0.lock().unwrap().0.get(&at).copied()
+    }
+}
+
+impl Nodes {
+    /// Commits `new` over `old` as a store does: the nodes `new` has over
+    /// it placed and kept, the ones it has not dropped.
+    fn commit(&self, old: &Trie, new: &Trie) {
+        let fresh = new.fresh();
+        {
+            let (nodes, last) = &mut *self.0.lock().unwrap();
+            for node in &fresh {
+                *last += 1;
+                node.place(*last);
+            }
+            nodes.extend(fresh.iter().map(|node| (node.at(), node.stored())));
+        }
+        // Taken before the lock: the comparison loads nodes.
+        let gone = old.gone_in(new);
+        let (nodes, _) = &mut *self.0.lock().unwrap();
+        for at in gone {
+            assert!(nodes.remove(&at).is_some(), "{at} dropped twice");
+        }
+    }
+
+    /// Asserts that the nodes kept are those `trie` reaches and no others.
+    fn check(&self, trie: &Trie) {
+        let (nodes, _) = &*self.0.lock().unwrap();
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![(trie.root(), trie.root_at())];
+        while let Some((hash, at)) = stack.pop() {
+            if hash == EMPTY {
+                continue;
+            }
+            let node = nodes.get(&at).expect("a reachable node is kept");
+            assert_eq!(keccak256(&node.preimage), hash);
+            assert!(seen.insert(at), "{at} reached twice");
+            if node.preimage[0] == BRANCH_TAG {
+                let (left, right) = node_halves(&node.preimage);
+                stack.extend([(left, node.children.0), (right, node.children.1)]);
+            }
+        }
+        assert!(seen.iter().eq(nodes.keys()), "a node nothing reaches");
     }
 }
 
@@ -52,13 +95,23 @@ fn key(r: &mut Rng, identity: bool) -> Vec<u8> {
     }
 }
 
-/// The sorted-stream root of `entries` (path to value hash), storing
-/// every node it completes in `nodes`.
-fn stream_root(hash: HashFn, entries: &BTreeMap<Hash, Hash>, nodes: &Nodes) -> Hash {
+/// The sorted-stream root of `entries` (path to value hash), storing every
+/// node it completes in `nodes`, children first; the root and its place.
+fn stream_root(hash: HashFn, entries: &BTreeMap<Hash, Hash>, nodes: &Nodes) -> (Hash, u64) {
     let mut root = SortedRoot::new(hash);
-    let mut store = nodes.0.lock().unwrap();
-    let mut keep = |h: &Hash, pre: &[u8; 65]| {
-        store.insert(*h, pre.to_vec());
+    let (store, last) = &mut *nodes.0.lock().unwrap();
+    let mut placed: HashMap<Hash, u64> = HashMap::from([(EMPTY, 0)]);
+    let mut keep = |h: &Hash, preimage: &[u8; 65]| {
+        let children = if preimage[0] == BRANCH_TAG {
+            let (left, right) = node_halves(preimage);
+            (placed[&left], placed[&right])
+        } else {
+            (0, 0)
+        };
+        *last += 1;
+        placed.insert(*h, *last);
+        let preimage = *preimage;
+        store.insert(*last, Stored { preimage, children });
     };
     for (path, value_hash) in entries {
         root.push(*path, *value_hash, &mut keep).unwrap();
@@ -67,7 +120,8 @@ fn stream_root(hash: HashFn, entries: &BTreeMap<Hash, Hash>, nodes: &Nodes) -> H
     if let Some((last, _)) = entries.iter().next_back() {
         assert!(root.push(*last, EMPTY, &mut keep).is_err());
     }
-    root.finish(&mut keep)
+    let root = root.finish(&mut keep);
+    (root, placed[&root])
 }
 
 /// A proof's answer must be the truth whenever it verifies.
@@ -107,7 +161,7 @@ fn trie_forms_agree_under_random_edits() {
         assert_eq!(trie.len(), model.len());
         let entries: BTreeMap<Hash, Hash> = model.iter().map(|(k, v)| (hash(k), hash(v))).collect();
         let nodes = Arc::new(Nodes::default());
-        let root = stream_root(hash, &entries, &nodes);
+        let (root, at) = stream_root(hash, &entries, &nodes);
         assert_eq!(root, trie.root());
 
         // A subtree's hash at the depth its paths share, lifted to the
@@ -135,7 +189,9 @@ fn trie_forms_agree_under_random_edits() {
 
         // The same trie loaded on demand from the streamed nodes, then both
         // edited the same way.
-        let mut lazy = Trie::from_root(root, model.len(), hash, nodes.clone());
+        let mut lazy = Trie::from_root(root, at, model.len(), hash, nodes.clone());
+        let mut saved = lazy.clone();
+        nodes.check(&saved);
         for _ in 0..r.below(30) {
             let k = key(r, identity);
             let truth = model.get(&k).map(|v| hash(v));
@@ -153,17 +209,27 @@ fn trie_forms_agree_under_random_edits() {
             }
             assert_eq!(lazy.root(), trie.root());
             assert_eq!(lazy.len(), model.len());
-            // Store what the edit changed, as a store does, so the next
-            // load of this root finds every node.
-            let mut store = nodes.0.lock().unwrap();
-            for n in lazy.path_nodes(&k) {
-                if let Some(pre) = n.preimage {
-                    assert_eq!(hash(&pre), n.hash);
-                    store.insert(n.hash, pre.to_vec());
+            // Commit now and then, as a store does, several edits at once:
+            // it then holds the new trie's nodes and nothing else.
+            if r.chance(1, 3) {
+                nodes.commit(&saved, &lazy);
+                nodes.check(&lazy);
+                // Go on from memory, or from the store alone.
+                if r.chance(1, 2) {
+                    lazy = Trie::from_root(
+                        lazy.root(),
+                        lazy.root_at(),
+                        model.len(),
+                        hash,
+                        nodes.clone(),
+                    );
                 }
+                saved = lazy.clone();
             }
         }
-        let reloaded = Trie::from_root(lazy.root(), model.len(), hash, nodes);
+        nodes.commit(&saved, &lazy);
+        nodes.check(&lazy);
+        let reloaded = Trie::from_root(lazy.root(), lazy.root_at(), model.len(), hash, nodes);
         for (k, v) in &model {
             assert_eq!(reloaded.get(k), Some(hash(v)));
         }

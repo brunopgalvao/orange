@@ -155,7 +155,7 @@ Chain state is a key-value store committed by a sparse binary Merkle trie over k
 
 **The chain store.** Each node keeps one file on disk, in redb:
 
-- **Contents.** The flat state, content-addressed trie nodes with a reference count per kept root, the history of every key and a block log.
+- **Contents.** The flat state, the trie nodes behind every kept root, laid out in the order blocks wrote them, the history of every key and a block log.
 - **Writes.** Each block is sealed in one transaction, synced before the node goes on. A block is never half-written; a failed write halts the node instead.
 - **Restarts.** A restarted node opens at the block it had executed and executes nothing again. Reopening took 15 to 18 ms in tests with up to 20 000 accounts.
 - **History.** The node keeps the state of the last 1 024 blocks by default, or every block in archive mode, and prunes the rest.

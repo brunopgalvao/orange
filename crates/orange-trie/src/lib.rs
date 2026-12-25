@@ -24,7 +24,7 @@ mod trie;
 
 pub use proof::{Proof, ProofError, TERMINAL_EMPTY, TERMINAL_LEAF, Terminal};
 pub use sorted::{OutOfOrder, SortedRoot};
-pub use trie::{NodeSource, PathNode, Trie};
+pub use trie::{Fresh, NodeSource, Stored, Trie};
 
 /// A 32-byte digest: a path, a value hash or a node hash.
 pub type Hash = [u8; 32];
