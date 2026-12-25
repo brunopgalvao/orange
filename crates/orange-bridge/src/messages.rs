@@ -191,7 +191,9 @@ impl SlotValue {
         // The array leaves out the sibling count the encoding begins with.
         let siblings = u16::try_from(elements.len().checked_sub(1)?).ok()?;
         let mut proof = siblings.to_le_bytes().to_vec();
-        elements.iter().for_each(|e| proof.extend_from_slice(e));
+        for element in elements {
+            proof.extend_from_slice(element);
+        }
         let key = [b"slot/", &account[..], &slot[..]].concat();
         let decoded = Proof::decode(&proof).ok()?;
         let found = decoded.verify(keccak256, root, &key).ok()?;

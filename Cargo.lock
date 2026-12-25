@@ -2229,6 +2229,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "orange-relay"
+version = "0.0.1"
+dependencies = [
+ "k256",
+ "orange-abi",
+ "orange-bls",
+ "orange-bridge",
+ "orange-eth",
+ "orange-ethlc",
+ "orange-host",
+ "orange-node",
+ "orange-recompile",
+ "orange-rlp",
+ "orange-rpc",
+ "orange-scratch",
+ "orange-trie",
+ "revm",
+ "serde_json",
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "orange-rlp"
 version = "0.0.1"
 dependencies = [
