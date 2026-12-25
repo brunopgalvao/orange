@@ -126,11 +126,11 @@ fn no_height_makes_the_search_long() {
     finalize(&mut node, 2 + MAX_SEARCH);
     let found = submission_covering(&mut node, 0).unwrap();
     assert_eq!(found.unwrap().anchor_height, 2);
-    finalize(&mut node, top);
-    let started = Instant::now();
+    // One block further it is out of reach: no more heights are looked at.
+    finalize(&mut node, 3 + MAX_SEARCH);
     assert_eq!(submission_covering(&mut node, 0).unwrap(), None);
-    // The whole chain took a fifth of a second in a release build.
-    assert!(started.elapsed().as_millis() < 100);
+    finalize(&mut node, top);
+    assert_eq!(submission_covering(&mut node, 0).unwrap(), None);
 }
 
 /// The time of one search over a full window of full blocks. `cargo test
