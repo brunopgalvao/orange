@@ -233,17 +233,15 @@ mod tests {
             }
             let (root, nodes) = streamed(&sorted(&entries));
             assert_eq!(root, trie.root(), "{n} entries");
-            // Every node on every key's path was handed out, and nothing else:
-            // what a store writes is exactly the trie.
-            let mut on_paths = BTreeMap::new();
-            for (k, _) in &entries {
-                for node in trie.path_nodes(k) {
-                    if let Some(preimage) = node.preimage {
-                        on_paths.insert(node.hash, preimage);
-                    }
-                }
-            }
-            assert_eq!(nodes, on_paths, "{n} entries");
+            // Every node of the trie was handed out, and nothing else: what a
+            // store writes is exactly the trie.
+            let built: BTreeMap<Hash, [u8; NODE_LEN]> = trie
+                .fresh()
+                .iter()
+                .map(|node| node.stored().preimage)
+                .map(|preimage| (keccak256(&preimage), preimage))
+                .collect();
+            assert_eq!(nodes, built, "{n} entries");
         }
     }
 

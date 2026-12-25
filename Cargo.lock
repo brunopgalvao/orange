@@ -2270,6 +2270,7 @@ dependencies = [
  "k256",
  "orange-abi",
  "orange-bls",
+ "orange-fuzz",
  "orange-host",
  "orange-scratch",
  "orange-trie",

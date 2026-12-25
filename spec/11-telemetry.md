@@ -68,7 +68,7 @@ Names follow EIP-2159 where it defines a metric (`ethereum_*`); every other name
 | `orange_store_size_bytes` | gauge | — | Size of the chain store file on disk (22 §4). Absent on a node that keeps its state in memory, as are the three below. |
 | `orange_store_write_bytes_total` | counter | — | Bytes of keys, values and trie nodes the chain store wrote since the node opened; per block, its write amplification (22 §8). |
 | `orange_store_versions` | gauge | — | Block versions the chain store keeps the state of (20 §5.1). |
-| `orange_store_nodes` | gauge | — | Trie nodes the chain store holds over every kept root. |
+| `orange_store_nodes` | gauge | — | Trie nodes the chain store holds: those the kept roots reach, and those only older versions reached until a prune drops them (22 §3.2). |
 
 Label values:
 
