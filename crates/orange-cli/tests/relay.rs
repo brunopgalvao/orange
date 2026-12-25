@@ -9,6 +9,7 @@ mod support;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -26,7 +27,8 @@ use support::eth::word_u64;
 use support::messages::{CHAIN_B, Message, NATIVE, Send, num};
 use support::orange::{ETHER, address, key, tx_on};
 
-const ORANGE: &str = env!("CARGO_BIN_EXE_orange");
+/// The command, or a copy of it.
+static ORANGE: OnceLock<PathBuf> = OnceLock::new();
 const KERNEL: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../orange-node/tests/fixtures/kernel.elf"
@@ -37,8 +39,12 @@ const RECIPIENT: [u8; 20] = [0xAA; 20];
 /// The accounts that fill blocks in the long form.
 const CROWD: u8 = 6;
 
+fn command() -> Command {
+    Command::new(ORANGE.get_or_init(|| env!("CARGO_BIN_EXE_orange").into()))
+}
+
 fn orange(args: &[&str]) -> std::process::Output {
-    let mut command = Command::new(ORANGE);
+    let mut command = command();
     command.env(LIFELINE, std::process::id().to_string());
     command.args(args).output().unwrap()
 }
@@ -333,7 +339,7 @@ impl Relay {
             .append(true)
             .open(&log)
             .unwrap();
-        let child = Command::new(ORANGE)
+        let child = command()
             .args(["relay", "--config", config.to_str().unwrap()])
             .stdout(file)
             .stderr(Stdio::inherit())
@@ -543,6 +549,12 @@ fn wave(nets: &[Net; 2], from: usize, sent: &mut Vec<Sent>) {
 fn two_relayers_through_full_blocks_and_restarts() {
     let dir = Scratch::new("relay", "long");
     std::fs::create_dir_all(&*dir).unwrap();
+    // Another build in the same target directory must not replace the
+    // command between two starts.
+    let copy = ORANGE.get_or_init(|| dir.join("orange"));
+    if copy.starts_with(&*dir) {
+        std::fs::copy(env!("CARGO_BIN_EXE_orange"), copy).unwrap();
+    }
     let nets = networks(&dir, 4);
     let configs = [0, 1].map(|n| config(&dir, &nets, n));
     stock(&nets[1]);
@@ -556,11 +568,14 @@ fn two_relayers_through_full_blocks_and_restarts() {
         for net in &nets {
             scope.spawn(|| crowd(net, &stop));
         }
+        let mut filled = [0; 2];
         for round in 0..8 {
-            eprintln!(
-                "round {round}, percent full and base fee: {:?}",
-                nets.each_ref().map(|n| fullness(n, 10))
-            );
+            let full = nets.each_ref().map(|n| fullness(n, 10));
+            eprintln!("round {round}, percent full and base fee: {full:?}");
+            // The crowd starts with the first round.
+            if round != 0 {
+                filled = [0, 1].map(|i| filled[i] + full[i].0);
+            }
             wave(&nets, round % 2, &mut sent);
             match round {
                 1 => nets[0].node("stop", 1),
@@ -578,7 +593,9 @@ fn two_relayers_through_full_blocks_and_restarts() {
                 _ => {}
             }
         }
-        let full = nets.each_ref().map(|n| fullness(n, 30).0);
+        // Over the whole run: a few blocks alone may come before the crowd,
+        // which shares the machine with eight nodes, has sent more.
+        let full = filled.map(|f| f / 7);
         assert!(
             full.iter().all(|f| *f > 50),
             "blocks were not full: {full:?}"
@@ -596,9 +613,17 @@ fn two_relayers_through_full_blocks_and_restarts() {
         while !sent.iter().all(ended) {
             let left = sent.iter().filter(|s| !ended(s)).count();
             if start.elapsed() > Duration::from_mins(5) {
-                let logs =
-                    [0, 1].map(|n| std::fs::read_to_string(dir.join(format!("relay-{n}.log"))));
-                panic!("{left} messages left: {logs:#?}");
+                for n in 0..2 {
+                    let log = std::fs::read_to_string(dir.join(format!("relay-{n}.log")));
+                    eprintln!("relayer {n}:\n{}", log.unwrap());
+                }
+                for s in sent.iter().filter(|s| !ended(s)) {
+                    let id = hex(&s.m.id());
+                    let (from, status) = (s.from, nets[s.from].status(&s.m));
+                    let there = nets[1 - from].received(&s.m);
+                    eprintln!("{id} from {from}: status {status}, delivered {there}");
+                }
+                panic!("{left} messages left");
             }
             std::thread::sleep(Duration::from_secs(1));
         }
