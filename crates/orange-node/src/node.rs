@@ -575,8 +575,7 @@ impl Node {
         let store = self.chain_store().ok_or_else(|| {
             NodeError::Store("a snapshot exports from a chain store on disk".to_owned())
         })?;
-        let tables = self.persisted();
-        orange_store::Snapshot::export(store, &tables, epoch, out)
+        orange_store::Snapshot::export(store, &self.services.borrow().persisted, epoch, out)
             .map_err(|e| NodeError::Store(e.to_string()))
     }
 
@@ -687,9 +686,14 @@ impl Node {
         let store = self
             .chain_store()
             .expect("a serving node's state is on disk");
-        let Ok(export) =
-            orange_store::Snapshot::prepare_export(store, &self.persisted(), Some(epoch), &path)
-        else {
+        // The tables as they are: a copy of them takes hundreds of
+        // megabytes with the bulk lane full, and this runs after every
+        // block until a certificate covers the record.
+        let prepared = {
+            let tables = &self.services.borrow().persisted;
+            orange_store::Snapshot::prepare_export(store, tables, Some(epoch), &path)
+        };
+        let Ok(export) = prepared else {
             return;
         };
         if self.background {

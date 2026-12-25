@@ -111,6 +111,13 @@ orange devnet status --dir devnet
 orange devnet down --dir devnet
 ```
 
+On a chain with file storage ([`spec/24-file-storage.md`](spec/24-file-storage.md)), `orange file put` stores a file, or goes on with one it was stopped in, and `orange file get` reads it back from any node and checks it against its id:
+
+```sh
+orange file put --file photo.jpg --storage <address> --key-file <path> --rpc 127.0.0.1:8545
+orange file get --id <file id> --storage <address> --out copy.jpg --rpc 127.0.0.1:8546
+```
+
 `orange upgrade` proposes a kernel upgrade with the devnet's governance key, and every node switches at the activation height:
 
 ```sh

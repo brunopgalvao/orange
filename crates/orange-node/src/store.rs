@@ -15,14 +15,19 @@
 //! twice them by more than [`COMPACTION_SLACK`], which is looked at each
 //! time the journal has grown by [`COMPACTION_CHECK`]: measuring the tables
 //! costs a pass over them, too much for every sync, which comes before
-//! every send.
+//! every send. For the same reason a sync rewrites at most
+//! [`COMPACTION_STEP`] of them and the next goes on from there: with the
+//! bulk lane full (spec 06 §5.2) the tables hold some 300 MB, which every
+//! validator would otherwise write at about the same block, between two
+//! messages.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
-use crate::durable::replace;
+use crate::durable::{replace, sync};
 
 /// The latest `PersistState`.
 pub const STATE_FILE: &str = "driver.state";
@@ -37,6 +42,13 @@ pub const COMPACTION_SLACK: u64 = 1 << 20;
 /// How much the journal grows between two looks at whether it should be
 /// compacted.
 pub const COMPACTION_CHECK: u64 = COMPACTION_SLACK / 4;
+
+/// How much of the tables one sync rewrites when it compacts the journal,
+/// and the rest of the record that passes it.
+pub const COMPACTION_STEP: usize = 1 << 20;
+
+/// The new journal while it is written, beside the old one.
+const COMPACTION_FILE: &str = "persist.tmp";
 
 /// The node-local tables and driver state.
 pub type Tables = BTreeMap<Vec<u8>, Vec<u8>>;
@@ -55,6 +67,49 @@ pub struct DriverStore {
     last_state: Option<Vec<u8>>,
     /// The journal length at which compaction is next looked at.
     check_at: u64,
+    compaction: Option<Compaction>,
+    /// Whether the journal got its name since the directory was last synced.
+    renamed: bool,
+}
+
+/// A journal being rewritten: the tables up to a key as they were when the
+/// rewrite passed them, and every write since it began, which the journal in
+/// use gets too.
+#[derive(Debug)]
+struct Compaction {
+    file: File,
+    len: u64,
+    /// The last key copied from the tables.
+    after: Option<Vec<u8>>,
+}
+
+impl Compaction {
+    /// Adds the writes `since` the last call and up to [`COMPACTION_STEP`]
+    /// more of the tables; whether that was the rest of them.
+    fn step(&mut self, since: &[u8], live: &Tables) -> io::Result<bool> {
+        let mut bytes = since.to_vec();
+        let from = self
+            .after
+            .as_ref()
+            .map_or(Bound::Unbounded, Bound::Excluded);
+        let mut rest = live.range::<Vec<u8>, _>((from, Bound::Unbounded));
+        let mut last = None;
+        let whole = loop {
+            if bytes.len() >= since.len() + COMPACTION_STEP {
+                break false;
+            }
+            let Some((key, value)) = rest.next() else {
+                break true;
+            };
+            record(&mut bytes, key, value);
+            last = Some(key.clone());
+        };
+        self.after = last.or(self.after.take());
+        self.file.write_all(&bytes)?;
+        self.file.sync_data()?;
+        self.len += bytes.len() as u64;
+        Ok(whole)
+    }
 }
 
 /// A record's length field: `persist_set` takes `u32` lengths (spec 05 §4.6).
@@ -100,15 +155,6 @@ fn serialized_len(tables: &Tables) -> u64 {
         .sum()
 }
 
-/// The bytes of `tables` as journal records.
-fn serialize(tables: &Tables) -> Vec<u8> {
-    let mut out = Vec::new();
-    for (key, value) in tables {
-        record(&mut out, key, value);
-    }
-    out
-}
-
 fn open_journal(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
@@ -147,6 +193,8 @@ impl DriverStore {
             loaded: Some((tables, state)),
             pending: Vec::new(),
             check_at: 0,
+            compaction: None,
+            renamed: false,
         })
     }
 
@@ -169,8 +217,8 @@ impl DriverStore {
     }
 
     /// Writes the driver `state` when it changed and the pending
-    /// `persist_set` writes, synced to disk, and compacts the journal when
-    /// it has outgrown the `live` tables. The state goes first: a crash in
+    /// `persist_set` writes, synced to disk, and compacts the journal, a
+    /// step in each call, when it has outgrown the `live` tables. The state goes first: a crash in
     /// between leaves a state that knows every vote, with tables that may
     /// lack the last proposal, which the driver asks its peers for again.
     ///
@@ -184,8 +232,14 @@ impl DriverStore {
             replace(&self.dir.join(STATE_FILE), state)?;
             self.last_state = Some(state.to_vec());
         }
+        // A power cut could bring the old journal back, without what the new
+        // one got since.
+        if self.renamed {
+            sync(&self.dir)?;
+            self.renamed = false;
+        }
+        let mut bytes = Vec::new();
         if !self.pending.is_empty() {
-            let mut bytes = Vec::new();
             for (key, value) in &self.pending {
                 record(&mut bytes, key, value);
             }
@@ -197,16 +251,43 @@ impl DriverStore {
             self.journal_len += bytes.len() as u64;
             self.pending.clear();
         }
-        if self.journal_len < self.check_at {
+        // Taken: one that fails is given up, and the next call begins anew.
+        let compaction = match self.compaction.take() {
+            Some(running) => running,
+            None if self.journal_len < self.check_at => return Ok(()),
+            None if self.journal_len > 2 * serialized_len(live) + COMPACTION_SLACK => {
+                // What the file already has, of a run that stopped, goes.
+                let file = open_journal(&self.dir.join(COMPACTION_FILE))?;
+                file.set_len(0)?;
+                bytes.clear();
+                Compaction {
+                    file,
+                    len: 0,
+                    after: None,
+                }
+            }
+            None => {
+                self.check_at = self.journal_len + COMPACTION_CHECK;
+                return Ok(());
+            }
+        };
+        self.compact(compaction, &bytes, live)
+    }
+
+    /// Goes on with a compaction, and puts the new journal in place once it
+    /// has all of the tables.
+    fn compact(&mut self, mut to: Compaction, since: &[u8], live: &Tables) -> io::Result<()> {
+        if !to.step(since, live)? {
+            self.compaction = Some(to);
             return Ok(());
         }
-        if self.journal_len > 2 * serialized_len(live) + COMPACTION_SLACK {
-            let live_bytes = serialize(live);
-            replace(&self.dir.join(JOURNAL_FILE), &live_bytes)?;
-            self.journal = open_journal(&self.dir.join(JOURNAL_FILE))?;
-            self.journal_len = live_bytes.len() as u64;
-        }
+        fs::rename(self.dir.join(COMPACTION_FILE), self.dir.join(JOURNAL_FILE))?;
+        self.renamed = true;
+        self.journal = to.file;
+        self.journal_len = to.len;
         self.check_at = self.journal_len + COMPACTION_CHECK;
+        sync(&self.dir)?;
+        self.renamed = false;
         Ok(())
     }
 }
@@ -506,6 +587,88 @@ mod tests {
         assert_eq!(tables.get(b"j".as_slice()), Some(&b"2".to_vec()));
         assert_eq!(tables.get(b"k".as_slice()), Some(&value));
         assert_eq!(state, Some(b"s".to_vec()));
+    }
+
+    /// Large tables are rewritten a step at a time, between which the driver
+    /// goes on writing: before, behind and past the point the rewrite is at.
+    #[test]
+    fn a_compaction_takes_many_syncs_and_loses_nothing() {
+        let dir = scratch("steps");
+        let mut store = DriverStore::open(&dir).unwrap();
+        let mut live = Tables::new();
+        let set = |store: &mut DriverStore, live: &mut Tables, k: u8, v: u8| {
+            let value = vec![v; COMPACTION_STEP / 4];
+            store.pending.push((vec![k], value.clone()));
+            live.insert(vec![k], value);
+        };
+        // Ten steps of tables, written twice and a little more.
+        for round in 0..2 {
+            (0..40).for_each(|k| set(&mut store, &mut live, k, round));
+        }
+        (0..5).for_each(|k| set(&mut store, &mut live, k, 2));
+        store.sync(None, &live).unwrap();
+        let tmp = dir.join(COMPACTION_FILE);
+        let size = |path: &Path| fs::metadata(path).unwrap().len();
+        let step = COMPACTION_STEP as u64;
+        assert!((step..step + step / 2).contains(&size(&tmp)));
+        // A crash here: the journal in use has it all, and the next run
+        // begins the rewrite anew.
+        let mut store = DriverStore::open(&dir).unwrap();
+        assert!(store.take_loaded().0 == live);
+        let mut syncs = 0;
+        while tmp.exists() {
+            // Behind the rewrite, and ahead of it until it is through.
+            for k in [0, 39] {
+                set(&mut store, &mut live, k, 3 + syncs);
+            }
+            let (before, was) = (size(&tmp), syncs);
+            store.sync(None, &live).unwrap();
+            syncs += 1;
+            // A step and the writes of this sync, never the whole.
+            if was > 0 && tmp.exists() {
+                assert!(size(&tmp) - before < 2 * step, "{syncs}");
+            }
+            // The journal in use never lacks what was written.
+            let kept = DriverStore::open(&dir).unwrap().take_loaded().0;
+            assert!(kept == live, "{syncs}");
+        }
+        assert!((9..=12).contains(&syncs), "{syncs}");
+        assert!(!tmp.exists());
+        assert_eq!(size(&dir.join(JOURNAL_FILE)), store.journal_len);
+        set(&mut store, &mut live, 7, 200);
+        store.sync(None, &live).unwrap();
+        assert!(DriverStore::open(&dir).unwrap().take_loaded().0 == live);
+    }
+
+    /// A compaction the disk refuses is given up and begun again; one whose
+    /// new name the directory did not take is not relied on before it has.
+    #[cfg(unix)]
+    #[test]
+    fn a_compaction_the_disk_refuses_is_begun_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("compact-refused");
+        let mode = |mode| fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+        let mut store = DriverStore::open(&dir).unwrap();
+        let live = tables(&[(b"k", &[7; 4096])]);
+        for _ in 0..600 {
+            store.pending.push((b"k".to_vec(), vec![7; 4096]));
+        }
+        // Nothing new can be made in the directory.
+        mode(0o500);
+        assert!(store.sync(None, &live).is_err());
+        assert!(store.compaction.is_none() && store.pending.is_empty());
+        // The rename goes through, the directory's sync does not.
+        mode(0o300);
+        assert!(store.sync(None, &live).is_err());
+        assert_eq!((store.renamed, store.journal_len), (true, 4105));
+        store.pending.push((b"l".to_vec(), b"1".to_vec()));
+        assert!(store.sync(None, &live).is_err());
+        assert_eq!(store.pending.len(), 1);
+        mode(0o700);
+        store.sync(None, &live).unwrap();
+        assert!(!store.renamed);
+        let kept = DriverStore::open(&dir).unwrap().take_loaded().0;
+        assert_eq!((kept.len(), kept[&b"k"[..]].len()), (2, 4096));
     }
 
     #[cfg(unix)]
