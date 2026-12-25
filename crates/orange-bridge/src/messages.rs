@@ -47,6 +47,14 @@ pub fn received_slot(id: &Hash) -> Hash {
     keccak256(&[&id[..], &one].concat())
 }
 
+/// Gas with which a `timeOut` or `confirm` whose call has `length` bytes of
+/// data goes through, its callback apart: the refund included, whatever its
+/// proofs and payload are (spec 26 §8.2).
+#[must_use]
+pub fn end_gas(length: usize) -> u64 {
+    400_000 + 45 * length as u64
+}
+
 /// A message between two messengers (spec 26 §2.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(missing_docs)]
@@ -75,7 +83,9 @@ fn uint(word: &[u8]) -> Option<u64> {
 }
 
 impl Message {
-    fn value(&self) -> Value {
+    /// The struct as an ABI value.
+    #[must_use]
+    pub fn value(&self) -> Value {
         let num = |v: u64| Value::uint(u128::from(v));
         Value::Tuple(vec![
             num(self.src_chain),

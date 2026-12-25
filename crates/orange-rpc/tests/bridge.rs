@@ -270,4 +270,25 @@ fn a_relayer_gets_the_handoffs_of_a_rotating_key() {
         Value::Null
     );
     assert_eq!(err(&mut rpc, "orange_getRotation", json!([])).0, -32602);
+    // Whatever a stranger asks for, a node answers, and at once.
+    let numbers = ["0x0", "0x1", "0xfffffffffffffffe", "0xffffffffffffffff"];
+    let started = std::time::Instant::now();
+    for (a, b) in numbers.iter().flat_map(|a| numbers.map(|b| (a, b))) {
+        for method in ["orange_getCoveringProof", "orange_getRecovery"] {
+            let call = json!({"id": 1, "method": method, "params": [a, b]});
+            let answer = rpc.handle(&call);
+            assert!(answer.is_object(), "{method} {a} {b}: {answer}");
+        }
+        for method in [
+            "orange_getRotation",
+            "orange_getFinalityProof",
+            "orange_getOutboxProof",
+        ] {
+            for params in [json!([a]), json!([a, b])] {
+                let answer = rpc.handle(&json!({"id": 1, "method": method, "params": params}));
+                assert!(answer.is_object(), "{method} {params}: {answer}");
+            }
+        }
+    }
+    assert!(started.elapsed().as_secs() < 20);
 }

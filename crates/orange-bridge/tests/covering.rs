@@ -12,7 +12,10 @@ use orange_abi::chain::{Proposal, proposal_hash};
 use orange_abi::codec::Seq;
 use orange_abi::rotation::{certificate_bytes, certificate_message};
 use orange_abi::types::Effect;
-use orange_bridge::{Submission, finality_proof, submission_covering};
+use orange_bridge::{
+    MAX_SEARCH, Submission, finality_proof, slot_proof, submission_covering,
+    submission_covering_key,
+};
 use orange_node::{Node, NodeConfig};
 use orange_trie::keccak256;
 use support::orange::{CHAIN_ID, address, genesis, kernel_module, key};
@@ -91,6 +94,43 @@ fn the_search_finds_what_reading_every_proposal_finds() {
         assert_eq!(expected.is_some(), height < 12);
         assert_eq!(submission_covering(&mut node, height).unwrap(), expected);
     }
+}
+
+/// Anybody can ask a node for any height: none is dear, and none past the
+/// end of the range stops it.
+#[test]
+fn no_height_makes_the_search_long() {
+    let mut node = node(3, 1, &[]);
+    for height in [3, 4, u64::MAX - 1, u64::MAX] {
+        assert_eq!(submission_covering(&mut node, height).unwrap(), None);
+        assert_eq!(orange_bridge::rotation(&mut node, height).unwrap(), None);
+        let proof = orange_bridge::finality_proof(&mut node, height).unwrap();
+        assert_eq!(proof.is_some(), height == 3);
+        assert!(!orange_bridge::stranded(&node, height));
+        assert!(orange_bridge::recovery(&mut node, height, height).is_err());
+        assert!(submission_covering_key(&mut node, height, height).is_err());
+        assert!(slot_proof(&mut node, height, u64::MAX).unwrap().is_none());
+        assert!(slot_proof(&mut node, height, 0).is_err());
+    }
+    // A chain of ten million blocks without certificates: only the newest
+    // are looked at, and there the certificate is found.
+    let top = 10_000_000;
+    let finalize = |node: &mut Node, height| {
+        let certificate = Vec::new();
+        let effect = Effect::FinalizeBlock {
+            height,
+            certificate,
+        };
+        node.apply_effect(effect).unwrap();
+    };
+    finalize(&mut node, 2 + MAX_SEARCH);
+    let found = submission_covering(&mut node, 0).unwrap();
+    assert_eq!(found.unwrap().anchor_height, 2);
+    finalize(&mut node, top);
+    let started = Instant::now();
+    assert_eq!(submission_covering(&mut node, 0).unwrap(), None);
+    // The whole chain took a fifth of a second in a release build.
+    assert!(started.elapsed().as_millis() < 100);
 }
 
 /// The time of one search over a full window of full blocks. `cargo test

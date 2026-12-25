@@ -49,7 +49,8 @@ fn submission(s: &orange_bridge::Submission) -> Value {
 /// `orange_getCoveringProof(height, keyId)`: of the certificates that a
 /// light client holding key set `keyId` takes, the one with the highest
 /// anchor at or after `height` whose state the node still proves; `null` if
-/// there is none (yet). What a relayer would otherwise look for with one
+/// there is none (yet), or only further back than a search looks
+/// ([`orange_bridge::MAX_SEARCH`]). What a relayer would otherwise look for with one
 /// `orange_getFinalityProof` per height.
 ///
 /// # Errors

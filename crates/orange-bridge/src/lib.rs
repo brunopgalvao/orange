@@ -599,8 +599,10 @@ pub fn finality_proof(node: &mut Node, height: u64) -> Result<Option<FinalityPro
 /// the window wrote more keys than history keeps (spec 20 §5.1). `None` if
 /// there is none, as when every certificate anchors a height the node has
 /// pruned: the next certificates anchor later heights, so a relayer asks
-/// again. [`slot_proof`] against the anchor returned is `None` only while
-/// the node has not executed the anchored block.
+/// again. Only the newest [`MAX_SEARCH`] heights are looked at, whatever is
+/// asked for and however much history the node keeps. [`slot_proof`] against
+/// the anchor returned is `None` only while the node has not executed the
+/// anchored block.
 ///
 /// # Errors
 /// [`Error::Node`] if a query fails.
@@ -720,6 +722,9 @@ pub fn submission_covering_key(
     covering(node, height, Some(&held))
 }
 
+/// Most heights, the newest ones, whose certificates one search looks at.
+pub const MAX_SEARCH: u64 = 4_096;
+
 fn covering(node: &mut Node, height: u64, held: Option<&HeldKey>) -> Result<Covering, Error> {
     let top = node.finalized_height().map_err(Error::Node)?;
     // An anchor below the oldest state the node keeps cannot be proven
@@ -730,7 +735,16 @@ fn covering(node: &mut Node, height: u64, held: Option<&HeldKey>) -> Result<Cove
         submission: None,
         skipped: Vec::new(),
     };
-    for h in (oldest + 1..=top).rev() {
+    // Not past what one call may cost, on a node that keeps every state.
+    let first = oldest
+        .saturating_add(1)
+        .max(top.saturating_sub(MAX_SEARCH - 1));
+    for h in (first..=top).rev() {
+        // A proposal anchors a height below its own, and one above `h` was
+        // looked at under its own height.
+        if found.above() >= h {
+            break;
+        }
         // The anchor is read in place; only a certificate that will be the
         // submission has the kernel read and hash its whole proposal.
         if let Some(candidate) = node.certified_anchor(h)
@@ -744,6 +758,11 @@ fn covering(node: &mut Node, height: u64, held: Option<&HeldKey>) -> Result<Cove
 }
 
 impl Covering {
+    /// The height the submission found so far anchors, 0 without one.
+    fn above(&self) -> u64 {
+        self.submission.as_ref().map_or(0, |b| b.anchor_height)
+    }
+
     /// Whether the certificate stored for `h` is to be the submission: its
     /// proposal anchors a height at or after `oldest`, above the submission
     /// found so far, and, with `held`, the light client holding it takes
@@ -755,8 +774,7 @@ impl Covering {
         candidate: &CertifiedAnchor,
         held: Option<&HeldKey>,
     ) -> bool {
-        let above = self.submission.as_ref().map_or(0, |b| b.anchor_height);
-        if candidate.height < oldest || candidate.height <= above {
+        if candidate.height < oldest || candidate.height <= self.above() {
             return false;
         }
         // Checked last, as only a certificate that would be chosen is worth a pairing.
