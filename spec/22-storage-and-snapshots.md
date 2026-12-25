@@ -58,7 +58,7 @@ Pruning to `oldest` drops the records of the versions up to `oldest` and, for ea
 
 ### 3.5 Format
 
-The metadata's format number names this layout: 2. Format 1 kept nodes under their hashes with reference counts and a history row per key and version. The host reads the number before it writes or compacts anything: a file of another format, or a database without one, is refused and left as it was. There is no conversion. The way back is to join from a snapshot (§7.3, §7.4) into a new data directory, with the old host stopped; a validator that does so starts under the signing guard (08 §7b).
+The metadata's format number names this layout: 2. Format 1 kept nodes under their hashes with reference counts and a history row per key and version. The host reads the number before it writes or compacts anything: a file of another format, or a database without one, is refused with everything it holds unchanged: the engine may rewrite its own header when it opens the file, and an older release still reads it. There is no conversion. The way back is to join from a snapshot (§7.3, §7.4) into a new data directory, with the old host stopped; a validator that does so starts under the signing guard (08 §7b).
 
 ## 4. Atomicity
 
