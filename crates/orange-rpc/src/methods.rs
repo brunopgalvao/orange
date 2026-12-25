@@ -12,7 +12,6 @@ use serde_json::{Value, json};
 
 use crate::call::{call_error, call_request, min_gas};
 use crate::filter::{Blocks, Filter};
-use crate::filters::bound;
 pub use crate::hex::{
     data, parse_address, parse_big, parse_hash, parse_hex, parse_quantity, parse_word, quantity,
     quantity_be,
@@ -377,7 +376,7 @@ impl Rpc {
 
     /// The height of the block `number`, `None` for one before this chain's
     /// genesis: the one place a number becomes a height.
-    fn height(&self, number: u64) -> Option<u64> {
+    pub(crate) fn height(&self, number: u64) -> Option<u64> {
         number.checked_sub(self.node.base())
     }
 
@@ -1119,9 +1118,9 @@ impl Rpc {
     /// has no end: it may start above the head.
     pub(crate) fn check_new_blocks(&mut self, blocks: &Blocks) -> Result<(), RpcError> {
         if let Blocks::Range(from, to) = blocks
-            && bound(to.as_deref())?.is_none()
+            && self.bound(to.as_deref())?.is_none()
         {
-            return bound(from.as_deref()).map(|_| ());
+            return self.bound(from.as_deref()).map(|_| ());
         }
         self.check_blocks(blocks).map(|_| ())
     }

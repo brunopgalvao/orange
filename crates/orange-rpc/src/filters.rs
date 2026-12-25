@@ -68,21 +68,22 @@ impl Default for Filters {
     }
 }
 
-/// A numeric block bound of a filter range, a block number: a tag that moves with the head
-/// bounds nothing.
-pub(crate) fn bound(tag: Option<&str>) -> Result<Option<u64>, RpcError> {
-    match tag {
-        None | Some("latest" | "pending" | "safe" | "finalized") => Ok(None),
-        Some("earliest") => Ok(Some(0)),
-        Some(hex) => parse_quantity(hex).map(Some),
-    }
-}
-
 fn not_found() -> RpcError {
     RpcError::server("filter not found")
 }
 
 impl Rpc {
+    /// A numeric block bound of a filter range, a block number: `earliest`
+    /// is the genesis block's, and a tag that moves with the head bounds
+    /// nothing.
+    pub(crate) fn bound(&self, tag: Option<&str>) -> Result<Option<u64>, RpcError> {
+        match tag {
+            None | Some("latest" | "pending" | "safe" | "finalized") => Ok(None),
+            Some("earliest") => Ok(Some(self.number(0))),
+            Some(hex) => parse_quantity(hex).map(Some),
+        }
+    }
+
     /// Drops the filters not polled within [`Rpc::filter_timeout`].
     fn sweep(&mut self, now: Instant) {
         let timeout = self.filter_timeout;
@@ -119,7 +120,7 @@ impl Rpc {
     pub(crate) fn new_log_filter(&mut self, params: &[Value]) -> Result<Value, RpcError> {
         let filter = Filter::parse(params.first())?;
         let (from, to) = match &filter.blocks {
-            Blocks::Range(from, to) => (bound(from.as_deref())?, bound(to.as_deref())?),
+            Blocks::Range(from, to) => (self.bound(from.as_deref())?, self.bound(to.as_deref())?),
             Blocks::Hash(_) => (None, None),
         };
         if let (Some(from), Some(to)) = (from, to)
@@ -188,21 +189,22 @@ impl Rpc {
         let mut next = start.max(end + 1);
         let out = match &mut installed.kind {
             Kind::Logs { filter, from, to } => {
-                let base = self.node().base();
-                let lo = (base + start).max(from.unwrap_or(0));
-                let hi = (base + end).min(to.unwrap_or(u64::MAX));
-                if matches!(filter.blocks, Blocks::Hash(_)) || lo > hi {
-                    Vec::new()
-                } else {
-                    // Both are at least `base + start`: heights again.
-                    let (lo, hi) = (lo - base, hi - base);
-                    let (logs, _, last) = self.scan_logs(filter, lo, hi)?;
-                    // A scan cut short at `max_logs` or `max_response_bytes`
-                    // leaves the rest to the next poll.
-                    if last < hi {
-                        next = last + 1;
+                let lo = self.number(start).max(from.unwrap_or(0));
+                let hi = self.number(end).min(to.unwrap_or(u64::MAX));
+                match (self.height(lo), self.height(hi)) {
+                    (Some(lo), Some(hi))
+                        if lo <= hi && !matches!(filter.blocks, Blocks::Hash(_)) =>
+                    {
+                        let (logs, _, last) = self.scan_logs(filter, lo, hi)?;
+                        // A scan cut short at `max_logs` or
+                        // `max_response_bytes` leaves the rest to the next
+                        // poll.
+                        if last < hi {
+                            next = last + 1;
+                        }
+                        logs
                     }
-                    logs
+                    _ => Vec::new(),
                 }
             }
             Kind::Blocks => {

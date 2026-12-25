@@ -318,6 +318,37 @@ fn logs_and_filters_range_over_block_numbers() {
     assert_eq!(refused, before_genesis(1));
 }
 
+/// `earliest` is the genesis block, `base`, as a bound of a filter too: a
+/// range from the genesis block to it holds that block, and one from it to
+/// a block of the chain before is reversed.
+#[test]
+fn earliest_bounds_a_filter_at_the_genesis_block() {
+    let w = &mut walk();
+    let rpc = &mut w.rpc;
+    let of = |from: &str, to: &str| json!([{ "fromBlock": from, "toBlock": to }]);
+    let id = ok(rpc, "eth_newFilter", of(&at(0), "earliest"));
+    assert_eq!(ok(rpc, "eth_getFilterLogs", json!([id])), json!([]));
+    let last = quantity(u128::from(ANCESTOR.number));
+    let reversed = (-32602, "invalid block range".to_owned());
+    for (from, to) in [("earliest", last.as_str()), (&at(1), "earliest")] {
+        assert_eq!(err(rpc, "eth_newFilter", of(from, to)), reversed);
+    }
+    // A filter whose whole range is before the genesis block, or past every
+    // block, is one that never reports.
+    let largest = format!("{:#x}", u64::MAX);
+    let old = ok(rpc, "eth_newFilter", of("0x1", &last));
+    let far = ok(rpc, "eth_newFilter", of(&largest, &largest));
+    let all = ok(rpc, "eth_newFilter", of("earliest", &largest));
+    send(rpc, &increment(&w.alice, w.counter, 3));
+    mine(rpc);
+    for never in [old, far] {
+        let changes = ok(rpc, "eth_getFilterChanges", json!([never]));
+        assert_eq!(changes, json!([]));
+    }
+    let changes = ok(rpc, "eth_getFilterChanges", json!([all]));
+    assert_eq!(changes[0]["blockNumber"], at(5));
+}
+
 #[test]
 fn fee_history_starts_at_a_block_number() {
     let rpc = &mut walk().rpc;
