@@ -4,6 +4,7 @@
 use orange_abi::chain::{Log, Receipt};
 use orange_eth::Tx;
 use orange_eth::header::Header;
+use orange_eth::stub::{KEPT_INPUT, Stub};
 use orange_host::hash::keccak256;
 use orange_rlp::{encode_bytes, encode_list, encode_uint};
 use serde_json::{Value, json};
@@ -44,6 +45,60 @@ pub fn decode_or_blank(raw: &[u8]) -> Tx {
         s: [0; 32],
         signing_payload: Vec::new(),
     })
+}
+
+/// A mined transaction as the chain keeps it: whole, or without most of its
+/// calldata once a bulk lane's transaction had its body cut (spec 06 §5.2).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Stored {
+    /// The raw transaction; of one that was cut, with zeros in place of the
+    /// calldata that is gone, so that it is as long as it was.
+    pub raw: Vec<u8>,
+    /// The length of the whole calldata, when it was cut.
+    pub cut: Option<u32>,
+}
+
+impl Stored {
+    /// What the kernel answers for the transaction `hash`. A faulty leader
+    /// can have bytes recorded that only look like a stub; what is there
+    /// whole hashes to its name.
+    #[must_use]
+    pub fn read(hash: &[u8; 32], bytes: Vec<u8>) -> Stored {
+        let stub = Stub::read(&bytes).filter(|_| keccak256(&bytes) != *hash);
+        match stub.and_then(|s| Some((s.padded()?, s.input_len))) {
+            Some((raw, len)) => Stored {
+                raw,
+                cut: Some(len),
+            },
+            None => Stored {
+                raw: bytes,
+                cut: None,
+            },
+        }
+    }
+
+    /// The [`transaction`] at `position`, sent by `from` at `price`. Of one
+    /// that was cut, `input` is what is left of the calldata, and
+    /// `inputPruned` and `inputLength` say so.
+    #[must_use]
+    pub fn view(
+        &self,
+        hash: &[u8; 32],
+        from: &[u8; 20],
+        position: &Position,
+        price: u128,
+    ) -> Value {
+        let mut tx = decode_or_blank(&self.raw);
+        if self.cut.is_some() {
+            tx.input.truncate(KEPT_INPUT);
+        }
+        let mut view = transaction(hash, &tx, from, Some((position, price)));
+        if let Some(len) = self.cut {
+            view["inputPruned"] = json!(true);
+            view["inputLength"] = json!(quantity(u128::from(len)));
+        }
+        view
+    }
 }
 
 /// The address a creation by `sender` at `nonce` deploys to:

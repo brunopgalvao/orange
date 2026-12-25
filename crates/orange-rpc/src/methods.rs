@@ -18,7 +18,7 @@ pub use crate::hex::{
 };
 use crate::indexed::By;
 use crate::proof;
-use crate::views::{self, Destination, Position, created_address, decode_or_blank};
+use crate::views::{self, Destination, Position, Stored, created_address, decode_or_blank};
 
 /// Default widest block range one `eth_getLogs` request may search
 /// ([`Rpc::max_log_range`]): every block in it costs a kernel query.
@@ -962,10 +962,16 @@ impl Rpc {
         Ok(out)
     }
 
+    /// The mined transaction `hash`, if there is one.
+    fn stored(&mut self, hash: &[u8; 32]) -> Result<Option<Stored>, RpcError> {
+        let bytes = self.node.transaction(hash)?;
+        Ok(bytes.map(|bytes| Stored::read(hash, bytes)))
+    }
+
     /// Where the mined transaction `hash` went. Bytes that do not decode
     /// went nowhere.
     fn destination(&mut self, hash: &[u8; 32]) -> Result<Destination, RpcError> {
-        let raw = self.node.transaction(hash)?.unwrap_or_default();
+        let raw = self.stored(hash)?.unwrap_or_default().raw;
         Ok(match orange_eth::decode(&raw) {
             Ok(tx) if tx.to.is_none() => Destination {
                 to: None,
@@ -1050,18 +1056,13 @@ impl Rpc {
     pub(crate) fn transaction_by_hash(&mut self, hash: &[u8; 32]) -> Result<Value, RpcError> {
         if let Some(receipt) = self.node.receipt(hash)? {
             // A system receipt has no transaction.
-            let Some(raw) = self.node.transaction(hash)? else {
+            let Some(stored) = self.stored(hash)? else {
                 return Ok(Value::Null);
             };
             let (_, block_hash) = self.header_at(receipt.height)?.unwrap_or_default();
             let position = self.position(block_hash, receipt.height, receipt.index);
-            let mined = Some((&position, receipt.effective_gas_price));
-            return Ok(views::transaction(
-                hash,
-                &decode_or_blank(&raw),
-                &receipt.from,
-                mined,
-            ));
+            let price = receipt.effective_gas_price;
+            return Ok(stored.view(hash, &receipt.from, &position, price));
         }
         let pending = self.node.mempool().get(hash);
         Ok(pending.map_or(Value::Null, |p| {
@@ -1079,15 +1080,15 @@ impl Rpc {
         let mut raws = Vec::with_capacity(receipts.len());
         let mut transactions = Vec::with_capacity(receipts.len());
         for (tx_hash, receipt) in header.tx_hashes.0.iter().zip(&receipts) {
-            let raw = self.node.transaction(tx_hash)?.unwrap_or_default();
+            let stored = self.stored(tx_hash)?.unwrap_or_default();
             transactions.push(if full {
                 let position = self.position(*hash, header.height, receipt.index);
-                let mined = Some((&position, receipt.effective_gas_price));
-                views::transaction(tx_hash, &decode_or_blank(&raw), &receipt.from, mined)
+                let price = receipt.effective_gas_price;
+                stored.view(tx_hash, &receipt.from, &position, price)
             } else {
                 json!(data(tx_hash))
             });
-            raws.push(raw);
+            raws.push(stored.raw);
         }
         let header = self.ethereum(header);
         let size = views::block_size(&header, &raws);
