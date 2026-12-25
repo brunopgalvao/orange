@@ -9,6 +9,7 @@ extern crate alloc;
 
 pub mod bridge;
 pub mod bridge_in;
+pub mod bulk;
 pub mod chain;
 pub mod codec;
 pub mod conformance;

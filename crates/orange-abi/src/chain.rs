@@ -461,7 +461,7 @@ pub mod query {
     pub const BLOCK_BY_HASH: &str = "block_by_hash";
     /// `(Hash) -> Receipt`
     pub const RECEIPT: &str = "receipt";
-    /// `(Hash) -> bytes` raw transaction.
+    /// `(Hash) -> bytes` raw transaction, or its stub (spec 06 §5.2).
     pub const TRANSACTION: &str = "transaction";
     /// `(Address) -> bytes` contract code.
     pub const CODE: &str = "code";
@@ -565,7 +565,8 @@ pub mod keys {
     /// longer than one value.
     pub const RECEIPT: &[u8] = b"receipt/";
     /// `txraw/` + tx hash → raw transaction bytes, in
-    /// [`pieces`](crate::pieces) when they are longer than one value.
+    /// [`pieces`](crate::pieces) when they are longer than one value; a stub
+    /// once a lane transaction's body was cut (spec 06 §5.2).
     pub const TX_RAW: &[u8] = b"txraw/";
     /// `code/` + code hash → contract code.
     pub const CODE: &[u8] = b"code/";
@@ -601,6 +602,10 @@ record! {
         state_root: Hash,
     }
 }
+
+/// Where the encoding of a [`Receipt`] has its `height`: behind the status,
+/// the gas used, the two addresses and the value, all of fixed length.
+pub const RECEIPT_HEIGHT_AT: usize = 1 + 8 + 20 + 20 + 16;
 
 /// Intrinsic gas of a value transfer.
 pub const TRANSFER_GAS: u64 = 21_000;
@@ -1528,6 +1533,13 @@ mod tests {
             pending: true,
         });
         assert_eq!(TRANSFER_GAS, 21_000);
+        let receipt = Receipt {
+            height: u64::MAX,
+            ..Receipt::default()
+        };
+        let mut head = vec![0; RECEIPT_HEIGHT_AT];
+        head.extend([0xFF; 8]);
+        assert!(receipt.to_bytes().starts_with(&head));
         assert_eq!(query::ACCOUNT, "account");
         assert_eq!(
             (
