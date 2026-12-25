@@ -25,6 +25,8 @@ k256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"]
 getrandom = "0.3"
 
 [dev-dependencies]
+orange-bls = { path = "../orange-bls" }
+orange-eth = { path = "../orange-eth" }
 orange-scratch = { path = "../orange-scratch" }
 orange-fuzz = { path = "../orange-fuzz" }
 orange-rpc = { path = "../orange-rpc" }
