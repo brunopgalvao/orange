@@ -1,10 +1,11 @@
 //! The node: kernel lifecycle, the driver loop, mempool and queries.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt;
 use std::rc::Rc;
 
+use orange_abi::bulk::{BulkLane, LaneUse};
 use orange_abi::chain::{
     BlockHeader, CallRequest, CallResult as CallOutcome, Evidence, StorageQuery,
 };
@@ -440,6 +441,7 @@ impl Node {
             node.exec.state_mut().base_mut().seal_genesis(committed)?;
             node.read_base();
             node.refresh_fees()?;
+            node.refresh_lane()?;
         } else {
             node.resume()?;
         }
@@ -502,6 +504,7 @@ impl Node {
         // admission, the pool's take and the price of a gate signal, which
         // the bookkeeping below prepares, before the next block executes.
         self.refresh_fees()?;
+        self.refresh_lane()?;
         self.after_executed(head)
     }
 
@@ -984,6 +987,57 @@ impl Node {
         Ok(())
     }
 
+    /// The bulk lane in force for the block after the last executed one
+    /// (spec 06 §5.2), which admission and the pool's take apply. `None` on
+    /// a chain without one, and under a kernel that does not serve the
+    /// `bulk_lane` query.
+    #[must_use]
+    pub fn bulk_lane(&self) -> Option<&BulkLane> {
+        self.pool.lane()
+    }
+
+    /// Reads the bulk lane from the kernel, as [`Node::refresh_fees`] reads
+    /// the fee market, and has the pool go by it.
+    fn refresh_lane(&mut self) -> Result<(), NodeError> {
+        let cap = std::mem::replace(&mut self.query_gas, i64::MAX);
+        let lane = self.query_decoded(orange_abi::bulk::query::BULK_LANE, &[]);
+        self.query_gas = cap;
+        self.pool.set_lane(lane?);
+        Ok(())
+    }
+
+    /// The transactions of the block at `height`, just executed, that only
+    /// the bulk lane kept from running: `listed`, the lane's transactions in
+    /// the block, are counted as the kernel counted them (spec 06 §5.2), those
+    /// that ran against `lane`, the lane in force during the block.
+    fn refused_by_lane(
+        &self,
+        height: u64,
+        lane: &BulkLane,
+        listed: &[([u8; 32], usize, u64)],
+    ) -> HashSet<[u8; 32]> {
+        let mut used = LaneUse::default();
+        let mut refused = HashSet::new();
+        // A leader can repeat a transaction, which runs once at most.
+        let mut seen = HashSet::new();
+        for (hash, bytes, gas) in listed.iter().filter(|(hash, ..)| seen.insert(*hash)) {
+            let Some(next) = used.with(lane, *bytes, *gas) else {
+                refused.insert(*hash);
+                continue;
+            };
+            // Read from the state itself: a leader can list tens of
+            // thousands that did not run, each too many for a kernel query.
+            let key = [orange_abi::chain::keys::RECEIPT, &hash[..]].concat();
+            let ran = orange_abi::pieces::read(&key, |key| self.state_get(key))
+                .and_then(|b| orange_abi::chain::Receipt::from_bytes(&b).ok())
+                .is_some_and(|r| r.height == height && r.gas_used > 0);
+            if ran {
+                used = next;
+            }
+        }
+        refused
+    }
+
     /// This node's validator id, if it has a consensus key.
     #[must_use]
     pub fn validator_id(&self) -> Option<[u8; 32]> {
@@ -1423,8 +1477,15 @@ impl Node {
         let height = header.height;
         // Whatever the block carried is no longer pending, wherever it came from,
         // including what the kernel left out of the executed block (a transaction
-        // an earlier block already recorded).
+        // an earlier block already recorded); but what the bulk lane had no
+        // room for waits for a later block (spec 14 §5).
         let carried: Vec<[u8; 32]> = block.txs.0.iter().map(|raw| keccak256(raw)).collect();
+        // The lane in force during the block is the one the block before left,
+        // which the pool goes by until this one has run.
+        let lane = self.pool.lane().cloned();
+        let listed = lane
+            .as_ref()
+            .map_or_else(Vec::new, |lane| self.pool.listed(lane, &block.txs.0));
         let args = ExecuteArgs { block, context }.to_bytes();
         let result: ExecuteResult = self.call_decoded(exports::EXECUTE_BLOCK, &args)?;
         // Keep the trie behind the root the block returned, which the header
@@ -1452,11 +1513,21 @@ impl Node {
             .block_by_number(height)?
             .ok_or(NodeError::Decode("stored header"))?;
         let block_hash = orange_eth::header::block_hash(&stored, self.base, keccak256);
-        for hash in &carried {
-            self.pool.remove(hash);
-        }
+        let refused = lane.map_or_else(HashSet::new, |lane| {
+            self.refused_by_lane(height, &lane, &listed)
+        });
+        // Read from the state itself, not with a kernel query for each.
+        let state = self.exec.state();
+        let nonce = |address: &types::Address| {
+            let account = state.get(&[orange_abi::chain::keys::ACCOUNT, address].concat());
+            account
+                .and_then(|b| orange_abi::chain::Account::from_bytes(&b).ok())
+                .map_or(0, |a| a.nonce)
+        };
+        self.pool.remove_carried(&carried, &refused, &nonce);
         // The next block's base fee follows from this one (spec 23 §3).
         self.refresh_fees()?;
+        self.refresh_lane()?;
         self.reset_pool()?;
         keep_latest(&mut self.executed, (height, block_hash), KEPT_RECORDS);
         self.executed_count += 1;
@@ -1789,7 +1860,21 @@ impl Node {
     /// # Errors
     /// See [`NodeError`].
     pub fn transaction(&mut self, hash: &[u8; 32]) -> Result<Option<Vec<u8>>, NodeError> {
-        self.query_decoded(orange_abi::chain::query::TRANSACTION, hash)
+        self.transaction_at(hash, None)
+    }
+
+    /// The raw transaction by hash as the state after block `at` has it
+    /// (see [`Node::query_at`]): whole at the height of its receipt, also
+    /// when its body was cut since (spec 06 §5.2).
+    ///
+    /// # Errors
+    /// See [`Node::query_at`].
+    pub fn transaction_at(
+        &mut self,
+        hash: &[u8; 32],
+        at: Option<u64>,
+    ) -> Result<Option<Vec<u8>>, NodeError> {
+        self.query_decoded_at(orange_abi::chain::query::TRANSACTION, hash, at)
     }
 
     /// Contract code at `address`; empty for an account without code.

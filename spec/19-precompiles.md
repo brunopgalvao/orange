@@ -195,7 +195,7 @@ together under 10^9, an eighth of that room, whatever the number of delegators' 
 - governance, 10^9;
 - the transactions that do not run, 4.4 · 10^9, and the cut, 2.3 · 10^9;
 
-together 3.33 · 10^10, under 2^35 = 3.44 · 10^10 by 3%. It holds for a `max_txs` of up to 65 000; the default is 64.
+together 3.33 · 10^10, under 2^35 = 3.44 · 10^10 by 3%. It holds for a `max_txs` of up to 65 000, the most the `orange` command takes in a genesis file; the default is 64.
 
 ## 6. Conformance
 

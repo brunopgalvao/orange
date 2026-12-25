@@ -2,6 +2,7 @@
 //! governance calls (spec 13 §9).
 
 use orange_abi::Decode;
+use orange_abi::bulk::BulkLane;
 use orange_abi::chain::GenesisParams;
 use orange_abi::fees::FeeParams;
 use orange_abi::governance::{Call, GOVERNANCE_ADDRESS, GovernanceParams, mode};
@@ -187,6 +188,33 @@ fn gov_encodes_every_call() {
                 params: FeeParams::default(),
             }),
         ),
+        (
+            vec![
+                "set-bulk-lane",
+                &guardian,
+                "0x01020304",
+                "278528",
+                "11000000",
+                "8",
+                "1024",
+            ],
+            wrapped(Call::SetBulkLane {
+                lane: BulkLane {
+                    to: [0xAB; 20],
+                    selector: [1, 2, 3, 4],
+                    max_bytes: 278_528,
+                    max_gas: 11_000_000,
+                    max_txs: 8,
+                    body_blocks: 1_024,
+                },
+            }),
+        ),
+        (
+            vec!["set-bulk-lane", "none"],
+            wrapped(Call::SetBulkLane {
+                lane: BulkLane::default(),
+            }),
+        ),
     ];
     for (args, expected) in cases {
         let call = parse(&words(&args)).unwrap();
@@ -234,6 +262,53 @@ fn gov_encodes_every_call() {
         call.parse::<u64>().unwrap() - plain.parse::<u64>().unwrap(),
         65_536 - 256
     );
+}
+
+#[test]
+fn a_bulk_lane_is_shown_and_checked() {
+    let to = format!("0x{}", "ab".repeat(20));
+    let good = ["0x01020304", "278528", "11000000", "8", "1024"];
+    let with = |to: &str, at: usize, value: &str| {
+        let mut args = vec!["set-bulk-lane", to];
+        args.extend(good);
+        args[at] = value;
+        parse(&words(&args))
+    };
+    let text = describe(&with(&to, 1, &to).unwrap());
+    let shown = format!(
+        "\nlane     calls of 0x01020304 on {to}\n         a block runs at most 8 of them, of 278528 bytes and 11000000 gas in all\n         their calldata leaves the state after 1024 blocks\n"
+    );
+    assert!(text.contains(&shown), "{text}");
+    let removal = describe(&parse(&words(&["set-bulk-lane", "none"])).unwrap());
+    assert!(removal.ends_with("\nlane     none: removes the bulk lane"));
+    let fees = describe(&parse(&words(&["set-fee-params", "0", "0", "0", "burn"])).unwrap());
+    assert!(!fees.contains("lane"), "{fees}");
+
+    let system = "0x0000000000000000000000000000000000005354";
+    let zero = format!("0x{}", "00".repeat(20));
+    for (at, value, message) in [
+        (1, "0x01", "to must be a 0x address"),
+        (1, zero.as_str(), "set-bulk-lane none removes the lane"),
+        (1, system, "cannot be of a system address"),
+        (2, "0x010203", "selector must be 4 bytes of 0x hex"),
+        (2, "zz", "selector must be 4 bytes of 0x hex"),
+        (3, "131071", "maxBytes must be 131072 to 524288"),
+        (3, "524289", "maxBytes must be 131072 to 524288"),
+        (3, "x", "maxBytes must be a number"),
+        (4, "20999", "maxGas must be 21000 to 15000000"),
+        (4, "15000001", "maxGas must be 21000 to 15000000"),
+        (5, "0", "maxTxs must be 1 to 16250"),
+        (5, "16251", "maxTxs must be 1 to 16250"),
+        (6, "1023", "bodyBlocks must be 1024 to 4294967295"),
+        (6, "4294967296", "bodyBlocks must be 1024 to 4294967295"),
+    ] {
+        let why = with(&to, at, value).unwrap_err();
+        assert!(why.starts_with("gov: ") && why.contains(message), "{why}");
+    }
+    for args in [vec!["set-bulk-lane"], vec!["set-bulk-lane", &to, "8"]] {
+        let why = parse(&words(&args)).unwrap_err();
+        assert!(why.contains("set-bulk-lane takes <to>"), "{why}");
+    }
 }
 
 #[test]

@@ -37,6 +37,11 @@ pub const MAX_RESPONSE_BYTES: usize = 25_000_000;
 /// spec 20 §8.6).
 pub const MAX_LOGS: usize = 10_000;
 
+/// Most transactions whose cut bodies one block with full transactions reads
+/// back from the states in which they were whole (spec 20 §3.6): each costs
+/// two kernel queries more, and a faulty leader can list tens of thousands.
+pub const MAX_WHOLE_BODIES: usize = 256;
+
 /// Work the node must keep doing while requests are served: polling the
 /// network and ticking the clock. Requests run on the thread that drives
 /// consensus, so the server runs this after each request it answers, and
@@ -655,6 +660,7 @@ impl Rpc {
             "orange_getGovernance" => crate::governance::governance(&mut self.node)?,
             "orange_getProposals" => crate::governance::proposals(&mut self.node)?,
             "orange_getProposal" => crate::governance::proposal(&mut self.node, params)?,
+            "orange_getBulkLane" => views::bulk_lane(self.node.bulk_lane()),
             "orange_status" => crate::status::status(&mut self.node)?,
             "orange_upgradeStatus" => crate::upgrades::upgrade_status(&mut self.node)?,
             // Tracing holds the node's thread for up to the trace budget, so
@@ -968,6 +974,18 @@ impl Rpc {
         Ok(bytes.map(|bytes| Stored::read(hash, bytes)))
     }
 
+    /// `stored`, the transaction `hash` as the latest state has it, or whole
+    /// if its body was cut since and the node still has the state after the
+    /// block at `height`, that of its receipt (spec 20 §3.6).
+    fn whole(&mut self, hash: &[u8; 32], stored: Stored, height: u64) -> Stored {
+        if stored.cut.is_none() || height < self.node.oldest_state() {
+            return stored;
+        }
+        let raw = self.node.transaction_at(hash, Some(height)).ok().flatten();
+        raw.filter(|raw| keccak256(raw) == *hash)
+            .map_or(stored, |raw| Stored { raw, cut: None })
+    }
+
     /// Where the mined transaction `hash` went. Bytes that do not decode
     /// went nowhere.
     fn destination(&mut self, hash: &[u8; 32]) -> Result<Destination, RpcError> {
@@ -1062,6 +1080,7 @@ impl Rpc {
             let (_, block_hash) = self.header_at(receipt.height)?.unwrap_or_default();
             let position = self.position(block_hash, receipt.height, receipt.index);
             let price = receipt.effective_gas_price;
+            let stored = self.whole(hash, stored, receipt.height);
             return Ok(stored.view(hash, &receipt.from, &position, price));
         }
         let pending = self.node.mempool().get(hash);
@@ -1079,8 +1098,15 @@ impl Rpc {
         let receipts = self.receipts_of(header)?;
         let mut raws = Vec::with_capacity(receipts.len());
         let mut transactions = Vec::with_capacity(receipts.len());
+        let mut cut = 0;
         for (tx_hash, receipt) in header.tx_hashes.0.iter().zip(&receipts) {
-            let stored = self.stored(tx_hash)?.unwrap_or_default();
+            let mut stored = self.stored(tx_hash)?.unwrap_or_default();
+            if full && stored.cut.is_some() && cut < MAX_WHOLE_BODIES {
+                cut += 1;
+                // Its receipt can be a later block's (`receipts_of`).
+                let of = self.node.receipt(tx_hash)?.unwrap_or_default();
+                stored = self.whole(tx_hash, stored, of.height);
+            }
             transactions.push(if full {
                 let position = self.position(*hash, header.height, receipt.index);
                 let price = receipt.effective_gas_price;

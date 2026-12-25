@@ -32,8 +32,14 @@
 //! orange gov set-mode stake                           # each wrapped in `submit` to the governance address
 //! orange gov set-params <voting> <timelock> <quorumBps> <deposit wei>
 //! orange gov set-fee-params <denominator> <elasticity> <minBaseFee wei> <treasury address|burn>
+//! orange gov set-bulk-lane <to> <0x selector> <maxBytes> <maxGas> <maxTxs> <bodyBlocks>
+//! orange gov set-bulk-lane none                       # removes the lane
 //! ```
 
+use orange_abi::bulk::{
+    BulkLane, LANE_TXS_DIVISOR, MAX_LANE_BYTES, MAX_LANE_GAS, MIN_BODY_BLOCKS, MIN_LANE_BYTES,
+    MIN_LANE_GAS,
+};
 use orange_abi::chain::CallRequest;
 use orange_abi::fees::FeeParams;
 use orange_abi::governance::{
@@ -67,6 +73,85 @@ fn wei(text: &str, what: &str) -> Result<u128, String> {
     u128::from_str_radix(digits, radix)
         .ok()
         .ok_or_else(|| format!("gov: {what} must be a decimal or 0x hex amount in wei"))
+}
+
+/// The bulk lane (spec 06 §5.2) that `words`, the arguments of
+/// `set-bulk-lane`, name; `none` is the removal of the lane. The kernel
+/// refuses a lane outside its bounds (spec 13 §9.5), so the command does
+/// too, but for a `maxTxs` above a quarter of the chain's own, which it
+/// does not know.
+fn parse_lane(words: &[String]) -> Result<BulkLane, String> {
+    if words == ["none"] {
+        return Ok(BulkLane::default());
+    }
+    let [to, selector, max_bytes, max_gas, max_txs, body_blocks] = words else {
+        return Err(
+            "gov: set-bulk-lane takes <to> <0x selector> <maxBytes> <maxGas> <maxTxs> <bodyBlocks>, or none"
+                .to_owned(),
+        );
+    };
+    let to = address(to, "to")?;
+    if to == [0; 20] {
+        return Err("gov: to must not be zero; set-bulk-lane none removes the lane".to_owned());
+    }
+    if is_system(&to) {
+        return Err("gov: the bulk lane cannot be of a system address".to_owned());
+    }
+    let selector = orange_rpc::methods::parse_hex(selector)
+        .ok()
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .ok_or("gov: selector must be 4 bytes of 0x hex")?;
+    let within = |text: &str, what: &str, least: u64, most: u64| {
+        let n = number(text, what)?;
+        if (least..=most).contains(&n) {
+            Ok(n)
+        } else {
+            Err(format!("gov: {what} must be {least} to {most}"))
+        }
+    };
+    let small = |text: &str, what: &str, least: u32, most: u32| {
+        within(text, what, least.into(), most.into()).map(|n| u32::try_from(n).unwrap_or(u32::MAX))
+    };
+    Ok(BulkLane {
+        to,
+        selector,
+        max_bytes: small(max_bytes, "maxBytes", MIN_LANE_BYTES, MAX_LANE_BYTES)?,
+        max_gas: within(max_gas, "maxGas", MIN_LANE_GAS, MAX_LANE_GAS)?,
+        max_txs: small(
+            max_txs,
+            "maxTxs",
+            1,
+            crate::MAX_BLOCK_TXS / LANE_TXS_DIVISOR,
+        )?,
+        body_blocks: small(body_blocks, "bodyBlocks", MIN_BODY_BLOCKS, u32::MAX)?,
+    })
+}
+
+/// The lines of [`describe`] on the bulk lane, when `call` submits one.
+fn describe_lane(call: &Call) -> Option<String> {
+    let Call::Submit {
+        target: GOVERNANCE_ADDRESS,
+        data,
+    } = call
+    else {
+        return None;
+    };
+    let Some(Call::SetBulkLane { lane }) = Call::decode(data) else {
+        return None;
+    };
+    if !lane.is_set() {
+        return Some("\nlane     none: removes the bulk lane".to_owned());
+    }
+    let hex = orange_rpc::methods::data;
+    Some(format!(
+        "\nlane     calls of {} on {}\n         a block runs at most {} of them, of {} bytes and {} gas in all\n         their calldata leaves the state after {} blocks\n         maxTxs must be at most a quarter of the chain's (orange_status)",
+        hex(&lane.selector),
+        hex(&lane.to),
+        lane.max_txs,
+        lane.max_bytes,
+        lane.max_gas,
+        lane.body_blocks,
+    ))
 }
 
 /// The governance call `args` (the words after `orange gov`) name.
@@ -160,6 +245,9 @@ pub fn parse(args: &[String]) -> Result<Call, String> {
             }
             action(Call::SetFeeParams { params })
         }
+        "set-bulk-lane" => action(Call::SetBulkLane {
+            lane: parse_lane(&args[1..])?,
+        }),
         other => return Err(format!("gov: unknown subcommand {other}")),
     })
 }
@@ -167,7 +255,8 @@ pub fn parse(args: &[String]) -> Result<Call, String> {
 /// What `orange gov` prints: where to send the call, its calldata, the least
 /// gas limit admission takes for it (the calldata's intrinsic gas at the
 /// EIP-7623 floor plus the governance surcharge, spec 13 §9.9, which
-/// `eth_estimateGas` also reports), and for a submission the value to send.
+/// `eth_estimateGas` also reports), for a submission the value to send, and
+/// for one of `setBulkLane` the lane's values.
 #[must_use]
 pub fn describe(call: &Call) -> String {
     let data = call.encode();
@@ -186,6 +275,7 @@ pub fn describe(call: &Call) -> String {
             "\nvalue    0 from the key or a validator; else the proposal deposit (orange_getGovernance)",
         );
     }
+    text.extend(describe_lane(call));
     if matches!(call, Call::Execute { .. }) {
         text.push_str("\n         plus the call's gas, for a proposal that carries a call");
     }

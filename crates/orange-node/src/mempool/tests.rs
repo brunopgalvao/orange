@@ -5,6 +5,8 @@
 use super::*;
 use proptest::prelude::*;
 
+mod lane;
+
 const GAS: u64 = 21_000;
 
 /// A pool transaction of sender `[sender; 20]` paying `fee` on both fee
@@ -24,6 +26,8 @@ fn sized(sender: u8, nonce: u64, fee: u128, size: usize) -> PoolTx {
         gas: GAS,
         cost: u128::from(GAS).saturating_mul(fee),
         authorities: Vec::new(),
+        to: None,
+        selector: None,
         priority: u64::try_from(fee).unwrap_or(u64::MAX),
         arrival: 0,
         announced: false,

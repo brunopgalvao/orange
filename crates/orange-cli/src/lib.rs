@@ -39,6 +39,7 @@
 //! The genesis file is
 //! JSON: `{"chainId": 1337, "slotMs": 400, "maxTxs": 64,
 //! "alloc": {"0x<address>": "<wei>"}, "validators": ["0x<32-byte id>"]}`.
+//! `maxTxs`, the most transactions of a block, is at most [`MAX_BLOCK_TXS`].
 //! An `alloc` entry is a balance, or a geth-style account that predeploys a
 //! contract: `{"balance": "<wei>", "nonce": "0x1", "code": "0x<bytecode>",
 //! "storage": {"0x<slot>": "0x<value>"}}`, every field optional. An
@@ -144,7 +145,7 @@ pub const USAGE: &str = "usage:
   orange genesis hash --genesis <genesis.json> --kernel <kernel>
   orange genesis verify --genesis <genesis.json> --kernel <kernel> --hash <0x genesis hash> [--key-file <key>] [--operator <card.json>]...
   orange snapshot export --data-dir <dir> --out <file> [--epoch <n>] | verify --snapshot <file> --genesis <genesis.json> [--trust-key <id>:<0x 96 bytes> | <0x 96 bytes>] | import --snapshot <file> --data-dir <dir> --kernel <kernel> --genesis <genesis.json> [--trust-key <id>:<0x 96 bytes> | <0x 96 bytes>] | trust-key --rpc <addr,...>
-  orange gov  submit <target> <0x calldata> | vote <id> yes|no | execute <id> | veto <id> | pause <target> | set-guardian <address> | set-mode stake | set-params <voting> <timelock> <quorumBps> <deposit> | set-fee-params <denominator> <elasticity> <minBaseFee> <treasury|burn>
+  orange gov  submit <target> <0x calldata> | vote <id> yes|no | execute <id> | veto <id> | pause <target> | set-guardian <address> | set-mode stake | set-params <voting> <timelock> <quorumBps> <deposit> | set-fee-params <denominator> <elasticity> <minBaseFee> <treasury|burn> | set-bulk-lane <to> <0x selector> <maxBytes> <maxGas> <maxTxs> <bodyBlocks> | set-bulk-lane none
   orange doctor [--rpc 127.0.0.1:8545] [--max-head-age <s>] [--max-finality-lag <blocks>] [--min-peers <n>] [--max-mempool <txs>] [--max-call-ms <ms>]
   orange upgrade --kernel <kernel.elf|kernel.orange> (--key <64 hex> | --key-file <path>) [--rpc 127.0.0.1:8545] [--delay <blocks>] [--required-gates <g,g,...>] [--timeout <s>]
   orange devnet init --dir <dir> --kernel <kernel.elf|kernel.orange> [--validators 4] [--chain-id 1337] [--slot-ms 400] [--epoch-blocks 20] [--dkg-phase-blocks 5] [--upgrade-delay 2] [--host 127.0.0.1] [--p2p-port 30301] [--rpc-port 8545] [--seed <64 hex>] [--governance-key <64 hex>] [--force]
@@ -157,6 +158,12 @@ pub const USAGE: &str = "usage:
 
 /// Where `orange node` listens for peers unless `--listen` says otherwise.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:30333";
+
+/// The largest `maxTxs` a genesis file may set: the kernel gas of a block is
+/// bounded for blocks of at most so many transactions (spec 19 §5.1). One of
+/// more can pass that bound, or be too long for a query to read back, which
+/// stops the node that executes it.
+pub const MAX_BLOCK_TXS: u32 = 65_000;
 
 /// Parses a genesis JSON document.
 ///
@@ -191,7 +198,10 @@ pub fn parse_genesis(text: &str) -> Result<Genesis, String> {
         admission: parse_admission(&v, &allocations)?,
         max_txs: u32::try_from(max_txs)
             .ok()
-            .ok_or("genesis: maxTxs too large")?,
+            .filter(|n| *n <= MAX_BLOCK_TXS)
+            .ok_or(format!(
+                "genesis: maxTxs too large: {max_txs}, at most {MAX_BLOCK_TXS}"
+            ))?,
         allocations: Seq(allocations),
         upgrades: parse_upgrades(&v)?,
         staking: staking::parse_staking(&v)?,

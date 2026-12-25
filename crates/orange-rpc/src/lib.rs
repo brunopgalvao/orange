@@ -7,7 +7,8 @@
 //! `eth_newFilter`), fee history and the `txpool` namespace, the
 //! bridge relayer's `orange_getFinalityProof`, `orange_getOutboxProof` and
 //! `orange_getRotation`, governance's `orange_getGovernance`,
-//! `orange_getProposals` and `orange_getProposal`, `orange_status`, by which
+//! `orange_getProposals` and `orange_getProposal`, `orange_getBulkLane`,
+//! `orange_status`, by which
 //! a tool turns heights into block numbers, the operator's
 //! `orange_upgradeStatus`, and geth's tracing methods `debug_traceTransaction`,
 //! `debug_traceBlockByNumber`, `debug_traceBlockByHash` and `debug_traceCall`

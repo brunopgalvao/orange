@@ -159,7 +159,11 @@ fn genesis_parsing() {
         ),
         (
             r#"{"chainId": 1, "maxTxs": 5000000000}"#,
-            "maxTxs too large",
+            "maxTxs too large: 5000000000, at most 65000",
+        ),
+        (
+            r#"{"chainId": 1, "maxTxs": 65001}"#,
+            "maxTxs too large: 65001, at most 65000",
         ),
         (r#"{"chainId": 1, "validators": [5]}"#, "must be strings"),
         (r#"{"chainId": 1, "validators": ["zz"]}"#, "0x hex"),
