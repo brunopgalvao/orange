@@ -768,6 +768,28 @@ impl Ctx {
         view_timeout_ms(self.params.slot_ms, self.s.backoff)
     }
 
+    /// Whether this node timed out view 1 of a chain it has executed nothing
+    /// of: on a new chain every validator does, and waits there until it has
+    /// heard a quorum do the same (spec 08 §7b).
+    fn starting(&self) -> bool {
+        self.s.view == 1 && self.s.timed_out && state::height().unwrap_or(0) == 0
+    }
+
+    /// Sets the timer that repeats this view's timeout vote: after the view
+    /// timeout, and after one slot while the chain is starting, when the
+    /// first votes may have gone out before any peer was connected.
+    fn repeat_timeout(&mut self) {
+        let after = if self.starting() {
+            self.params.slot_ms
+        } else {
+            self.timeout_ms()
+        };
+        self.effects.push(Effect::SetTimer {
+            timer_id: timeout_timer(self.s.view),
+            deadline_ms: self.s.now_ms + after,
+        });
+    }
+
     fn request_mempool(&mut self) {
         self.s.proposing = true;
         let skip = Seq(self.carried());
@@ -793,10 +815,7 @@ impl Ctx {
             self.cast(KIND_VOTE, view, ZERO);
             self.check_timeout(view);
             if self.s.view == view {
-                self.effects.push(Effect::SetTimer {
-                    timer_id,
-                    deadline_ms: now_ms + self.timeout_ms(),
-                });
+                self.repeat_timeout();
             }
         } else if self.is_leader(view)
             && !self.s.proposing
@@ -1743,6 +1762,12 @@ impl Ctx {
     /// or a node slower than the base timeout still gets views notarized;
     /// views notarized well within the timeout shorten it again.
     fn advance(&mut self, certificate: &Certificate) {
+        // The peers whose votes this node leaves on may not have its own yet,
+        // and a certificate witnesses nothing: they would stay under the
+        // signing guard for two views more (spec 08 §7b).
+        if self.starting() {
+            self.cast(KIND_VOTE, self.s.view, ZERO);
+        }
         persist::set(ENTRY_KEY, certificate);
         if certificate.hash == ZERO {
             self.s.backoff = (self.s.backoff + 1).min(MAX_BACKOFF);
@@ -2514,6 +2539,7 @@ pub fn step(input: &Input) -> Seq<Effect> {
                 // know, and its peers learn that it is here (spec 08 §7b).
                 c.s.timed_out = true;
                 c.cast(KIND_VOTE, c.s.view, ZERO);
+                c.repeat_timeout();
                 c.check_timeout(c.s.view);
             }
             c.dkg_step(executed);

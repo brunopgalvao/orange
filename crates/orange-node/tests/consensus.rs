@@ -2017,6 +2017,35 @@ fn a_wiped_leader_does_not_propose_again_in_its_view() {
     assert_agreement(&sim, &[0, 1, 2, 3]);
 }
 
+/// Validators of a new chain that start a little apart and connect only after
+/// their first messages are lost, as processes on a real network do, make
+/// their first block soon after they repeat what was lost: none of them is
+/// left under the signing guard while the others go on (spec 08 §7b).
+#[test]
+fn a_new_chain_starts_soon_after_its_validators_connect() {
+    let keys = keys(4);
+    let kernel = kernel_module();
+    let genesis = genesis(&keys, address(&keys[0]));
+    for apart in [0, 10, 50, 300] {
+        let mut sim = Sim::new(kernel, &genesis, &keys, 0, &at(10_000), 5).unwrap();
+        let connected = 11_000;
+        sim.filter_links(Some(Box::new(move |_, _, now| {
+            (now >= connected).then_some(0)
+        })));
+        (0..4).for_each(|i| sim.crash(i));
+        for i in 0..4 {
+            sim.advance(10 + apart).unwrap();
+            sim.revive_from_scratch(i, kernel, &genesis).unwrap();
+        }
+        let reached = sim
+            .run_until(20_000, |s| s.nodes.iter().all(|n| !n.finalized.is_empty()))
+            .unwrap();
+        assert!(reached, "{apart} ms apart");
+        let took = sim.now_ms - connected;
+        assert!(took <= 4 * SLOT_MS, "{apart} ms apart: {took} ms");
+    }
+}
+
 /// A guarded node whose process dies in the first sync of its driver store,
 /// after the state file is replaced and before the journal is written,
 /// starts again with a state and no tables. That state is one it made under
