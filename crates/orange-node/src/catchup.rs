@@ -287,7 +287,12 @@ impl CatchUp {
             // Nothing to serve from: a poll asks someone else, but not at
             // once. While no reachable peer holds the blocks, each would
             // answer so, and requests would follow one another without end.
-            self.again_ms = now_ms + FIRST_WAIT_MS;
+            // An answer to a batch asked ahead puts off nothing: a peer
+            // could otherwise keep the blocks the driver waits for from
+            // ever being asked of another.
+            if self.wanted.is_some_and(|(_, from)| from == flight.from) {
+                self.again_ms = now_ms + FIRST_WAIT_MS;
+            }
             return None;
         };
         let length = response.proposals.0.len() as u64;

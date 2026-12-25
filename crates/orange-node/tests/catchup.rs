@@ -653,3 +653,53 @@ fn an_answer_taken_before_the_host_finalizes_it_is_no_refusal() {
     c.settle(0);
     assert_eq!((c.parked(), c.depth()), (1, depth));
 }
+
+/// An answer to a batch asked ahead that serves nothing does not put off the
+/// blocks the driver waits for: a peer that left a gap and answers every
+/// request at once with nothing would otherwise keep the node on it for ever.
+#[test]
+fn useless_answers_to_batches_asked_ahead_do_not_delay_the_driver() {
+    let mut c = CatchUp::default();
+    let mut out = Vec::new();
+    c.heard(B, 0);
+    c.on_request(A, 1, ask(1), 0, &mut out);
+    sent(&mut out);
+    // A hands over 1 to 4, then one block at 5 and four at 9: 6 to 8 are missing.
+    handed(c.on_response(A, HOST_IDS, answer(1, 4, 1_000), 1, &mut out));
+    let ahead = sent(&mut out);
+    assert_eq!(ahead, vec![(A, HOST_IDS + 1, 5), (A, HOST_IDS + 2, 9)]);
+    c.on_response(A, HOST_IDS + 2, answer(9, 12, 1_000), 2, &mut out);
+    c.on_response(A, HOST_IDS + 1, answer(5, 5, 1_000), 2, &mut out);
+    let mut flights = sent(&mut out);
+    c.settle(4);
+    assert!(c.on_request(A, 2, ask(5), 3, &mut out).is_some());
+    c.settle(5);
+    assert!(c.on_request(A, 3, ask(6), 3, &mut out).is_none());
+    flights.extend(sent(&mut out));
+    assert!(flights.contains(&(A, flights.last().unwrap().1, 6)));
+    // A answers whatever it is asked with nothing, at once.
+    let empty = SyncResponse {
+        certificate: Some(Certificate::default()),
+        ..SyncResponse::default()
+    }
+    .to_bytes();
+    let mut now = 3;
+    let mut asked = None;
+    while asked.is_none() && now < 10 * FIRST_WAIT_MS {
+        for (peer, id, from) in std::mem::take(&mut flights) {
+            if (peer, from) == (B, 6) {
+                asked = Some(now);
+            } else if peer == A {
+                c.on_response(A, id, empty.clone(), now, &mut out);
+            }
+        }
+        now += 20;
+        c.heard(B, now);
+        c.poll(now, 5, &mut out);
+        flights.extend(sent(&mut out));
+    }
+    assert!(
+        asked.is_some_and(|at| at <= 2 * FIRST_WAIT_MS),
+        "asked B at {asked:?}"
+    );
+}
