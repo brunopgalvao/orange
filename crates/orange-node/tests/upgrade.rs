@@ -948,9 +948,14 @@ fn a_chain_moves_from_an_older_kernel_to_the_current_one() {
     let view = proposal(&mut sim.nodes[0], 1).unwrap();
     assert_eq!(view, open, "the new kernel reads the open proposal alike");
 
-    // The others vote under the new kernel.
-    for i in [1, 2] {
-        let receipt = sim_include(&mut sim, &live, &governs(&val[i], 0, &vote(true)));
+    // The others vote under the new kernel, and the delegator votes as it
+    // did before, which changes nothing if its first vote is found.
+    for raw in [
+        governs(&val[1], 0, &vote(true)),
+        governs(&val[2], 0, &vote(true)),
+        governs(&alice, 7, &vote(true)),
+    ] {
+        let receipt = sim_include(&mut sim, &live, &raw);
         assert_eq!(receipt.status, 1);
         assert!(receipt.height > h);
     }
@@ -1063,7 +1068,7 @@ fn a_chain_moves_from_an_older_kernel_to_the_current_one() {
     let receipt = sim_include(
         &mut sim,
         &all,
-        &stakes(&alice, 7, 0, &StakingAction::Withdraw),
+        &stakes(&alice, 8, 0, &StakingAction::Withdraw),
     );
     assert_eq!(receipt.status, 1);
     for node in &mut sim.nodes {
