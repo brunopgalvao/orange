@@ -1172,7 +1172,7 @@ fn wrong_routes(registry: &serde_json::Value, networks: &serde_json::Value) -> O
 }
 
 /// `ops/message-routes.json`, the registry of open message routes (spec 26
-/// §9.6): both ends are registered networks, and no pair is listed twice.
+/// §10.6): both ends are registered networks, and no pair is listed twice.
 #[test]
 fn the_registry_of_message_routes_is_well_formed() {
     let ops = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ops");

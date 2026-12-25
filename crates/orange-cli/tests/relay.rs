@@ -1,5 +1,5 @@
 //! `orange relay` between two networks of separate processes, one of which
-//! continues another chain (spec 26 §9). The short form, two networks of one
+//! continues another chain (spec 26 §10). The short form, two networks of one
 //! validator, runs with the other tests; the long one, four validators each,
 //! blocks full of transactions, two relayers, and nodes that stop, runs with
 //! `--ignored`.
@@ -291,7 +291,7 @@ fn networks(dir: &Path, validators: usize) -> [Net; 2] {
 /// The configuration of relayer `n`.
 fn config(dir: &Path, nets: &[Net; 2], n: u8) -> PathBuf {
     let secret = dir.join(format!("key-{n}"));
-    std::fs::write(&secret, hex(&[0x70 + n; 32])).unwrap();
+    write_key(&secret, &hex(&[0x70 + n; 32]));
     let chain = |net: &Net, name: &str| {
         let nodes = net.devnet.nodes.iter();
         let mut rpc: Vec<String> = nodes.map(|n| format!("http://{}", n.rpc)).collect();
@@ -432,7 +432,7 @@ fn a_relayer_joins_two_networks() {
     assert_eq!(code, Some(i32::from(LEFT)), "{text}");
     assert!(text.contains("put off: DeliveryFailed") && !south.received(&stuck));
     // Its key file is another's, whose account is empty.
-    std::fs::write(dir.join("key-0"), "11".repeat(32)).unwrap();
+    write_key(&dir.join("key-0"), &"11".repeat(32));
     std::fs::remove_file(dir.join("state-0")).unwrap();
     let accept = abi::call("setMode(uint8)", &[num(0)]);
     south.run(&owner(), south.contracts.app, 0, &accept);
@@ -604,6 +604,10 @@ fn two_relayers_through_full_blocks_and_restarts() {
         }
         eprintln!("all ended {:?} after the last was sent", start.elapsed());
     });
+    // Each may be handed on just now, but both are kept up.
+    until(60, "current keys", || {
+        nets[0].current(&nets[1]) && nets[1].current(&nets[0])
+    });
     drop(relays);
     let me = address(&owner());
     let held = |i: usize, token| nets[i].view(&token, "balanceOf(address)", &[Abi::address(&me)]);
@@ -613,7 +617,6 @@ fn two_relayers_through_full_blocks_and_restarts() {
     assert_eq!(held(0, nets[0].contracts.far_token), Some(280));
     let refunded = nets.each_ref().map(|n| n.balance(&n.contracts.app));
     assert_eq!(refunded, apps.map(|before| before + 4 * 333));
-    assert!(nets[0].current(&nets[1]) || nets[1].current(&nets[0]));
     for n in 0..2 {
         let log = std::fs::read_to_string(dir.join(format!("relay-{n}.log"))).unwrap();
         let done = |line: &&str| !line.contains("reverted, not done");
@@ -633,6 +636,13 @@ fn two_relayers_through_full_blocks_and_restarts() {
             log.matches("reverted, not done").count(),
         );
     }
+}
+
+/// Writes a file that only its owner can read, as a key must be.
+fn write_key(path: &Path, key: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::write(path, key).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 struct Raise<'a>(&'a AtomicBool);

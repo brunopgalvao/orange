@@ -321,6 +321,8 @@ impl World {
             root_interval_ms: 1_000,
             resubmit_ms: 5_000,
             max_message_gas: 5_000_000,
+            serve_first: Vec::new(),
+            serve_only: Vec::new(),
             state_file: None,
         }
     }

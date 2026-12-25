@@ -48,9 +48,17 @@ impl Transport for Http {
                 .max(Duration::from_millis(1))
         };
         let host = url.trim_start_matches("http://").trim_end_matches('/');
-        let mut addresses = host.to_socket_addrs().map_err(fail)?;
-        let address = addresses.next().ok_or("the name has no address")?;
-        let mut stream = TcpStream::connect_timeout(&address, left()).map_err(fail)?;
+        // A name may have several addresses, of which only some answer.
+        let addresses: Vec<_> = host.to_socket_addrs().map_err(fail)?.collect();
+        let each = left() / u32::try_from(addresses.len().max(1)).unwrap_or(u32::MAX);
+        let mut stream = Err("the name has no address".to_owned());
+        for address in &addresses {
+            stream = TcpStream::connect_timeout(address, each).map_err(fail);
+            if stream.is_ok() {
+                break;
+            }
+        }
+        let mut stream = stream?;
         stream.set_write_timeout(Some(left())).map_err(fail)?;
         stream.set_read_timeout(Some(left())).map_err(fail)?;
         let request = format!(
@@ -79,13 +87,40 @@ impl Transport for Http {
                 return Err(late);
             }
         }
-        let text = String::from_utf8(raw).map_err(|e| e.to_string())?;
-        let (head, body) = text.split_once("\r\n\r\n").ok_or("not an HTTP answer")?;
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n");
+        let (head, body) = raw.split_at(split.ok_or("not an HTTP answer")?);
+        let (head, body) = (String::from_utf8_lossy(head), &body[4..]);
         let status = head.lines().next().unwrap_or_default();
         if status.split_whitespace().nth(1) != Some("200") {
-            return Err(format!("answered {status}"));
+            return Err(format!("answered {}", clip(status)));
         }
-        Ok(body.to_owned())
+        let chunked = head.lines().any(|line| {
+            let line = line.to_ascii_lowercase();
+            line.starts_with("transfer-encoding:") && line.contains("chunked")
+        });
+        let body = if chunked {
+            joined(body).ok_or("a chunk of the answer is missing")?
+        } else {
+            body.to_vec()
+        };
+        String::from_utf8(body).map_err(|e| e.to_string())
+    }
+}
+
+/// The chunks of a body sent in chunks, up to the empty one that ends it.
+fn joined(mut body: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let end = body.windows(2).position(|w| w == b"\r\n")?;
+        let size = std::str::from_utf8(&body[..end]).ok()?;
+        let size = size.split(';').next().unwrap_or_default().trim();
+        let size = usize::from_str_radix(size, 16).ok()?;
+        if size == 0 {
+            return Some(out);
+        }
+        body = &body[end + 2..];
+        out.extend_from_slice(body.get(..size)?);
+        body = body.get(size.checked_add(2)?..)?;
     }
 }
 
@@ -96,6 +131,18 @@ pub struct RpcError {
     pub message: String,
     /// What a call reverted with, empty if nothing.
     pub data: Vec<u8>,
+}
+
+/// How a node says that a call ran past its query budget.
+const PAST_BUDGET: &str = "execution aborted";
+
+impl RpcError {
+    /// Whether the node gave up before the call ended: it says nothing of
+    /// whether a transaction would go through.
+    #[must_use]
+    pub fn gave_up(&self) -> bool {
+        self.data.is_empty() && self.message.starts_with(PAST_BUDGET)
+    }
 }
 
 /// One call: the method and its parameters.
@@ -291,6 +338,8 @@ mod tests {
         let url = server(vec![
             b"HTTP/1.1 200 OK\r\n\r\nhello".to_vec(),
             b"HTTP/1.1 503 Busy\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n3\r\nhel\r\nA;x=1\r\nlo, chunks\r\n0\r\n\r\n".to_vec(),
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n9\r\nhel".to_vec(),
             b"what?".to_vec(),
             vec![0xFF, 0xFE],
             endless,
@@ -305,8 +354,13 @@ mod tests {
             http.post(&url, "x"),
             Err("answered HTTP/1.1 503 Busy".to_owned())
         );
+        assert_eq!(http.post(&url, "x"), Ok("hello, chunks".to_owned()));
+        assert_eq!(
+            http.post(&url, "x"),
+            Err("a chunk of the answer is missing".to_owned())
+        );
         assert_eq!(http.post(&url, "x"), Err("not an HTTP answer".to_owned()));
-        assert!(http.post(&url, "x").unwrap_err().contains("utf-8"));
+        assert_eq!(http.post(&url, "x"), Err("not an HTTP answer".to_owned()));
         assert_eq!(
             http.post(&url, "x"),
             Err("the answer is longer than 4000 bytes".to_owned())
@@ -328,6 +382,24 @@ mod tests {
             Err("no whole answer in 300ms".to_owned())
         );
         assert_eq!(Http::default().max_bytes, 32 << 20);
+    }
+
+    #[test]
+    fn a_name_with_an_address_that_does_not_answer_is_no_dead_end() {
+        // `localhost` is both ::1 and 127.0.0.1, and only one listens.
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            let Ok(listener) = TcpListener::bind(address) else {
+                continue;
+            };
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0; 1 << 10]);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\nhere");
+            });
+            let url = format!("http://localhost:{port}");
+            assert_eq!(Http::default().post(&url, "x"), Ok("here".to_owned()));
+        }
     }
 
     struct Told(Rc<RefCell<Vec<String>>>, Vec<Result<&'static str, String>>);

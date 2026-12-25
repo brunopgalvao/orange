@@ -132,9 +132,9 @@ Two orange chains with a messenger on each ([spec 26](spec/26-chain-messages.md)
 {
   "chains": [
     {"name": "north", "chainId": 1001, "rpc": ["http://127.0.0.1:8545"], "messenger": "0x...",
-     "keyFile": "north.key", "dailyBudget": "50000000000000000", "maxFeePerGas": "100000000000"},
+     "keyFile": "north.key", "dailyBudget": "200000000000000000", "maxFeePerGas": "100000000000"},
     {"name": "south", "chainId": 2002, "rpc": ["http://127.0.0.1:9545"], "messenger": "0x...",
-     "keyFile": "south.key", "dailyBudget": "50000000000000000", "maxFeePerGas": "100000000000"}
+     "keyFile": "south.key", "dailyBudget": "200000000000000000", "maxFeePerGas": "100000000000"}
   ],
   "stateFile": "relay.state"
 }
@@ -147,11 +147,12 @@ orange relay --config relay.json                  # runs until stopped
 orange relay --config relay.json --once; echo $?  # 0 nothing left, 2 cannot start, 3 messages wait, 4 needs you
 ```
 
-- **Keys.** The keys only pay gas and have no rights in any contract. Give each relayer keys of its own, used by nothing else: two programs that send from one account replace each other's transactions. Keep the files readable by the relayer alone.
-- **Funding.** The first log lines name the account that pays on each chain; send it the chain's currency. Nobody pays relayers back. `dailyBudget` counts each transaction at the most it can cost, and a fifth of it is kept for key handoffs. Keep a `stateFile`: without one a restart begins the day's budget again.
+- **Keys.** The keys only pay gas and have no rights in any contract. Give each relayer keys of its own, used by nothing else: two programs that send from one account replace each other's transactions. The files must be readable by the relayer alone (`orange key generate` makes them so), or it does not start.
+- **Funding.** The first log lines name the account that pays on each chain; send it the chain's currency. Nobody pays relayers back. `dailyBudget` counts each transaction at the most it can cost; a fifth of it is kept for key handoffs and a fifth for timeouts and confirmations. The 0.2 above pay for some forty million gas of deliveries a day at a base fee of 1 gwei. Keep a `stateFile`: without one a restart begins the day's budget again.
+- **Strangers.** You pay for whoever sends messages. One sender cannot use up a day, but somebody with ten addresses and messages to a recipient that burns gas can, and then other deliveries wait for the next day; handoffs and refunds have their own part. If you relay for an app of your own, name its contracts in `serveFirst` (they go before all others) or `serveOnly` (nobody else is served): `"serveOnly": ["0x..."]`, senders or recipients. `maxMessageGas` limits what one message may cost.
 - **Nodes.** Give each chain two nodes or more. They must keep recent state (the default 1 024 blocks will do) and be reached over plain `http://`: use your own, or a tunnel. Before feature gate 2 is active, start them with a higher `--query-gas`, or the relayer sends light client updates without trying them first.
 - **Stopping.** Stop it whenever you like. It reads what it needs from the chains again.
-- **`NEEDS AN OPERATOR`** in the log means that waiting will not help: an account without funds, a used-up budget, a paused or stranded light client. The line says which.
+- **`NEEDS AN OPERATOR`** in the log means that waiting will not help: an account without funds, a used-up budget, a paused or stranded light client, or a light client that holds a state root its chain never had, which is an attack: have the guardian suspend the verifier. The line says which.
 - **If nobody relays**, no message arrives and no refund is paid, but nothing is lost: whoever relays later delivers what is still in time and times out the rest. The light clients are more urgent. One that misses key handoffs for longer than its key age can be deceived by keys whose holders have left, and has to be deployed again. Run a relayer even when no messages are sent, and better two, by different people.
 
 ## Monitor a node

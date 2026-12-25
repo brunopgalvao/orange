@@ -2,24 +2,30 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use orange_abi::types::Hash;
+use orange_abi::types::{Address, Hash};
 use orange_bridge::abi;
-use orange_bridge::messages::{CLOCK_SLOT, received_slot, sent_slot};
+use orange_bridge::messages::{CLOCK_SLOT, end_gas, received_slot, sent_slot};
 
 use crate::cache;
 use crate::chain::{Chain, Job, Problem};
 use crate::config::{ChainConfig, Config, Confirm, MAX_TX_GAS};
-use crate::link::{Link, Want, explain, refusal, retry_at};
-use crate::rpc::{Endpoint, Transport, hex};
-use crate::stream::{Phase, Stream, message};
-use crate::wallet::{Class, End, Refused, Signer};
+use crate::link::{Held, Link, Want, explain, refusal, retry_at};
+use crate::rpc::{Endpoint, RpcError, Transport, hex};
+use crate::stream::{Entry, Phase, Stream, message};
+use crate::wallet::{Class, DAY_MS, End, Refused, Shares, Signer};
 
 /// Most messages looked at in one round.
 const LOOKS: usize = 512;
-/// Most transactions of one key on their way.
-const MAX_IN_FLIGHT: usize = 16;
-/// Reverted transactions after which a message is paid for once an hour.
+/// Most transactions of one key on their way before no more deliveries are
+/// sent, and before no more ends of messages are.
+const MAX_IN_FLIGHT: [usize; 2] = [16, 24];
+/// Reverted transactions after which a delivery is not paid for again.
 const MAX_PAID: u32 = 3;
+/// What a delivery takes at most beside its recipient's share (spec 26 §8.1).
+const DELIVERY_GAS: u64 = 500_000;
+/// The part of what deliveries may cost in a day, and of what the ends of
+/// messages may, that one sender's may once half of it is spent.
+const SHARES: u128 = 10;
 /// Seconds before its deadline from which a delivery is not tried: it would
 /// be too late.
 const MARGIN: u64 = 5;
@@ -35,6 +41,8 @@ pub struct Step {
     pub busy: bool,
     /// Messages not finished.
     pub open: usize,
+    /// Whether some messages may not be known, because no node showed them.
+    pub unread: bool,
     /// What is in the way now.
     pub problems: Vec<Problem>,
     /// What to log: what was done, and problems as they come and go.
@@ -51,12 +59,14 @@ pub struct Relayer {
     streams: [Stream; 2],
     /// How long each chain's transactions wait for other relayers'.
     holds: [u64; 2],
+    /// What each sender's messages have cost on each chain today.
+    shares: [Shares; 2],
     poked_ms: [Option<u64>; 2],
     known: BTreeMap<String, bool>,
     lines: Vec<String>,
     problems: Vec<Problem>,
     saved_ms: Option<u64>,
-    saved_spent: [u128; 2],
+    saved_spent: [[u128; 3]; 2],
 }
 
 /// The two of `both`, the one at `i` first.
@@ -73,6 +83,54 @@ fn number(slot: &Hash) -> u64 {
 
 fn short(id: &Hash) -> String {
     hex(&id[..8])
+}
+
+/// The gas limits to send with, the best first, given what the node estimated
+/// for a call with `length` bytes of data, which is not believed any more once
+/// it `failed`.
+///
+/// # Errors
+/// Why it is not sent.
+fn gas_limits(
+    phase: Phase,
+    (dst_gas, callback_gas): (u32, u32),
+    length: usize,
+    estimate: Result<u64, RpcError>,
+    failed: bool,
+    max: u64,
+) -> Result<Vec<u64>, String> {
+    let plenty = match &estimate {
+        Ok(gas) => Some(gas.saturating_add(gas / 5)),
+        // It computes more than the node does for a query. What the contract
+        // asks for is known without it.
+        Err(e) if e.gave_up() => None,
+        Err(e) => return Err(explain(&e.data, &e.message)),
+    };
+    if phase == Phase::Deliver {
+        let promised = u64::from(dst_gas) * 64 / 63 + DELIVERY_GAS;
+        let needed = estimate.unwrap_or(promised);
+        if needed > max {
+            return Err(format!("needs {needed} gas, more than maxMessageGas"));
+        }
+        let gas = plenty.unwrap_or(promised);
+        let gas = if failed { gas.max(promised) } else { gas };
+        return Ok(vec![gas.min(max)]);
+    }
+    // An end must come about whatever `max` says. The callback is given what
+    // its sender asked for, if that is within `max`; with less the contract
+    // does not call, keeps it for `retryCallback` and goes on (spec 26 §4).
+    let own = end_gas(length);
+    let max = max.max(own).min(MAX_TX_GAS);
+    if callback_gas == 0 {
+        let gas = plenty.filter(|_| !failed).unwrap_or(own);
+        return Ok(vec![gas.min(max)]);
+    }
+    let full = own + (u64::from(callback_gas) + 15_000) * 64 / 63;
+    Ok(match (full <= max, phase) {
+        (true, Phase::TimeOut) => vec![full, own],
+        (true, _) => vec![full],
+        (false, _) => vec![own],
+    })
 }
 
 impl Relayer {
@@ -100,12 +158,13 @@ impl Relayer {
             links: Default::default(),
             streams: Default::default(),
             holds: [0; 2],
+            shares: Default::default(),
             poked_ms: [None; 2],
             known: BTreeMap::new(),
             lines: Vec::new(),
             problems: Vec::new(),
             saved_ms: None,
-            saved_spent: [0; 2],
+            saved_spent: [[0; 3]; 2],
         };
         relayer.load();
         relayer
@@ -136,6 +195,7 @@ impl Relayer {
                     let budget = &mut self.chains[i].wallet.budget;
                     (budget.day, budget.spent) = side.spent;
                     self.saved_spent[i] = budget.spent;
+                    self.shares[i] = side.shares;
                 }
             }
             Err(e) => self.lines.push(format!(
@@ -163,6 +223,7 @@ impl Relayer {
                 &self.streams[i],
                 &self.links[i].held[..],
                 (budget.day, budget.spent),
+                &self.shares[i],
             )
         });
         match cache::write(&path, &self.config, sides) {
@@ -180,34 +241,26 @@ impl Relayer {
     /// One round at `now_ms`, milliseconds since 1970: reads both chains and
     /// sends what they need.
     pub fn step(&mut self, now_ms: u64) -> Step {
-        let mut ready = true;
-        for i in 0..2 {
+        let mut fresh = [false; 2];
+        for (i, fresh) in fresh.iter_mut().enumerate() {
             let chain = &mut self.chains[i];
-            let ended = chain.wallet.sync(&mut chain.node, now_ms);
-            let (ended, synced) = match ended {
-                Ok(ended) => (ended, true),
-                Err(e) => {
-                    self.problems.push(e.into());
-                    (Vec::new(), false)
-                }
-            };
-            for (job, end) in ended {
+            let synced = chain.wallet.sync(&mut chain.node, now_ms);
+            for (job, end) in chain.wallet.ended() {
                 self.ended(i, job, end, now_ms);
             }
-            let fresh = synced && {
-                let outcome = self.chains[i].refresh(now_ms);
-                self.check(outcome).is_some()
-            };
-            ready &= fresh;
-            if fresh {
-                let stale = self.chains[i].stale(now_ms);
-                self.problems.extend(stale);
+            if self.check(synced.map_err(Problem::from)).is_none() {
+                continue;
+            }
+            let outcome = self.chains[i].refresh(now_ms);
+            *fresh = self.check(outcome).is_some();
+            if *fresh {
                 let other = &self.config.chains[1 - i];
                 let dst = (other.chain_id, other.messenger);
                 let outcome = self.streams[i].scan(&mut self.chains[i], dst, now_ms);
                 self.check(outcome);
             }
         }
+        let ready = fresh == [true; 2];
         let mut busy = !ready;
         if ready {
             for host in 0..2 {
@@ -236,11 +289,16 @@ impl Relayer {
                 self.links[host].release(|id| streams.iter().any(|s| s.entries.contains_key(id)));
             }
         }
-        for i in 0..2 {
+        for (i, fresh) in fresh.into_iter().enumerate() {
             busy |= self.links[i].rotating
                 || self.chains[i].wallet.settling()
                 || self.chains[i].wallet.in_flight().next().is_some()
-                || !self.streams[i].complete(&self.chains[i], now_ms);
+                || self.streams[i].reading(&self.chains[i], now_ms);
+            if fresh {
+                // Another node is asked from the next round on.
+                let stale = self.chains[i].stale(now_ms);
+                self.problems.extend(stale);
+            }
         }
         self.save(now_ms);
         self.report(busy)
@@ -270,6 +328,9 @@ impl Relayer {
         Step {
             busy,
             open: self.streams.iter().map(|s| s.entries.len()).sum(),
+            unread: [0, 1]
+                .iter()
+                .any(|i| self.streams[*i].unread(&self.chains[*i])),
             problems,
             lines: std::mem::take(&mut self.lines),
         }
@@ -302,7 +363,7 @@ impl Relayer {
         if let Some(entry) = id.and_then(|id| entries.find_map(|e| e.get_mut(&id))) {
             entry.next_ms = now_ms;
             if end == End::Reverted {
-                entry.paid += 1;
+                entry.paid = entry.paid.saturating_add(1);
                 entry.raced = true;
             }
         }
@@ -314,9 +375,8 @@ impl Relayer {
         self.holds[i] = (2 * self.holds[i]).clamp(2_000, MAX_HOLD_MS);
     }
 
-    /// Looks at the due messages of chain `source` and returns what they
-    /// want on each chain, and whether some wait for the clock.
-    fn look(&mut self, source: usize, now_ms: u64) -> Result<([Vec<Want>; 2], bool), Problem> {
+    /// The messages of chain `source` to look at now.
+    fn due(&self, source: usize, now_ms: u64) -> Vec<Hash> {
         let flying: BTreeSet<Hash> = self
             .chains
             .iter()
@@ -330,11 +390,18 @@ impl Relayer {
         let mut due: Vec<_> = entries
             .iter()
             .filter(|(id, e)| e.next_ms <= now_ms && !flying.contains(*id))
-            .map(|(id, e)| (e.failures, e.old, e.next_ms, e.block, *id))
+            // Whoever waits longest: none can be passed over for ever.
+            .map(|(id, e)| (!self.first(e), e.next_ms, e.old, e.failures, e.block, *id))
             .collect();
         due.sort_unstable();
         due.truncate(LOOKS);
-        let ids: Vec<Hash> = due.into_iter().map(|d| d.4).collect();
+        due.into_iter().map(|d| d.5).collect()
+    }
+
+    /// Looks at the due messages of chain `source` and returns what they
+    /// want on each chain, and whether some wait for the clock.
+    fn look(&mut self, source: usize, now_ms: u64) -> Result<([Vec<Want>; 2], bool), Problem> {
+        let ids = self.due(source, now_ms);
         let mut wants = [Vec::new(), Vec::new()];
         if ids.is_empty() {
             return Ok((wants, false));
@@ -353,6 +420,11 @@ impl Relayer {
             let entries = &mut self.streams[source].entries;
             let entry = entries.get_mut(id).expect("the ids are of entries");
             entry.old = false;
+            let (only, ends) = (&self.config.serve_only, [entry.sender, entry.recipient]);
+            if !only.is_empty() && !ends.iter().any(|who| only.contains(who)) {
+                entries.remove(id);
+                continue;
+            }
             let delivered = *received != [0; 32];
             let confirm = match self.config.confirm {
                 Confirm::Never => false,
@@ -363,7 +435,8 @@ impl Relayer {
             let over = number(sent) != 1
                 || (delivered && !confirm)
                 || (!delivered && expired && !self.config.timeouts);
-            if std::mem::take(&mut entry.raced) {
+            let raced = std::mem::take(&mut entry.raced);
+            if raced {
                 match entry.phase {
                     Some(Phase::Deliver) if delivered => lost[destination] = true,
                     Some(_) if number(sent) != 1 => lost[source] = true,
@@ -372,6 +445,11 @@ impl Relayer {
             }
             if over {
                 entries.remove(id);
+                if number(sent) == 0 {
+                    // The node that told of it made it up, and may have left
+                    // another out for it.
+                    self.streams[source].distrust(now_ms);
+                }
                 continue;
             }
             // Seconds of the destination until the message changes hands.
@@ -395,12 +473,14 @@ impl Relayer {
                 )
             };
             entry.wait_for(phase, now_ms);
-            if entry.paid >= MAX_PAID {
-                // The node said each time that it would go through. Once
-                // more in an hour, or when the deadline changes what to do.
-                entry.paid -= 1;
-                let wait = if phase == Phase::Deliver { left } else { 3_600 };
-                entry.next_ms = now_ms + wait.min(3_600) * 1_000;
+            if raced && entry.paid > 0 {
+                // No other relayer did it: it costs, whatever the node says.
+                entry.wait_after_revert(now_ms);
+            }
+            if phase == Phase::Deliver {
+                entry.wait_for_deadline(now_ms, left, MAX_PAID);
+            }
+            if entry.next_ms > now_ms {
                 continue;
             }
             wants[host].push(Want {
@@ -408,6 +488,7 @@ impl Relayer {
                 phase,
                 height,
                 deadline: entry.deadline,
+                sender: entry.sender,
                 since_ms: entry.since_ms,
             });
         }
@@ -435,26 +516,35 @@ impl Relayer {
         let gas = chain
             .estimate(&messenger, &data)?
             .map_err(|e| format!("{name}: poke would fail: {}", explain(&e.data, &e.message)))?;
-        let call = (messenger, data, gas + gas / 5);
+        let gas = gas.saturating_add(gas / 5).min(MAX_TX_GAS);
+        let call = (messenger, data, gas);
         let sent = chain
             .wallet
-            .send(&mut chain.node, now_ms, call, Class::Work, Job::Poke);
+            .send(&mut chain.node, now_ms, call, Class::Ends, Job::Poke);
         self.poked_ms[i] = Some(now_ms);
         sent.map_err(|e| refusal(&name, e))
     }
 
     /// Gets proofs for `wants`, messages of `source` that wait on chain
     /// `host`, and sends what is ready. Whether something will be soon.
-    fn serve(&mut self, source: usize, host: usize, wants: Vec<Want>, now_ms: u64) -> bool {
+    fn serve(&mut self, source: usize, host: usize, mut wants: Vec<Want>, now_ms: u64) -> bool {
         if wants.is_empty() || self.links[host].stopped.is_some() || !self.links[host].live {
             return false;
         }
+        self.order(source, host, &mut wants, now_ms);
         let patience_ms = self.holds[host];
         let (chain, remote) = split(&mut self.chains, host);
         let outcome =
             self.links[host].prove(chain, remote, &wants, &self.config, now_ms, patience_ms);
-        let mut busy = outcome.as_ref().map_or_else(|e| !e.operator, |()| true);
-        self.check(outcome);
+        let mut busy = outcome.as_ref().map_or_else(|e| !e.operator, |_| true);
+        if let Some(cost) = self.check(outcome).filter(|cost| *cost != 0) {
+            // Whoever sends little and often pays for the roots it takes.
+            let senders: BTreeSet<_> = wants.iter().map(|w| w.sender).collect();
+            for sender in &senders {
+                let part = cost / senders.len() as u128;
+                self.shares[host].add(now_ms / DAY_MS, *sender, part);
+            }
+        }
         let link = &self.links[host];
         let unproven = wants.iter().filter(|w| link.proof_for(w).is_none());
         let longest = unproven.map(|w| now_ms.saturating_sub(w.since_ms)).max();
@@ -463,6 +553,8 @@ impl Relayer {
             let e = format!("{name}: no certificate and proof for some messages in minutes");
             self.problems.push(e.into());
         }
+        // Deliveries that promise as much as one the budget refused.
+        let mut too_dear = u32::MAX;
         for want in wants {
             let held = self.links[host].proof_for(&want).cloned();
             let usable = held.as_ref().and_then(|h| h.usable_ms);
@@ -475,15 +567,31 @@ impl Relayer {
             self.entry(source, &want.id, |e| e.next_ms = now_ms);
             let patient = now_ms.saturating_sub(want.since_ms) >= patience_ms;
             let flying = self.chains[host].wallet.in_flight().count();
-            let (Some(held), true) = (held, patient && flying < MAX_IN_FLIGHT) else {
+            let most = MAX_IN_FLIGHT[usize::from(want.phase != Phase::Deliver)];
+            let (Some(held), true) = (held, patient && flying < most) else {
                 continue;
             };
             if held.usable_ms.is_none() {
                 continue;
             }
+            let dst_gas = self.streams[source].entries[&want.id].dst_gas;
+            if want.phase == Phase::Deliver && dst_gas >= too_dear {
+                continue;
+            }
             match self.act(source, host, &want, &held, now_ms) {
                 Ok(()) => {}
+                Err(Refused::Budget) => {
+                    busy = false;
+                    let name = &self.config.chains[host].name;
+                    self.problems.push(refusal(name, Refused::Budget));
+                    if want.phase != Phase::Deliver {
+                        // The others need as much.
+                        break;
+                    }
+                    too_dear = too_dear.min(dst_gas);
+                }
                 Err(e) => {
+                    let e = refusal(&self.config.chains[host].name, e);
                     busy &= !e.operator;
                     self.problems.push(e);
                     break;
@@ -493,7 +601,55 @@ impl Relayer {
         busy
     }
 
-    fn entry(&mut self, source: usize, id: &Hash, change: impl FnOnce(&mut crate::stream::Entry)) {
+    /// Puts `wants` in the order they are served in: those the operator
+    /// names, then the cheapest of each sender, then each one's second, and
+    /// so on, so that nobody's many or dear messages stand before another's
+    /// few; confirmations, which move no value, last.
+    fn order(&self, source: usize, host: usize, wants: &mut [Want], now_ms: u64) {
+        let entries = &self.streams[source].entries;
+        let day = now_ms / DAY_MS;
+        let cost = |w: &Want| {
+            let e = &entries[&w.id];
+            let gas = if w.phase == Phase::Deliver {
+                e.dst_gas
+            } else {
+                e.callback_gas
+            };
+            (w.phase == Phase::Confirm, gas, e.nonce)
+        };
+        wants.sort_by_cached_key(cost);
+        let mut ranks: BTreeMap<Address, usize> = BTreeMap::new();
+        let mut keys = BTreeMap::new();
+        for w in wants.iter() {
+            let rank = ranks.entry(w.sender).or_default();
+            let spent = self.shares[host].spent(day, &w.sender);
+            let first = self.first(&entries[&w.id]);
+            keys.insert(w.id, (!first, *rank, spent != 0, cost(w)));
+            *rank += 1;
+        }
+        wants.sort_by_cached_key(|w| keys[&w.id]);
+    }
+
+    /// Whether the operator wants a message served before others.
+    fn first(&self, entry: &Entry) -> bool {
+        let first = &self.config.serve_first;
+        first.contains(&entry.sender) || first.contains(&entry.recipient)
+    }
+
+    /// Whether `cost` more on chain `host` leaves enough for others: half of
+    /// what there is for `class` goes to whoever comes first, the rest only
+    /// to those who had less than their share.
+    fn fair(&mut self, host: usize, entry: &Entry, cost: u128, class: Class, now_ms: u64) -> bool {
+        let budget = &mut self.chains[host].wallet.budget;
+        let _ = budget.left(now_ms, class);
+        let fifths = if class == Class::Work { 3 } else { 1 };
+        let whole = budget.limit / 5 * fifths;
+        let spent = budget.spent[class as usize].saturating_add(cost);
+        let own = self.shares[host].spent(now_ms / DAY_MS, &entry.sender);
+        self.first(entry) || spent <= whole / 2 || own.saturating_add(cost) <= whole / SHARES
+    }
+
+    fn entry(&mut self, source: usize, id: &Hash, change: impl FnOnce(&mut Entry)) {
         self.streams[source].entries.get_mut(id).map(change);
     }
 
@@ -505,12 +661,14 @@ impl Relayer {
         source: usize,
         host: usize,
         want: &Want,
-        held: &crate::link::Held,
+        held: &Held,
         now_ms: u64,
-    ) -> Result<(), Problem> {
-        let block = self.streams[source].entries[&want.id].block;
-        let to = self.config.chains[1 - source].chain_id;
-        let Some(m) = message(&mut self.chains[source], &want.id, block, to)? else {
+    ) -> Result<(), Refused> {
+        let entry = self.streams[source].entries[&want.id].clone();
+        let found = message(&mut self.chains[source], &want.id, entry.block);
+        let Some(m) = found.map_err(Refused::Node)? else {
+            // Or it is in another block than a node said.
+            self.streams[source].distrust(now_ms);
             self.put_off(source, want, now_ms, None, "the node does not have it");
             return Ok(());
         };
@@ -526,39 +684,55 @@ impl Relayer {
         let chain = &mut self.chains[host];
         let messenger = chain.config.messenger;
         let time = chain.time;
-        let max = self.config.max_message_gas;
-        let mut until = None;
-        let refused = match chain.estimate(&messenger, &data)? {
-            Err(e) => {
-                until = retry_at(&e.data).filter(|at| *at > time);
-                explain(&e.data, &e.message)
-            }
-            Ok(gas) if want.phase == Phase::Deliver && gas > max => {
-                format!("needs {gas} gas, more than maxMessageGas")
-            }
-            Ok(gas) => {
-                // A callback without enough gas fails quietly, so that no
-                // estimate shows what it needs (spec 26 §4). One that asks
-                // for too much does not get it: the refund matters more.
-                let callback = match want.phase {
-                    Phase::Deliver => 0,
-                    _ => (u64::from(m.callback_gas) + 15_000) * 64 / 63 + 30_000,
-                };
-                let plenty = gas + gas / 5;
-                let gas = plenty.max((plenty + callback).min(max)).min(MAX_TX_GAS);
-                let call = (messenger, data, gas);
-                let sent = chain
-                    .wallet
-                    .send(&mut chain.node, now_ms, call, Class::Work, job);
-                match sent {
-                    Ok(()) => return Ok(()),
-                    Err(Refused::Node(why)) => why,
-                    Err(e) => return Err(refusal(&chain.config.name, e)),
-                }
+        let estimate = chain.estimate(&messenger, &data).map_err(Refused::Node)?;
+        let room = estimate.as_ref().err().and_then(|e| retry_at(&e.data));
+        let room = room.filter(|at| *at > time);
+        let limits = gas_limits(
+            want.phase,
+            (m.dst_gas, m.callback_gas),
+            data.len(),
+            estimate,
+            entry.paid != 0 || entry.failures != 0,
+            self.config.max_message_gas,
+        );
+        let limits = match limits {
+            Ok(limits) => limits,
+            Err(why) => {
+                let wait_ms = room.map(|at| (at - time).min(3_600) * 1_000);
+                self.put_off(source, want, now_ms, wait_ms, &why);
+                return Ok(());
             }
         };
-        let wait_ms = until.map(|at| (at - time).min(3_600) * 1_000);
-        self.put_off(source, want, now_ms, wait_ms, &refused);
+        let price = self.chains[host].wallet.fee();
+        // The sender's share bears what it asked for, not the end itself.
+        let (class, free) = match want.phase {
+            Phase::Deliver => (Class::Work, 0),
+            _ => (Class::Ends, end_gas(data.len())),
+        };
+        let last = limits.len() - 1;
+        for (i, gas) in limits.into_iter().enumerate() {
+            let cost = u128::from(gas.saturating_sub(free)).saturating_mul(price);
+            if cost != 0 && !self.fair(host, &entry, cost, class, now_ms) {
+                continue;
+            }
+            let chain = &mut self.chains[host];
+            let call = (messenger, data.clone(), gas);
+            match chain.wallet.send(&mut chain.node, now_ms, call, class, job) {
+                Ok(()) => {
+                    self.shares[host].add(now_ms / DAY_MS, entry.sender, cost);
+                    return Ok(());
+                }
+                // A refund can go without the callback.
+                Err(Refused::Budget) if i < last => {}
+                Err(Refused::Node(why)) => {
+                    self.put_off(source, want, now_ms, None, &why);
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let why = "its sender's share of the day's budget is used up";
+        self.put_off(source, want, now_ms, Some(3_600_000), why);
         Ok(())
     }
 
@@ -573,12 +747,15 @@ impl Relayer {
         why: &str,
     ) {
         let mut first = false;
+        let left = want.deadline.saturating_sub(self.chains[1 - source].time);
         self.entry(source, &want.id, |e| {
             first = e.failures == 0;
             e.back_off(now_ms);
-
             if let Some(ms) = wait_ms {
                 e.next_ms = now_ms + ms;
+            }
+            if want.phase == Phase::Deliver {
+                e.wait_for_deadline(now_ms, left, MAX_PAID);
             }
         });
         if first {

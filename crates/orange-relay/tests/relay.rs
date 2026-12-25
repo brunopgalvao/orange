@@ -11,7 +11,7 @@ use orange_relay::Relayer;
 use orange_relay::config::Confirm;
 use orange_scratch::Scratch;
 use serde_json::{Value, json};
-use world::support::orange::address;
+use world::support::orange::{address, create_address};
 use world::*;
 
 const RECIPIENT: [u8; 20] = [0xAA; 20];
@@ -200,13 +200,15 @@ fn a_client_that_only_its_owner_can_help_is_reported() {
     assert!(has(&step, "too old for the handoff to 2304"), "{step:?}");
     // One node's word is not enough to pay for ever: it reverts, or is no
     // call of the light client at all.
-    *rotation.borrow_mut() = json!({"to": "0x1", "calldata": "0xdeadbeef"});
-    assert!(has(&ask(&mut w, &mut r), "no calldata of rotate"));
-    let nonsense = abi::call(
-        "rotate(uint64,bytes,bytes)",
-        &[num(1), Abi::Bytes(vec![1]), Abi::Bytes(vec![2])],
-    );
-    *rotation.borrow_mut() = json!({"to": "0x1", "calldata": orange_relay::rpc::hex(&nonsense)});
+    *rotation.borrow_mut() = json!({"to": "0x1", "keyEip2537": "0x00", "signature": "0x"});
+    assert!(has(&ask(&mut w, &mut r), "a handoff it gave is none"));
+    let (key, signature) = ("00".repeat(256), "00".repeat(128));
+    *rotation.borrow_mut() = json!({
+        "to": "0x1",
+        "keyEip2537": format!("0x{key}"),
+        "signature": format!("0x{signature}"),
+        "calldata": "0xdeadbeef",
+    });
     let step = ask(&mut w, &mut r);
     assert!(has(&step, "Rotate(1) would fail"), "{step:?}");
     assert!(!w.delivered(&stuck));
@@ -220,6 +222,43 @@ fn a_client_that_only_its_owner_can_help_is_reported() {
     let (step, lines) = w.settle(&mut r);
     assert!(lines.contains("over: "), "{lines}");
     assert!(w.delivered(&stuck) && step.open == 0, "{lines}");
+}
+
+#[test]
+fn a_handoff_that_fails_is_tried_less_and_less() {
+    let mut w = World::new(0);
+    let mut r = w.relayer(0, w.config());
+    w.settle(&mut r);
+    // The nodes of the second chain make handoffs up, another each time, and
+    // those of the first cannot try them.
+    let to = Cell::new(0);
+    let held = keys(&w, 0);
+    w.set_hook(Some(Box::new(move |side, _, call, pass| {
+        let result = match (side, call["method"].as_str().unwrap()) {
+            (1, "orange_getGroupKey") => json!({"keyId": "0x900"}),
+            (1, "orange_getRotation") => {
+                to.set(to.get() ^ 1);
+                json!({
+                    "to": format!("{:#x}", held + 1 + to.get()),
+                    "keyEip2537": format!("0x{}", "00".repeat(256)),
+                    "signature": format!("0x{}", "00".repeat(128)),
+                })
+            }
+            (0, "eth_estimateGas") => {
+                let why = "execution aborted: the message ran past the node's query budget";
+                return Some(json!({"id": call["id"], "error": {"message": why}}));
+            }
+            _ => return Some(pass()),
+        };
+        Some(json!({"id": call["id"], "result": result}))
+    })));
+    let mut lines = String::new();
+    for _ in 0..90 {
+        w.pass(40);
+        lines += &w.work(&mut [&mut r], 1).1;
+    }
+    let tries = lines.matches("reverted, not done: light client").count();
+    assert!((3..=8).contains(&tries), "{tries}");
 }
 
 #[test]
@@ -521,7 +560,15 @@ fn lies_cost_nothing() {
     let mut w = World::new(0);
     let mut r = w.relayer(0, w.config());
     let m = w.send(0, &w.draft(0, b""));
-    let root = format!("0x{:064x}", 1);
+    // A proposal that anchors the height it should, but another root.
+    w.tick(3);
+    let covering = w.ask(
+        0,
+        "orange_getCoveringProof",
+        json!(["0x1", format!("{:#x}", keys(&w, 1))]),
+    );
+    let mut another = covering["proposal"].as_str().unwrap().to_owned();
+    another.replace_range(2 + 2 * 64..2 + 2 * 96, &format!("{:064x}", 1));
     // What one node says of a method's answer, at a place in it.
     let untruths = [
         (
@@ -540,17 +587,16 @@ fn lies_cost_nothing() {
         ("eth_getProof", "", json!({}), "does not hold"),
         (
             "orange_getCoveringProof",
-            "/anchorRoot",
-            json!(root),
-            "does not hold",
+            "/proposal",
+            json!("0x00"),
+            "a certificate it gave is none",
         ),
         (
             "orange_getCoveringProof",
-            "/calldata",
-            json!("0x00"),
-            "no calldata of submit",
+            "/proposal",
+            json!(another),
+            "does not hold",
         ),
-        ("orange_getCoveringProof", "/anchorHeight", json!("0x1"), ""),
         ("eth_getStorageAt", "", json!("0x1234"), "answered no words"),
         ("eth_call", "", json!("zero"), "answered no bytes"),
         ("eth_getLogs", "/0/data", json!("0x"), ""),
@@ -572,8 +618,10 @@ fn lies_cost_nothing() {
         let (_, said) = w.work(&mut [&mut r], 6);
         assert!(said.contains(complaint), "{method} {place}: {said}");
         let paid = |l: &str| l.starts_with("south: ") && !l.contains("key set");
+        // A root that shows a message is good for it wherever it is.
+        let place_only = place == "/0/blockNumber";
         assert!(
-            method == "eth_call" || !said.lines().any(paid),
+            method == "eth_call" || place_only || !said.lines().any(paid),
             "{method} {place}: {said}"
         );
     }
@@ -586,10 +634,7 @@ fn lies_cost_nothing() {
     w.send(0, &w.draft(0, b""));
     let (steps, said) = w.work(&mut [&mut r], 12);
     assert!(forged.get(), "{said}");
-    assert!(
-        said.contains("does not hold") || has(&steps[0], "never had"),
-        "{said}"
-    );
+    assert!(has(&steps[0], "that the chain never had"), "{said}");
 }
 
 /// Answers `stateRoots` on the second chain with another root once asked.
@@ -664,8 +709,12 @@ fn a_limit_is_waited_out_until_the_time_it_names() {
     let sent = [w.send(0, &s), w.send(0, &s)];
     let small = w.send(0, &transfer(&w, 0, NATIVE, RECIPIENT, 5));
     let (step, lines) = w.settle(&mut r);
-    assert!(lines.contains("put off: OverLimit"), "{lines}");
+    // Each fits, but not both: one is paid for in vain, once.
+    assert_eq!(lines.matches("reverted").count(), 1, "{lines}");
     assert!(step.open == 1 && w.delivered(&small), "{lines}");
+    w.pass(125);
+    let (_, lines) = w.settle(&mut r);
+    assert!(!lines.contains("reverted"), "{lines}");
     // Not asked again before there is room.
     let calls = r.calls();
     w.pass(1_800);
@@ -705,28 +754,31 @@ fn a_state_file_is_only_ever_a_help() {
     let m = w.send(0, &w.draft(0, b""));
     let mut r = w.relayer(0, config.clone());
     w.settle(&mut r);
-    // What was read stays read: a start after that asks for few blocks.
+    // What was read stays read: a start after that asks for no logs, as
+    // the messengers sent nothing since.
     let first = Rc::new(RefCell::new(Vec::new()));
     let seen = Rc::clone(&first);
+    let messengers = [0, 1].map(|i| json!(orange_relay::rpc::hex(&w.contracts[i].messenger)));
     hook(&w, move |_, _, method, params| {
-        if method == "eth_getLogs" && params[0]["topics"][1].is_null() {
+        let messenger = messengers.contains(&params[0]["address"]);
+        if method == "eth_getLogs" && messenger && params[0]["topics"][1].is_null() {
             seen.borrow_mut().push(params[0]["fromBlock"].clone());
         }
         None
     });
     let mut again = w.relayer(0, config.clone());
     let step = w.work(&mut [&mut again], 1).0.remove(0);
-    assert_eq!((step.open, first.borrow().len()), (1, 2), "{first:?}");
+    assert_eq!((step.open, first.borrow().len()), (1, 0), "{first:?}");
     // Damaged, or of others: all is read again.
     let path = dir.join("state");
     let good = std::fs::read_to_string(&path).unwrap();
-    let other = good.replace("orange relay 1", "orange relay 0");
+    let other = good.replace("orange relay 2", "orange relay 1");
     for (text, why) in [
         ("{", "EOF"),
         (other.as_str(), "it belongs to another configuration"),
         (&good.replace("\"day\"", "\"d\""), "it is damaged"),
         (
-            &good.replace("\"spent\":\"", "\"spent\":\"x"),
+            &good.replace("\"spent\":[\"", "\"spent\":[\"x"),
             "it is damaged",
         ),
     ] {
@@ -801,35 +853,45 @@ fn refuse(w: &World, side: usize, method: &'static str, why: &'static str) -> Rc
 }
 
 #[test]
-fn a_node_that_promises_too_much_is_paid_for_three_times() {
+fn a_node_that_promises_too_much_is_paid_for_a_few_times() {
     let mut w = World::new(0);
     let mut r = w.relayer(0, w.config());
     w.settle(&mut r);
+    w.app_mode(1, 1);
     let mut s = w.draft(0, b"");
     s.deadline = w.now() + 3 * 3_600;
     let m = w.send(0, &s);
     let messengers = [0, 1].map(|i| json!(orange_relay::rpc::hex(&w.contracts[i].messenger)));
     hook(&w, move |side, _, method, params| {
         let lies = method == "eth_estimateGas" && params[0]["to"] == messengers[side];
-        // For the timeout, less by what is added for a callback.
         lies.then(|| Some(json!(["0x9000", "0x11170"][side])))
     });
     let reverted = |lines: &str| lines.matches("reverted, not done: message").count();
-    let (step, lines) = w.settle(&mut r);
-    assert_eq!((reverted(&lines), step.open), (3, 1), "{lines}");
-    let (_, lines) = w.work(&mut [&mut r], 40);
-    assert_eq!(reverted(&lines), 0, "{lines}");
-    // Once an hour from then on. Its timeout is no different.
-    w.pass(3_600);
-    let (_, lines) = w.settle(&mut r);
-    assert_eq!(reverted(&lines), 1, "{lines}");
+    // Twice as long apart each time, and never a fourth time.
+    for (seconds, paid) in [(0, 1), (60, 0), (65, 1), (180, 0), (65, 1), (3_600, 0)] {
+        w.pass(seconds);
+        let (step, lines) = w.settle(&mut r);
+        assert_eq!((reverted(&lines), step.open), (paid, 1), "{lines}");
+    }
+    // The refund must go out: after an attempt with too little it is given
+    // what it needs, whatever the node says.
     w.pass(2 * 3_600);
     let (step, lines) = w.settle(&mut r);
-    assert_eq!((reverted(&lines), step.open), (3, 1), "{lines}");
-    w.set_hook(None);
-    w.pass(3_600);
+    assert!(
+        lines.contains("intrinsic gas too low") && step.open == 1,
+        "{lines}"
+    );
+    w.pass(125);
     w.settle(&mut r);
     assert_eq!(w.status(&m), 3);
+    // So it is with a delivery that only that node is wrong about.
+    w.app_mode(1, 0);
+    let m = w.send(0, &w.draft(0, b""));
+    let (_, lines) = w.settle(&mut r);
+    assert!(reverted(&lines) == 1 && !w.delivered(&m), "{lines}");
+    w.pass(125);
+    w.settle(&mut r);
+    assert!(w.delivered(&m));
 }
 
 #[test]
@@ -946,4 +1008,445 @@ fn contracts_that_are_not_what_the_route_says_are_reported() {
     w.pass(75);
     let step = w.work(&mut [&mut r], 1).0.remove(0);
     assert!(has(&step, "poke would fail: not now"), "{step:?}");
+}
+
+/// The side, gas limit and data of a transaction.
+type Sent = (usize, u64, Vec<u8>);
+
+/// Every transaction sent from now on.
+fn watch(w: &World) -> Rc<RefCell<Vec<Sent>>> {
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let note = Rc::clone(&sent);
+    hook(w, move |side, _, method, params| {
+        if method == "eth_sendRawTransaction" {
+            let raw = orange_relay::rpc::unhex(params[0].as_str().unwrap()).unwrap();
+            let tx = orange_eth::decode(&raw).unwrap();
+            note.borrow_mut().push((side, tx.gas_limit, tx.input));
+        }
+        None
+    });
+    sent
+}
+
+/// Has the user of chain `i` deploy `code`.
+fn deploy(w: &mut World, i: usize, code: &[u8]) -> [u8; 20] {
+    let n = u8::try_from(code.len()).unwrap();
+    let init = [
+        &[0x60, n, 0x60, 0x0A, 0x5F, 0x39, 0x60, n, 0x5F, 0xF3],
+        code,
+    ]
+    .concat();
+    let user = w.user.clone();
+    let at = create_address(&address(&user), w.nonce(i, &address(&user)));
+    assert_eq!(w.run(i, &user, None, 0, &init).status, 1);
+    at
+}
+
+/// A recipient that runs `code` and then accepts.
+fn recipient(w: &mut World, code: &[u8]) -> [u8; 20] {
+    let on_message = abi::call(
+        "onMessage(bytes32,uint64,address,address,uint256,bytes)",
+        &[],
+    );
+    let accept = [
+        &[0x63],
+        &on_message[..4],
+        &[0x60, 0xE0, 0x1B, 0x5F, 0x52, 0x60, 0x20, 0x5F, 0xF3],
+    ];
+    deploy(w, 1, &[code, &accept.concat()].concat())
+}
+
+/// A recipient that computes until `keep` gas is left.
+fn computing(w: &mut World, keep: u32) -> [u8; 20] {
+    let [_, a, b, c] = keep.to_be_bytes();
+    recipient(w, &[0x5B, 0x62, a, b, c, 0x5A, 0x11, 0x5F, 0x57])
+}
+
+#[test]
+fn a_refund_goes_out_whatever_its_callback_does() {
+    let mut w = World::new(0);
+    // Less than a refund needs: it must not stop one.
+    for (most, callback_gas, heard) in [
+        (5_000_000, 4_000_000, true),
+        (5_000_000, 16_000_000, false),
+        (100_000, 0, false),
+        (100_000, 200_000, false),
+    ] {
+        let mut config = w.config();
+        config.max_message_gas = most;
+        let mut r = w.relayer(0, config);
+        // Nobody takes the message, and the callback burns all it gets.
+        w.app_mode(1, 1);
+        w.app_mode(0, 4);
+        let mut s = w.draft(0, b"");
+        (s.callback_gas, s.deadline) = (callback_gas, w.now() + 70);
+        let m = w.app_send(0, &s);
+        w.pass(75);
+        let sent = watch(&w);
+        let (step, lines) = w.settle(&mut r);
+        assert_eq!((w.status(&m), step.open), (3, 0), "{callback_gas}: {lines}");
+        assert!(!lines.contains("reverted"), "{lines}");
+        let gas = sent
+            .borrow()
+            .iter()
+            .filter(|t| t.0 == 0 && t.2.len() > 1_000)
+            .map(|t| t.1)
+            .max();
+        let gas = gas.unwrap();
+        assert!(gas <= most.max(600_000), "{gas}");
+        assert_eq!(
+            gas > u64::from(callback_gas) + 400_000 && callback_gas != 0,
+            heard
+        );
+    }
+}
+
+#[test]
+fn a_confirmation_costs_no_more_than_the_operator_allows() {
+    let mut w = World::new(0);
+    let mut r = w.relayer(0, w.config());
+    // Sends what it is given, and answers the messenger with INVALID.
+    let messenger = w.contracts[0].messenger;
+    let code = [
+        &[0x33, 0x73],
+        &messenger[..],
+        &[
+            0x14, 0x60, 0x3B, 0x57, 0x36, 0x5F, 0x5F, 0x37, 0x5F, 0x5F, 0x36, 0x5F, 0x5F, 0x73,
+        ],
+        &messenger[..],
+        &[0x5A, 0xF1, 0x00, 0x5B, 0xFE],
+    ];
+    let bad = deploy(&mut w, 0, &code.concat());
+    let mut s = w.draft(0, b"");
+    s.callback_gas = 16_000_000;
+    let user = w.user.clone();
+    let receipt = w.ok(0, &user, bad, &s.calldata());
+    let log = receipt.logs.0.iter().rfind(|l| l.address == messenger);
+    let m = Message::decode(&log.unwrap().data);
+    let sent = watch(&w);
+    let before = w.balance(0, &r.accounts()[0]);
+    let (step, lines) = w.settle(&mut r);
+    assert_eq!((w.status(&m), step.open), (2, 0), "{lines}");
+    assert!(sent.borrow().iter().all(|t| t.1 <= 5_000_000));
+    // At 16 gwei it would have been more than ten times as much.
+    let paid = before - w.balance(0, &r.accounts()[0]);
+    assert!(paid < 1_500_000 * 3 * GWEI, "{paid}");
+}
+
+#[test]
+fn a_recipient_may_compute_with_all_it_was_promised() {
+    let mut w = World::new(0);
+    let mut r = w.relayer(0, w.config());
+    let at = computing(&mut w, 100_000);
+    let mut s = w.draft(0, b"");
+    (s.recipient, s.dst_gas) = (at, 4_000_000);
+    let m = w.send(0, &s);
+    let (step, lines) = w.settle(&mut r);
+    assert!(w.delivered(&m) && step.open == 0, "{lines}");
+    assert!(!lines.contains("reverted"), "{lines}");
+    // Not beyond what the operator pays for a message.
+    let mut config = w.config();
+    config.max_message_gas = 3_000_000;
+    let mut r = w.relayer(0, config);
+    let m = w.send(0, &s);
+    let (_, lines) = w.settle(&mut r);
+    assert!(
+        !w.delivered(&m) && lines.contains("more than maxMessageGas"),
+        "{lines}"
+    );
+}
+
+#[test]
+fn a_recipient_that_tells_estimates_apart_is_paid_for_three_times() {
+    let mut w = World::new(0);
+    // INVALID, unless the gas price is zero, as it is in an estimate.
+    let bad = recipient(&mut w, &[0x3A, 0x15, 0x60, 0x06, 0x57, 0xFE, 0x5B]);
+    let mut r = w.relayer(0, w.config());
+    let mut s = w.draft(0, b"");
+    (s.recipient, s.dst_gas) = (bad, 3_000_000);
+    s.deadline = w.now() + 86_400;
+    let m = w.send(0, &s);
+    let mut reverted = 0;
+    let mut turns = vec![130; 10];
+    turns.extend([3_600; 25]);
+    for seconds in turns {
+        let (_, lines) = w.settle(&mut r);
+        reverted += lines.matches("reverted, not done: message").count();
+        w.pass(seconds);
+    }
+    assert_eq!((reverted, w.status(&m)), (3, 3));
+}
+
+/// Fourteen messages to a recipient that burns 4M gas, whose senders pay a
+/// fraction of that, and a cheap one after them.
+fn flood(w: &mut World) -> (Vec<Message>, Message) {
+    let burn = computing(w, 50_000);
+    let mut s = w.draft(0, b"");
+    (s.recipient, s.dst_gas, s.deadline) = (burn, 4_000_000, w.now() + 1_200);
+    let spam = (0..14).map(|_| w.send(0, &s)).collect();
+    // Another sender, as the shares are of senders.
+    let honest = w.draft(0, b"honest");
+    (spam, w.app_send(0, &honest))
+}
+
+#[test]
+fn dear_messages_do_not_use_up_the_day_for_cheap_ones() {
+    let mut w = World::new(0);
+    let mut config = w.config();
+    for chain in &mut config.chains {
+        chain.daily_budget = 50_000_000_000_000_000;
+    }
+    let mut r = w.relayer(0, config);
+    let (spam, honest) = flood(&mut w);
+    let (_, lines) = w.work(&mut [&mut r], 60);
+    let through = spam.iter().filter(|m| w.delivered(m)).count();
+    assert!(w.delivered(&honest) && through < 7, "{through} {lines}");
+    // Later ones of others, while the spammer's still wait.
+    for _ in 0..3 {
+        let m = w.app_send(0, &w.draft(0, b"later"));
+        let (_, lines) = w.work(&mut [&mut r], 20);
+        assert!(w.delivered(&m), "{lines}");
+    }
+    // And all that were not delivered are refunded.
+    w.pass(1_300);
+    let (step, lines) = w.settle(&mut r);
+    let ends = spam.iter().filter(|m| w.status(m) == 3).count();
+    assert_eq!((ends, step.open), (14 - through, 0), "{lines}");
+}
+
+#[test]
+fn refunds_have_a_part_of_the_budget_and_go_without_their_callbacks_if_need_be() {
+    let mut w = World::new(0);
+    w.app_mode(1, 1);
+    let app = w.contracts[0].app;
+    // Enough for a root and one refund, but not for its callback.
+    let mut config = w.config();
+    config.chains[0].daily_budget = 1_500_000 * GWEI;
+    config.serve_first = vec![app];
+    let mut r = w.relayer(0, config);
+    let mut s = w.draft(0, b"");
+    (s.callback_gas, s.deadline) = (3_000_000, w.now() + 70);
+    let sent = [0, 1].map(|_| w.app_send(0, &s));
+    let ended = |w: &World| sent.iter().filter(|m| w.status(m) == 3).count();
+    w.pass(75);
+    let (steps, lines) = w.work(&mut [&mut r], 12);
+    assert_eq!(ended(&w), 1, "{lines}");
+    assert!(
+        has(&steps[0], "north: the day's budget is used up"),
+        "{lines}"
+    );
+    w.pass(86_400);
+    let (_, lines) = w.work(&mut [&mut r], 12);
+    assert_eq!(ended(&w), 2, "{lines}");
+}
+
+#[test]
+fn a_message_that_a_node_made_up_does_not_hide_the_real_one() {
+    let mut w = World::new(0);
+    let mut s = w.draft(0, b"");
+    s.deadline = w.now() + 3_600;
+    let m = w.send(0, &s);
+    let mut r = w.relayer(0, w.config());
+    w.set_hook(Some(Box::new(|side, _, call, pass| {
+        let mut answer = pass();
+        if side == 0
+            && call["method"] == "eth_getLogs"
+            && let Some(log) = answer.pointer_mut("/result/0")
+        {
+            let data = orange_relay::rpc::unhex(log["data"].as_str().unwrap()).unwrap();
+            let mut other = orange_bridge::messages::Message::from_log(&data).unwrap();
+            other.payload = vec![1];
+            let data = abi::encode(&[other.value()]);
+            log["data"] = json!(orange_relay::rpc::hex(&data));
+            log["topics"][1] = json!(orange_relay::rpc::hex(&other.id()));
+        }
+        Some(answer)
+    })));
+    let (step, lines) = w.settle(&mut r);
+    assert!(step.open == 0 && step.unread && !w.delivered(&m), "{lines}");
+    w.set_hook(None);
+    w.pass(700);
+    let (step, lines) = w.settle(&mut r);
+    assert!(w.delivered(&m) && !step.unread, "{lines}");
+}
+
+#[test]
+fn an_operator_names_whom_to_serve_first_or_only() {
+    let mut w = World::new(0);
+    let (spam, honest) = flood(&mut w);
+    let app = w.contracts[0].app;
+    let mut config = w.config();
+    // Enough for a root and three of the dear ones.
+    config.chains[1].daily_budget = 40_000_000_000_000_000;
+    config.serve_first = vec![spam[0].recipient];
+    let mut r = w.relayer(0, config);
+    let (_, lines) = w.work(&mut [&mut r], 60);
+    let through = spam.iter().filter(|m| w.delivered(m)).count();
+    // More than half of what deliveries may cost, the most without that.
+    assert!(through >= 4, "{through} {lines}");
+    let mut config = w.config();
+    config.serve_only = vec![app];
+    let mut r = w.relayer(1, config);
+    let (step, lines) = w.settle(&mut r);
+    assert!(w.delivered(&honest) && step.open == 0, "{lines}");
+    assert_eq!(spam.iter().filter(|m| w.delivered(m)).count(), through);
+}
+
+#[test]
+fn a_flood_does_not_take_the_proofs_that_others_wait_with() {
+    const DELAY: u64 = 1_200;
+    let mut w = World::new(DELAY);
+    let mut s = w.draft(0, b"");
+    s.deadline = w.now() + 2 * DELAY;
+    let mut honest = vec![w.send(0, &s)];
+    // Sends what it is given to the messenger seventy times.
+    let messenger = w.contracts[0].messenger;
+    let code = [
+        &[0x36, 0x5F, 0x5F, 0x37, 0x60, 70, 0x5B][..],
+        &[0x5F, 0x5F, 0x36, 0x5F, 0x5F, 0x73],
+        &messenger,
+        &[0x5A, 0xF1, 0x50, 0x60, 1, 0x90, 0x03, 0x80, 0x60, 6, 0x57],
+    ];
+    let many = deploy(&mut w, 0, &code.concat());
+    let user = w.user.clone();
+    let mut spam = w.draft(0, b"");
+    spam.deadline = w.now() + 20 * DELAY;
+    // More than one root holds the proofs of.
+    for _ in 0..15 {
+        let sent = w.ok(0, &user, many, &spam.calldata());
+        assert_eq!(sent.logs.0.len(), 70);
+    }
+    honest.push(w.send(0, &s));
+    let mut r = w.relayer(0, w.config());
+    w.work(&mut [&mut r], 8);
+    w.pass(DELAY / 32);
+    w.work(&mut [&mut r], 8);
+    // The source forgets those states before the delay is over.
+    w.tick(1_100);
+    w.pass(DELAY - 400);
+    w.work(&mut [&mut r], 8);
+    let through: Vec<_> = honest.iter().map(|m| w.delivered(m)).collect();
+    assert_eq!(through, [true, true]);
+}
+
+/// Has the light client on the second chain hold a root of `height` that
+/// the first chain never had, on `nodes`; and tell of `latest` as its newest.
+fn forge(w: &World, height: u64, latest: Option<u64>, node: Option<&'static str>) {
+    let hex = orange_relay::rpc::hex;
+    let newest = hex(&abi::call("latestHeight()", &[]));
+    let root = hex(&abi::call("stateRoots(uint64)", &[num(height)]));
+    let client = json!(hex(&w.contracts[1].client));
+    hook(w, move |side, url, method, params| {
+        if side != 1 || node.is_some_and(|n| n != url) {
+            return None;
+        }
+        if method == "eth_getLogs" && params[0]["address"] == client {
+            let topics = json!(["0x", format!("0x{height:064x}"), "0x"]);
+            return Some(Some(json!([{ "topics": topics }])));
+        }
+        let data = &params[0]["data"];
+        if method == "eth_call" && *data == json!(newest) {
+            return latest.map(|l| Some(json!(format!("0x{l:064x}"))));
+        }
+        (method == "eth_call" && *data == json!(root)).then(|| Some(json!(format!("0x{:064x}", 7))))
+    });
+}
+
+#[test]
+fn a_forged_root_is_reported_whether_messages_wait_or_not() {
+    let forged = "that the chain never had: have the guardian suspend the verifier";
+    for waits in [false, true] {
+        let mut w = World::new(0);
+        let mut r = w.relayer(0, w.config());
+        w.settle(&mut r);
+        w.tick(3);
+        let head = w.ask(0, "orange_status", json!([]))["height"].clone();
+        let head = orange_relay::rpc::quantity64(&head).unwrap();
+        // At a height the chain has; one it has not yet; far above its head;
+        // and one that an honest root has overtaken by now.
+        for (at, latest) in [
+            (head, Some(head)),
+            (head + 9, Some(head + 9)),
+            (1 << 40, Some(1 << 40)),
+            (head - 1, Some(head + 1)),
+        ] {
+            let mut r = w.relayer(0, w.config());
+            w.work(&mut [&mut r], 1);
+            forge(&w, at, latest, None);
+            let m = waits.then(|| w.send(0, &w.draft(0, b"")));
+            let (steps, lines) = w.work(&mut [&mut r], 8);
+            assert!(has(&steps[0], forged), "{at} {latest:?}: {lines}");
+            assert!(steps[0].problems.iter().any(|p| p.operator));
+            assert!(m.is_none_or(|m| !w.delivered(&m)), "nothing rests on it");
+            // Over once the client is what it should be.
+            w.set_hook(None);
+            let (step, lines) = w.settle(&mut r);
+            assert!(!has(&step, "never had"), "{lines}");
+        }
+        // One node alone is not believed.
+        let mut r = w.relayer(0, w.config());
+        w.work(&mut [&mut r], 1);
+        forge(&w, head, Some(head), Some("http://one"));
+        let (_, lines) = w.work(&mut [&mut r], 12);
+        assert!(!lines.contains("have the guardian"), "{lines}");
+    }
+}
+
+#[test]
+fn a_message_said_to_be_in_another_block_is_found() {
+    let mut w = World::new(0);
+    let mut s = w.draft(0, b"");
+    s.deadline = w.now() + 3_600;
+    let m = w.send(0, &s);
+    let mut r = w.relayer(0, w.config());
+    w.set_hook(Some(Box::new(|side, _, call, pass| {
+        let mut answer = pass();
+        if side == 0
+            && call["method"] == "eth_getLogs"
+            && let Some(block) = answer.pointer_mut("/result/0/blockNumber")
+        {
+            *block = json!("0x1");
+        }
+        Some(answer)
+    })));
+    let (step, lines) = w.settle(&mut r);
+    assert!(
+        lines.contains("the node does not have it") && step.unread,
+        "{lines}"
+    );
+    w.set_hook(None);
+    w.pass(700);
+    let (step, lines) = w.settle(&mut r);
+    assert!(w.delivered(&m) && !step.unread, "{lines}");
+}
+
+#[test]
+fn a_message_that_a_lagging_node_does_not_show_is_found() {
+    for stale in [true, false] {
+        let mut w = World::new(0);
+        let mut r = w.relayer(0, w.config());
+        w.settle(&mut r);
+        let lag = orange_relay::rpc::quantity64(&w.ask(0, "eth_blockNumber", json!([])));
+        let mut s = w.draft(0, b"honest");
+        s.deadline = w.now() + 300;
+        let m = w.send(0, &s);
+        w.set_hook(Some(Box::new(move |side, url, call, pass| {
+            let mut answer = pass();
+            let behind = side == 0 && (!stale || url == "http://two");
+            if behind && call["method"] == "eth_getLogs" {
+                let logs = answer["result"].as_array_mut().unwrap();
+                logs.retain(|l| orange_relay::rpc::quantity64(&l["blockNumber"]) <= lag);
+            }
+            Some(answer)
+        })));
+        // Either both chains stood still for 70 s, and the relayer goes on
+        // to the node that lags, or that is one of those behind a balancer.
+        let step = r.step(w.now_ms + if stale { 70_000 } else { 0 });
+        assert!(stale || has(&step, "do not show every message"), "{step:?}");
+        w.set_hook(None);
+        w.now_ms += 71_000;
+        let (step, lines) = w.settle(&mut r);
+        assert!(w.delivered(&m) && step.open == 0, "{stale}: {lines}");
+        assert!(!step.unread);
+    }
 }

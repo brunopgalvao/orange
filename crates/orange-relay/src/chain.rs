@@ -1,6 +1,7 @@
 //! One of the two chains, as its nodes show it at one block at a time.
 
 use orange_abi::types::{Address, Hash};
+use orange_bridge::abi;
 use orange_bridge::messages::SlotValue;
 use orange_bridge::proof_block;
 use serde_json::{Value, json};
@@ -66,6 +67,14 @@ pub enum NoProof {
     Failed(String),
 }
 
+/// Word `i` of a call's answer as an integer, `u64::MAX` if it is larger.
+#[must_use]
+pub fn word(out: &[u8], i: usize) -> Option<u64> {
+    let word = out.get(32 * i..32 * i + 32)?;
+    let low = u64::from_be_bytes(word[24..].try_into().ok()?);
+    Some(if word[..24] == [0; 24] { low } else { u64::MAX })
+}
+
 /// How long a head below one seen before is not believed.
 const MAX_LAG_MS: u64 = 300_000;
 /// A head older than this is a chain that stands still, or a node that does.
@@ -99,7 +108,7 @@ impl Chain {
         let budget = Budget {
             limit: config.daily_budget,
             day: 0,
-            spent: 0,
+            spent: [0; 3],
         };
         let wallet = Wallet::new(signer, config.chain_id, config.max_fee, resubmit_ms, budget);
         Chain {
@@ -114,9 +123,25 @@ impl Chain {
         }
     }
 
-    /// The number of the block at [`Chain::height`], as a parameter.
+    /// The number of the block at [`Chain::height`].
+    #[must_use]
+    pub fn head(&self) -> u64 {
+        proof_block(self.base, self.height)
+    }
+
     fn block(&self) -> Value {
-        json!(format!("{:#x}", proof_block(self.base, self.height)))
+        json!(format!("{:#x}", self.head()))
+    }
+
+    /// How many messages the messenger had sent by this round's block, to
+    /// any chain.
+    ///
+    /// # Errors
+    /// If the node does not answer, or does not have that block.
+    pub fn sent(&mut self) -> Result<u64, String> {
+        let call = (self.config.messenger, abi::call("uses()", &[]));
+        let out = self.view(&[call])?.remove(0);
+        word(&out, 0).ok_or_else(|| format!("{}: the messenger does not count", self.config.name))
     }
 
     /// Takes the head of the node asked now.
@@ -161,7 +186,7 @@ impl Chain {
         }
         self.lag_since = None;
         (self.base, self.height, self.time) = (base, height, time);
-        self.wallet.set_base_fee(base_fee);
+        self.wallet.set_head(base_fee, height);
         self.ready = true;
         Ok(())
     }
@@ -223,6 +248,32 @@ impl Chain {
         let words = self.words(&calls)?;
         let words: Option<Vec<Hash>> = words.into_iter().map(|w| w.try_into().ok()).collect();
         words.ok_or_else(|| format!("{}: answered no words", self.node.url()))
+    }
+
+    /// The state roots of `heights` in this chain's headers, `None` for one
+    /// it does not have.
+    ///
+    /// # Errors
+    /// If the node does not answer.
+    pub fn roots(&mut self, heights: &[u64]) -> Result<Vec<Option<Hash>>, String> {
+        let calls: Vec<Call> = heights
+            .iter()
+            .map(|h| {
+                let block = format!("{:#x}", proof_block(self.base, *h));
+                ("eth_getBlockByNumber", json!([block, false]))
+            })
+            .collect();
+        let blocks = self.ask(&calls)?;
+        let root = |b: &Value| unhex_array(&b["stateRoot"]);
+        Ok(blocks.iter().map(root).collect())
+    }
+
+    /// The node answered what cannot be, instead of `what`: the next is
+    /// asked from now on.
+    pub fn nonsense(&mut self, what: &str) -> String {
+        let e = format!("{}: {what} it gave is none", self.node.url());
+        self.node.rotate();
+        e
     }
 
     /// One method of the node's own, `null` for nothing.
@@ -321,6 +372,11 @@ pub(crate) mod testing {
 
     /// A chain at height 0 whose node answers as `script` says.
     pub fn chain(script: fn(&str) -> Result<Value, Value>) -> Chain {
+        chain_of(Box::new(Script(script)))
+    }
+
+    /// A chain at height 0 behind `transport`.
+    pub fn chain_of(transport: Box<dyn Transport>) -> Chain {
         let config = ChainConfig {
             name: "north".to_owned(),
             chain_id: 1,
@@ -331,7 +387,7 @@ pub(crate) mod testing {
             max_fee: 1,
             from_block: 0,
         };
-        let node = Endpoint::new(Box::new(Script(script)), config.rpc.clone());
+        let node = Endpoint::new(transport, config.rpc.clone());
         Chain::new(config, node, Signer::new(&[7; 32]).unwrap(), 1)
     }
 

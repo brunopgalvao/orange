@@ -15,6 +15,7 @@ use crate::config::Config;
 use crate::link::Held;
 use crate::rpc::{hex, unhex, unhex_array};
 use crate::stream::{Entry, Stream};
+use crate::wallet::Shares;
 
 /// What is kept of one chain.
 #[derive(Debug)]
@@ -23,15 +24,20 @@ pub struct Side {
     pub stream: Stream,
     /// The roots of the other chain it was given.
     pub held: Vec<Held>,
-    /// The day, and what it has cost there.
-    pub spent: (u64, u128),
+    /// The day, and what it has cost there, by class.
+    pub spent: (u64, [u128; 3]),
+    /// The same by sender.
+    pub shares: Shares,
 }
+
+/// What is written of one chain, as [`Side`] has it.
+pub type SideRef<'a> = (&'a Stream, &'a [Held], (u64, [u128; 3]), &'a Shares);
 
 /// What a file belongs to.
 fn identity(config: &Config) -> Value {
     let of = |c: &crate::config::ChainConfig| json!([c.chain_id, hex(&c.messenger), c.from_block]);
     json!([
-        "orange relay 1",
+        "orange relay 2",
         of(&config.chains[0]),
         of(&config.chains[1])
     ])
@@ -41,12 +47,8 @@ fn identity(config: &Config) -> Value {
 ///
 /// # Errors
 /// If it cannot be written.
-pub fn write(
-    path: &Path,
-    config: &Config,
-    sides: [(&Stream, &[Held], (u64, u128)); 2],
-) -> Result<(), String> {
-    let sides = sides.map(|(stream, roots, (day, spent))| {
+pub fn write(path: &Path, config: &Config, sides: [SideRef<'_>; 2]) -> Result<(), String> {
+    let sides = sides.map(|(stream, roots, (day, spent), shares)| {
         let entry = |(id, e): (&Hash, &Entry)| {
             json!([
                 hex(id),
@@ -55,7 +57,11 @@ pub fn write(
                 e.callback_gas,
                 e.old,
                 e.failures,
-                e.paid
+                e.paid,
+                e.nonce,
+                hex(&e.sender),
+                hex(&e.recipient),
+                e.dst_gas
             ])
         };
         let held = |h: &Held| {
@@ -70,10 +76,15 @@ pub fn write(
         };
         json!({
             "read": stream.read,
+            "low": stream.low,
+            "high": stream.high,
+            "again": stream.again_ms,
             "entries": stream.entries.iter().map(entry).collect::<Vec<_>>(),
             "held": roots.iter().map(held).collect::<Vec<_>>(),
             "day": day,
-            "spent": spent.to_string(),
+            "spent": spent.map(|s| s.to_string()),
+            "shares": shares.of.iter().map(|(who, s)| json!([hex(who), s.to_string()])).collect::<Vec<_>>(),
+            "sharesOf": shares.day,
         })
     });
     let text = json!({ "of": identity(config), "sides": sides }).to_string();
@@ -104,21 +115,45 @@ pub fn read(path: &Path, config: &Config) -> Result<Option<[Side; 2]>, String> {
 
 fn side(v: &Value) -> Option<Side> {
     let mut stream = Stream::default();
+    let pair = |v: &Value| Some((v[0].as_u64()?, v[1].as_u64()?));
     if !v["read"].is_null() {
-        stream.read = Some((v["read"][0].as_u64()?, v["read"][1].as_u64()?));
+        stream.read = Some(pair(&v["read"])?);
     }
+    (stream.low, stream.high) = (pair(&v["low"])?, pair(&v["high"])?);
+    stream.again_ms = v["again"].as_u64();
     for e in v["entries"].as_array()? {
         let small = |i: usize| u32::try_from(e[i].as_u64()?).ok();
-        let mut entry = Entry::new(e[1].as_u64()?, e[2].as_u64()?, small(3)?);
-        entry.old = e[4].as_bool()?;
-        (entry.failures, entry.paid) = (small(5)?, small(6)?);
+        let entry = Entry {
+            block: e[1].as_u64()?,
+            deadline: e[2].as_u64()?,
+            callback_gas: small(3)?,
+            old: e[4].as_bool()?,
+            failures: small(5)?,
+            paid: small(6)?,
+            nonce: e[7].as_u64()?,
+            sender: unhex_array(&e[8])?,
+            recipient: unhex_array(&e[9])?,
+            dst_gas: small(10)?,
+            phase: None,
+            since_ms: 0,
+            next_ms: 0,
+            raced: false,
+        };
         stream.entries.insert(unhex_array(&e[0])?, entry);
     }
     let held: Option<Vec<Held>> = v["held"].as_array()?.iter().map(held).collect();
+    let wei = |v: &Value| v.as_str()?.parse::<u128>().ok();
+    let share = |v: &Value| Some((unhex_array(&v[0])?, wei(&v[1])?));
+    let of: Option<_> = v["shares"].as_array()?.iter().map(share).collect();
+    let [keys, ends, work] = [0, 1, 2].map(|i| wei(&v["spent"][i]));
     Some(Side {
         stream,
         held: held?,
-        spent: (v["day"].as_u64()?, v["spent"].as_str()?.parse().ok()?),
+        spent: (v["day"].as_u64()?, [keys?, ends?, work?]),
+        shares: Shares {
+            day: v["sharesOf"].as_u64()?,
+            of: of?,
+        },
     })
 }
 

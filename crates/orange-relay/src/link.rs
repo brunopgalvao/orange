@@ -4,27 +4,38 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use orange_abi::bridge::anchor;
 use orange_abi::types::{Address, Hash};
 use orange_bridge::abi::{self, Value as Abi};
 use orange_bridge::messages::{CLOCK_SLOT, SlotValue, received_slot, sent_slot};
+use orange_trie::keccak256;
 use serde_json::{Value, json};
 
-use crate::chain::{Chain, Job, NoProof, Problem};
+use crate::chain::{Chain, Job, NoProof, Problem, word};
 use crate::config::{Config, MAX_TX_GAS};
 use crate::rpc::{hex, quantity64, unhex, unhex_array};
-use crate::stream::Phase;
+use crate::stream::{MAX_SPAN, Phase};
 use crate::wallet::{Class, Refused};
 
 /// Most roots whose proofs are kept, and most slots proven against one.
 const MAX_HELD: usize = 64;
-const MAX_SLOTS: usize = 512;
-/// How a node says that a call ran past its query budget.
-const PAST_BUDGET: &str = "execution aborted";
+const MAX_SLOTS: usize = 1_024;
 /// Enough for `submit` and `rotate`, which take 0.23 and 0.24 million (spec
 /// 17 §8).
 const VERIFY_GAS: u64 = 500_000;
-/// How long to wait before a handoff is tried again.
+/// How long to wait before a handoff is tried again, twice as long each
+/// time, and at most.
 const RETRY_MS: u64 = 30_000;
+const MAX_RETRY_MS: u64 = 3_600_000;
+/// Rounds in which a root of the light client must look forged, asking
+/// another node each time, before it is said to be.
+const DOUBTS: u32 = 3;
+/// Most roots compared with the remote's in one round.
+const MAX_COMPARED: usize = 256;
+/// Blocks looked at again for them, as the node asked may have lagged.
+const MARGIN: u64 = 256;
+/// Heights that a remote's node may lag behind what its chain certified.
+const FAR_AHEAD: u64 = 256;
 /// How long a root that was submitted may take to show.
 const SETTLE_MS: u64 = 10_000;
 
@@ -40,6 +51,8 @@ pub struct Want {
     pub height: u64,
     /// Its deadline.
     pub deadline: u64,
+    /// Who sent it.
+    pub sender: Address,
     /// Since when it waits.
     pub since_ms: u64,
 }
@@ -113,21 +126,20 @@ pub struct Link {
     /// Roots, the oldest first.
     pub held: Vec<Held>,
     last_root_ms: Option<u64>,
-    /// The key set to hand over, and when it was first seen.
+    /// The key set to hand on from, and when that was first due.
     handoff: Option<(u64, u64)>,
-    /// The last key set handed over, and when.
-    rotated: Option<(u64, u64)>,
+    /// The key set last handed on from, when, and how often.
+    rotated: Option<(u64, u64, u32)>,
+    /// The client's highest root that was compared with the remote's, and
+    /// the host's block at which that was done.
+    compared: (u64, u64),
+    /// A height whose root in the client is not the remote's, and in how
+    /// many rounds it was not.
+    doubted: Option<(u64, u32)>,
 }
 
 fn num(v: u64) -> Abi {
     Abi::uint(u128::from(v))
-}
-
-/// Word `i` of a call's answer as an integer, `u64::MAX` if it is larger.
-fn word(out: &[u8], i: usize) -> Option<u64> {
-    let word = out.get(32 * i..32 * i + 32)?;
-    let low = u64::from_be_bytes(word[24..].try_into().ok()?);
-    Some(if word[..24] == [0; 24] { low } else { u64::MAX })
 }
 
 fn address(out: &[u8], i: usize) -> Option<Address> {
@@ -144,10 +156,10 @@ fn upkeep(
 ) -> Result<(), Problem> {
     let name = host.config.name.clone();
     let gas = match host.estimate(&to, &data)? {
-        Ok(gas) => (gas + gas / 5).min(MAX_TX_GAS),
+        Ok(gas) => gas.saturating_add(gas / 5).min(MAX_TX_GAS),
         // Verifying a certificate takes more than a node gives a query while
         // the chain computes pairings in its kernel (spec 19 §5).
-        Err(e) if e.data.is_empty() && e.message.starts_with(PAST_BUDGET) => VERIFY_GAS,
+        Err(e) if e.gave_up() => VERIFY_GAS,
         Err(e) => {
             let why = explain(&e.data, &e.message);
             if DONE.contains(&why.as_str()) {
@@ -267,7 +279,90 @@ impl Link {
             )));
         }
         self.live = true;
-        self.follow_keys(host, remote, now_ms, patience_ms)
+        // What the client holds is looked at even while its keys cannot
+        // follow, and the keys followed whatever it holds.
+        let honest = self.compare(host, remote);
+        let followed = self.follow_keys(host, remote, now_ms, patience_ms);
+        if honest.as_ref().is_err_and(|e| e.operator) {
+            self.live = false;
+        }
+        honest.and(followed)
+    }
+
+    /// Compares the roots that the client was given since the last time with
+    /// the remote's own, whoever submitted them: one the remote never had
+    /// means that its keys, or the client, are in wrong hands.
+    fn compare(&mut self, host: &mut Chain, remote: &mut Chain) -> Result<(), Problem> {
+        let (latest, block) = (self.latest, host.head());
+        let doubted = self.doubted.map(|(height, _)| height);
+        if doubted.is_none() && (latest == self.compared.0 || latest == 0) {
+            self.compared = (latest, block);
+            return Ok(());
+        }
+        // Several may have come at once, the forged one not the last.
+        let mut heights = BTreeSet::from([latest]);
+        heights.extend(doubted);
+        let from = self.compared.1.saturating_sub(MARGIN);
+        let from = from.max(block.saturating_sub(MAX_SPAN)).max(host.base);
+        let filter = json!({
+            "address": hex(&self.client),
+            "fromBlock": format!("{from:#x}"),
+            "toBlock": format!("{block:#x}"),
+            "topics": [hex(&keccak256(b"StateRootStored(uint64,bytes32,uint64,bytes32)"))],
+        });
+        let logs = host.node.call("eth_getLogs", json!([filter]))?;
+        // The newest is compared even if the node refuses these.
+        let logs = logs.unwrap_or_default();
+        let height = |log: &Value| {
+            let topic = unhex_array::<32>(&log["topics"][1])?;
+            word(&topic, 0)
+        };
+        let given = logs.as_array().into_iter().flatten().rev();
+        heights.extend(given.filter_map(height).take(MAX_COMPARED));
+        let calls: Vec<_> = heights
+            .iter()
+            .flat_map(|h| {
+                [
+                    (self.client, abi::call("stateRoots(uint64)", &[num(*h)])),
+                    (self.verifier, abi::call("revoked(uint64)", &[num(*h)])),
+                ]
+            })
+            .collect();
+        let held = host.view(&calls)?;
+        let theirs = remote.roots(&heights.iter().copied().collect::<Vec<_>>())?;
+        let mut wrong = None;
+        for ((height, held), theirs) in heights.iter().zip(held.chunks(2)).zip(theirs) {
+            let gone = held[0][..] == [0; 32] || word(&held[1], 0) != Some(0);
+            let same = theirs.is_some_and(|root| held[0][..] == root);
+            // One the remote's node does not have yet may be ahead of it.
+            if !gone && !same {
+                wrong = wrong.or(Some((*height, theirs.is_none())));
+            }
+        }
+        let Some((height, ahead)) = wrong else {
+            (self.compared, self.doubted) = ((latest, block), None);
+            return Ok(());
+        };
+        let rounds = match self.doubted {
+            Some((doubted, rounds)) if doubted == height => rounds.saturating_add(1),
+            _ => 1,
+        };
+        self.doubted = Some((height, rounds));
+        host.node.rotate();
+        remote.node.rotate();
+        if ahead && height <= remote.height.saturating_add(FAR_AHEAD) {
+            return Ok(());
+        }
+        let e = format!(
+            "{}: the light client {} holds a root of height {height} that the chain never had",
+            host.config.name,
+            hex(&self.client)
+        );
+        Err(if rounds >= DOUBTS {
+            Problem::operator(format!("{e}: have the guardian suspend the verifier"))
+        } else {
+            format!("{e}, as one node says: asking others").into()
+        })
     }
 
     fn read_route(&mut self, host: &mut Chain, remote: &Chain) -> Result<(), Problem> {
@@ -355,26 +450,41 @@ impl Link {
         }
         self.rotating = true;
         let since = match self.handoff {
-            Some((key, since)) if key == to => since,
+            Some((held, since)) if held == self.key_id => since,
             _ => now_ms,
         };
-        self.handoff = Some((to, since));
+        self.handoff = Some((self.key_id, since));
         if now_ms.saturating_sub(since) < patience_ms {
             return Ok(());
         }
         let job = Job::Rotate(to);
         // What a node says of a handoff may be wrong, and not every node can
         // try it first: one attempt in a while.
-        let tried = self
-            .rotated
-            .is_some_and(|(key, at)| key == to && now_ms.saturating_sub(at) < RETRY_MS);
+        let before = self.rotated.filter(|(held, ..)| *held == self.key_id);
+        let tried = before.is_some_and(|(_, at, times)| {
+            let wait = (RETRY_MS << times.saturating_sub(1).min(7)).min(MAX_RETRY_MS);
+            now_ms.saturating_sub(at) < wait
+        });
         let flying = |j: &Job| matches!(j, Job::Rotate(_));
         if tried || host.wallet.in_flight().any(flying) {
             return Ok(());
         }
-        let data = calldata(remote, &found, "rotate(uint64,bytes,bytes)")?;
+        let (Some(key), Some(signature)) = (
+            field(&found, "keyEip2537", 256),
+            field(&found, "signature", 128),
+        ) else {
+            return Err(remote.nonsense("a handoff").into());
+        };
+        let parts = [num(to), Abi::Bytes(key), Abi::Bytes(signature)];
+        let data = abi::call("rotate(uint64,bytes,bytes)", &parts);
+        // If it fails, another node may know better.
+        remote.node.rotate();
         upkeep(host, now_ms, (self.client, data), Class::Keys, job)?;
-        self.rotated = Some((to, now_ms));
+        self.rotated = Some((
+            self.key_id,
+            now_ms,
+            before.map_or(0, |b| b.2).saturating_add(1),
+        ));
         Ok(())
     }
 
@@ -437,7 +547,7 @@ impl Link {
             let job = Job::Observe(height);
             if !flying.contains(&job) {
                 let data = abi::call("observe(uint64)", &[num(height)]);
-                upkeep(host, now_ms, (self.verifier, data), Class::Work, job)?;
+                upkeep(host, now_ms, (self.verifier, data), Class::Ends, job)?;
             }
         }
         Ok(())
@@ -454,6 +564,8 @@ impl Link {
     /// client's newest root if it shows them, else against a new one, which
     /// is paid for only once the proofs are here.
     ///
+    /// Returns what a new root cost for deliveries.
+    ///
     /// # Errors
     /// What is in the way.
     pub fn prove(
@@ -464,7 +576,7 @@ impl Link {
         config: &Config,
         now_ms: u64,
         patience_ms: u64,
-    ) -> Result<(), Problem> {
+    ) -> Result<u128, Problem> {
         // Without a delay a root serves until the next: only the newest
         // stored one and those on their way are of use.
         if self.delay == 0 {
@@ -476,7 +588,7 @@ impl Link {
             .filter(|w| self.proof_for(w).is_none())
             .collect();
         if open.is_empty() || !self.live {
-            return Ok(());
+            return Ok(0);
         }
         let latest = self.latest;
         let newest = self.held.iter().find(|h| h.height == latest);
@@ -500,50 +612,81 @@ impl Link {
             }
             open.retain(|w| self.proof_for(w).is_none());
         }
-        let interval = config.root_interval_ms.max(self.delay * 1_000 / 32);
+        let interval = config
+            .root_interval_ms
+            .max(self.delay.saturating_mul(1_000) / 32);
         let soon = self
             .last_root_ms
             .is_some_and(|last| now_ms.saturating_sub(last) < interval);
         let waiting = |w: &&&Want| now_ms.saturating_sub(w.since_ms) >= patience_ms;
         let on_the_way = host.wallet.in_flight().any(|j| matches!(j, Job::Root(_)));
         let lowest = open.iter().filter(waiting).map(|w| w.height).min();
-        let Some(lowest) = lowest.map(|h| h.max(latest + 1)) else {
-            return Ok(());
+        let Some(lowest) = lowest.map(|h| h.max(latest.saturating_add(1))) else {
+            return Ok(0);
         };
-        if soon || on_the_way || self.rotating || self.held.len() >= MAX_HELD {
-            return Ok(());
+        if soon || on_the_way || self.rotating {
+            return Ok(0);
+        }
+        if self.held.len() >= MAX_HELD {
+            // The oldest that could be used served its turn.
+            let usable = |h: &Held| h.usable_ms.is_some_and(|at| at <= now_ms);
+            match self.held.iter().position(usable) {
+                Some(at) => drop(self.held.remove(at)),
+                None => return Ok(0),
+            }
         }
         let (height, key) = (format!("{lowest:#x}"), format!("{:#x}", self.key_id));
         let found = remote.own("orange_getCoveringProof", json!([height, key]))?;
         if found.is_null() {
-            return Ok(());
+            return Ok(0);
         }
-        let anchor = quantity64(&found["anchorHeight"]).unwrap_or_default();
-        let root: Hash = unhex_array(&found["anchorRoot"]).unwrap_or_default();
+        // What the contract will read, not what the node says beside it.
+        let (Some(proposal), Some(signature)) = (
+            field(&found, "proposal", anchor::LENGTH),
+            field(&found, "signature", 128),
+        ) else {
+            return Err(remote.nonsense("a certificate").into());
+        };
+        let anchor = proposal[anchor::ANCHOR_HEIGHT..][..8].try_into();
+        let anchor = u64::from_le_bytes(anchor.unwrap_or_default());
+        let root: Hash = proposal[anchor::ANCHOR_ROOT..][..32]
+            .try_into()
+            .unwrap_or_default();
         if anchor < lowest {
-            return Ok(());
+            return Ok(0);
         }
-        let data = calldata(remote, &found, "submit(bytes,bytes)")?;
+        let parts = [Abi::Bytes(proposal), Abi::Bytes(signature)];
+        let data = abi::call("submit(bytes,bytes)", &parts);
         open.retain(|w| w.height <= anchor);
         if !self.take(remote, anchor, root, &open, now_ms)? {
-            return Ok(());
+            return Ok(0);
         }
         if open.iter().all(|w| self.proof_for(w).is_none()) {
             // Nothing worth paying for yet.
             self.held.retain(|h| h.height != anchor);
-            return Ok(());
+            return Ok(0);
         }
+        // It counts as what the most important message it is for does.
+        let ends = |w: &&Want| w.phase != Phase::Deliver && self.proof_for(w).is_some();
+        let class = if open.iter().any(ends) {
+            Class::Ends
+        } else {
+            Class::Work
+        };
+        let cost = host.wallet.budget.spent[Class::Work as usize];
         let job = Job::Root(anchor);
-        let sent = upkeep(host, now_ms, (self.client, data), Class::Work, job);
-        match sent {
-            Ok(()) => self.last_root_ms = Some(now_ms),
-            Err(_) => self.held.retain(|h| h.height != anchor),
+        if let Err(e) = upkeep(host, now_ms, (self.client, data), class, job) {
+            self.held.retain(|h| h.height != anchor);
+            return Err(e);
         }
-        sent
+        self.last_root_ms = Some(now_ms);
+        Ok(host.wallet.budget.spent[Class::Work as usize].saturating_sub(cost))
     }
 
-    /// Takes the proofs of `wants` against `root`, the remote's state root of
-    /// `height`; false if the remote no longer has that state.
+    /// Takes the proofs of `wants`, the first ones first, against `root`, the
+    /// remote's state root of `height`; false if the remote no longer has
+    /// that state. What does not fit waits for another root: proofs that
+    /// were taken may not be had again.
     fn take(
         &mut self,
         remote: &mut Chain,
@@ -552,10 +695,29 @@ impl Link {
         wants: &[&Want],
         now_ms: u64,
     ) -> Result<bool, Problem> {
-        let mut slots: Vec<Hash> = wants.iter().flat_map(|w| w.slots()).collect();
-        slots.sort_unstable();
-        slots.dedup();
-        slots.truncate(MAX_SLOTS);
+        if self.delay == 0
+            && let Some(held) = self.held.iter_mut().find(|h| h.height == height)
+            && held.slots.len() >= MAX_SLOTS
+        {
+            // These serve at once, and can be had again.
+            held.slots.clear();
+            held.ids.clear();
+        }
+        let held = self.held.iter().find(|h| h.height == height);
+        let has = |slot: &Hash| held.is_some_and(|h| h.slots.contains_key(slot));
+        let mut left = MAX_SLOTS.saturating_sub(held.map_or(0, |h| h.slots.len()));
+        let mut slots: Vec<Hash> = Vec::new();
+        let mut taken = Vec::new();
+        for want in wants {
+            let mut new = want.slots();
+            new.retain(|slot| !has(slot) && !slots.contains(slot));
+            if new.len() > left {
+                break;
+            }
+            left -= new.len();
+            slots.extend(new);
+            taken.push(want.id);
+        }
         let values = match remote.prove(height, &root, &slots) {
             Ok(values) => values,
             Err(NoProof::Refused(_)) => return Ok(false),
@@ -574,11 +736,7 @@ impl Link {
             self.held.len() - 1
         });
         let held = &mut self.held[at];
-        if held.slots.len() + slots.len() > 2 * MAX_SLOTS {
-            held.slots.clear();
-            held.ids.clear();
-        }
-        held.ids.extend(wants.iter().map(|w| w.id));
+        held.ids.extend(taken);
         held.slots.extend(slots.into_iter().zip(values));
         if self.delay == 0 && height == self.latest {
             held.usable_ms = Some(now_ms);
@@ -588,26 +746,35 @@ impl Link {
 
     /// Lets go of roots that serve none of the messages that `waits` knows.
     pub fn release(&mut self, waits: impl Fn(&Hash) -> bool) {
-        self.held.retain(|h| h.ids.iter().any(&waits));
+        for held in &mut self.held {
+            let before = held.ids.len();
+            held.ids.retain(&waits);
+            if held.ids.len() != before {
+                let ids = held.ids.iter();
+                let mut of: BTreeSet<Hash> = ids
+                    .flat_map(|id| [sent_slot(id), received_slot(id)])
+                    .collect();
+                of.insert(CLOCK_SLOT);
+                held.slots.retain(|slot, _| of.contains(slot));
+            }
+        }
+        self.held.retain(|h| !h.ids.is_empty());
     }
 }
 
-/// The calldata in a node's answer, if it is for `function`: the answer of a
-/// lying node must not become another call.
-fn calldata(remote: &mut Chain, answer: &Value, function: &str) -> Result<Vec<u8>, String> {
-    let data = answer["calldata"].as_str().and_then(unhex);
-    let selector = &abi::call(function, &[])[..4];
-    data.filter(|d| d.starts_with(selector)).ok_or_else(|| {
-        let e = format!("{}: no calldata of {function}", remote.node.url());
-        remote.node.rotate();
-        e
-    })
+/// The bytes a node gives for `name`, if they are as many as there must be:
+/// calls are put together from them here, so that the answer of a lying node
+/// cannot become another call.
+fn field(answer: &Value, name: &str, length: usize) -> Option<Vec<u8>> {
+    let bytes = answer[name].as_str().and_then(unhex)?;
+    (bytes.len() == length).then_some(bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::chain::testing::chain;
+    use crate::config::Confirm;
 
     #[test]
     fn what_another_relayer_did_first_is_no_problem() {
@@ -626,19 +793,118 @@ mod tests {
         );
     }
 
+    fn want(n: u64) -> Want {
+        let mut id = [0; 32];
+        id[..8].copy_from_slice(&n.to_be_bytes());
+        Want {
+            id,
+            phase: Phase::Deliver,
+            height: 1,
+            deadline: 0,
+            sender: [0; 20],
+            since_ms: 0,
+        }
+    }
+
+    fn held(height: u64, usable_ms: Option<u64>) -> Held {
+        Held {
+            height,
+            root: [1; 32],
+            slots: BTreeMap::new(),
+            ids: BTreeSet::new(),
+            at_ms: 0,
+            usable_ms,
+        }
+    }
+
+    #[test]
+    fn a_root_the_remote_never_had_ends_the_link() {
+        let mut host = chain(|_| Ok(json!(hex(&[7; 32]))));
+        let mut link = Link {
+            live: true,
+            ..Link::default()
+        };
+        link.held.push(held(5, None));
+        let e = link.check_held(&mut host, 0).unwrap_err();
+        assert!(e.operator && e.text.contains("height 5 that the chain never had"));
+        assert!(link.held.is_empty() && !link.live);
+    }
+
+    #[test]
+    fn only_so_many_roots_are_kept() {
+        let c = chain(|_| Ok(Value::Null)).config;
+        let config = Config {
+            chains: [c.clone(), c],
+            confirm: Confirm::Never,
+            timeouts: true,
+            poll_ms: 0,
+            root_interval_ms: 0,
+            resubmit_ms: 0,
+            max_message_gas: 0,
+            serve_first: Vec::new(),
+            serve_only: Vec::new(),
+            state_file: None,
+        };
+        // All wait out the delay: no more are asked for.
+        let mut link = Link {
+            live: true,
+            delay: 9,
+            ..Link::default()
+        };
+        link.held = (0..MAX_HELD as u64).map(|h| held(h, None)).collect();
+        let mut host = chain(|_| Err(json!({"message": "not asked"})));
+        let prove = |link: &mut Link, host: &mut Chain, remote: &mut Chain| {
+            link.prove(host, remote, &[want(1)], &config, 5, 0)
+        };
+        let mut remote = chain(|_| Err(json!({"message": "asked"})));
+        assert_eq!(prove(&mut link, &mut host, &mut remote), Ok(0));
+        // One that could be used makes room for another.
+        link.held[3].usable_ms = Some(5);
+        let e = prove(&mut link, &mut host, &mut remote).unwrap_err();
+        assert!(e.text.contains("asked"), "{}", e.text);
+        assert!(link.held.len() == MAX_HELD - 1 && link.held.iter().all(|h| h.height != 3));
+        // Not a certificate that anchors less than what is needed.
+        let mut remote = chain(|_| {
+            let (proposal, signature) = ("00".repeat(192), "00".repeat(128));
+            Ok(json!({"proposal": format!("0x{proposal}"), "signature": format!("0x{signature}")}))
+        });
+        assert_eq!(prove(&mut link, &mut host, &mut remote), Ok(0));
+        assert_eq!(link.held.len(), MAX_HELD - 1);
+    }
+
     #[test]
     fn a_root_holds_a_limited_number_of_proofs() {
-        let mut remote = chain(|_| Err(json!({"message": "not asked"})));
-        let mut link = Link::default();
-        assert_eq!(link.take(&mut remote, 5, [1; 32], &[], 0), Ok(true));
-        for n in 0..=2 * MAX_SLOTS {
-            let mut slot = [0; 32];
-            slot[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        let full = |delay| {
+            let mut link = Link {
+                delay,
+                ..Link::default()
+            };
+            let slot = |n| sent_slot(&want(n).id);
             let (value, proof) = ([0; 32], vec![]);
-            let held = &mut link.held[0];
-            held.slots.insert(slot, SlotValue { value, proof });
-        }
-        assert_eq!(link.take(&mut remote, 5, [1; 32], &[], 0), Ok(true));
-        assert!(link.held.len() == 1 && link.held[0].slots.is_empty());
+            let value = SlotValue { value, proof };
+            let slots = (0..MAX_SLOTS as u64).map(|n| (slot(n), value.clone()));
+            link.held.push(Held {
+                slots: slots.collect(),
+                ids: (0..MAX_SLOTS as u64).map(|n| want(n).id).collect(),
+                ..held(5, None)
+            });
+            link
+        };
+        let mut remote = chain(|_| Err(json!({"message": "it is pruned"})));
+        // Through a delay the proofs are kept: they may not be had again.
+        let mut link = full(9);
+        let one_more = want(MAX_SLOTS as u64);
+        let taken = link.take(&mut remote, 5, [1; 32], &[&one_more], 0);
+        assert_eq!((taken, link.held[0].slots.len()), (Ok(true), MAX_SLOTS));
+        assert!(!link.held[0].ids.contains(&one_more.id));
+        // There is room again once one of the messages is through.
+        link.release(|id| *id != want(3).id);
+        assert_eq!(link.held[0].slots.len(), MAX_SLOTS - 1);
+        let taken = link.take(&mut remote, 5, [1; 32], &[&one_more], 0);
+        assert_eq!(taken, Ok(false), "asked for");
+        // Without one, what is held serves at once and makes room.
+        let mut link = full(0);
+        let taken = link.take(&mut remote, 5, [1; 32], &[&one_more], 0);
+        assert_eq!((taken, link.held[0].slots.len()), (Ok(false), 0));
     }
 }

@@ -76,6 +76,11 @@ pub struct Config {
     pub resubmit_ms: u64,
     /// The most gas spent on one delivery or one callback.
     pub max_message_gas: u64,
+    /// Senders and recipients whose messages go before all others and are
+    /// not held to a sender's share of the day.
+    pub serve_first: Vec<Address>,
+    /// If any are named, the only senders and recipients served at all.
+    pub serve_only: Vec<Address>,
     /// Where the relayer keeps what it would otherwise look up again.
     pub state_file: Option<PathBuf>,
 }
@@ -180,6 +185,8 @@ impl Config {
                 "rootIntervalMs",
                 "resubmitMs",
                 "maxMessageGas",
+                "serveFirst",
+                "serveOnly",
                 "stateFile",
             ],
         )?;
@@ -202,6 +209,14 @@ impl Config {
                 .as_bool()
                 .ok_or_else(|| f.wrong("timeouts", "true or false"))?,
         };
+        let list = |name: &str| -> Result<Vec<Address>, String> {
+            let Some(v) = f.fields.get(name) else {
+                return Ok(Vec::new());
+            };
+            let all = v.as_array().map(|a| a.iter().map(unhex_array).collect());
+            all.unwrap_or(None)
+                .ok_or_else(|| f.wrong(name, "a list of 0x addresses"))
+        };
         let state_file = match f.fields.get("stateFile") {
             None => None,
             Some(_) => Some(dir.join(f.text("stateFile")?)),
@@ -214,6 +229,8 @@ impl Config {
             root_interval_ms: f.number("rootIntervalMs", Some(10_000))?,
             resubmit_ms: f.number("resubmitMs", Some(15_000))?.max(500),
             max_message_gas: f.number("maxMessageGas", Some(5_000_000))?.min(MAX_TX_GAS),
+            serve_first: list("serveFirst")?,
+            serve_only: list("serveOnly")?,
             state_file,
         })
     }
@@ -250,14 +267,17 @@ mod tests {
         assert_eq!((c.confirm, c.timeouts), (Confirm::Requested, true));
         assert_eq!((c.poll_ms, c.max_message_gas), (2_000, 5_000_000));
         assert_eq!(c.state_file, None);
+        assert!(c.serve_first.is_empty() && c.serve_only.is_empty());
         let mut v = example();
         v["stateFile"] = json!("s");
         v["timeouts"] = json!(false);
+        v["serveOnly"] = json!([format!("0x{}", "cd".repeat(20))]);
         for (word, confirm) in [("never", Confirm::Never), ("always", Confirm::Always)] {
             v["confirm"] = json!(word);
             let c = parse(&v).unwrap();
             assert_eq!((c.confirm, c.timeouts), (confirm, false));
             assert_eq!(c.state_file, Some("/etc/relay/s".into()));
+            assert_eq!(c.serve_only, [[0xCD; 20]]);
         }
     }
 
@@ -312,6 +332,8 @@ mod tests {
             ("confirm", json!("maybe"), "never, requested or always"),
             ("timeouts", json!(1), "true or false"),
             ("stateFile", json!(1), "a string"),
+            ("serveFirst", json!(1), "a list of 0x addresses"),
+            ("serveOnly", json!(["0x12"]), "a list of 0x addresses"),
         ] {
             let mut v = example();
             v[name] = value;

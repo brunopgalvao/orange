@@ -1,4 +1,4 @@
-//! The relayer of messages between two orange chains (spec 26 §9).
+//! The relayer of messages between two orange chains (spec 26 §10).
 //!
 //! It follows both chains over JSON-RPC and sends, from a key of its own on
 //! each, the transactions anyone may send: the key handoffs and state roots

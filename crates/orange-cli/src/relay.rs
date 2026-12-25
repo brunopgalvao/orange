@@ -1,5 +1,5 @@
 //! `orange relay`: the relayer of messages between two orange chains (spec
-//! 26 §9) as a process. What it does is in the `orange-relay` crate; here
+//! 26 §10) as a process. What it does is in the `orange-relay` crate; here
 //! are its files, its clock, its log and how it ends.
 //!
 //! `orange relay --config <relay.json>` runs until it is stopped, which may
@@ -36,11 +36,13 @@ fn verdict(step: &Step, late: bool) -> Option<u8> {
         return None;
     }
     let operator = step.problems.iter().any(|p| p.operator);
-    Some(match (operator, step.busy || step.open != 0) {
-        (true, _) => OPERATOR,
-        (false, true) => LEFT,
-        (false, false) => 0,
-    })
+    Some(
+        match (operator, step.busy || step.unread || step.open != 0) {
+            (true, _) => OPERATOR,
+            (false, true) => LEFT,
+            (false, false) => 0,
+        },
+    )
 }
 
 /// Runs `orange relay`; the exit code.
@@ -68,7 +70,12 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         let step = relayer.step(unix_ms());
         step.lines.iter().for_each(|line| log(line));
         if once && let Some(code) = verdict(&step, start.elapsed() >= timeout) {
-            log(&format!("done: {} messages left", step.open));
+            let unread = if step.unread {
+                ", and some not read"
+            } else {
+                ""
+            };
+            log(&format!("done: {} messages left{unread}", step.open));
             return Ok(code);
         }
         std::thread::sleep(poll);
@@ -86,6 +93,7 @@ mod tests {
         let step = |busy, open, operator: Option<bool>| Step {
             busy,
             open,
+            unread: false,
             problems: operator
                 .map(|operator| Problem {
                     operator,
@@ -99,6 +107,11 @@ mod tests {
         assert_eq!(verdict(&step(true, 0, None), true), Some(LEFT));
         assert_eq!(verdict(&step(false, 2, Some(false)), false), Some(LEFT));
         assert_eq!(verdict(&step(false, 0, None), false), Some(0));
+        let unread = Step {
+            unread: true,
+            ..step(false, 0, None)
+        };
+        assert_eq!(verdict(&unread, false), Some(LEFT));
         assert_eq!(verdict(&step(false, 0, Some(true)), false), Some(OPERATOR));
         assert_eq!(verdict(&step(true, 1, Some(true)), true), Some(OPERATOR));
     }

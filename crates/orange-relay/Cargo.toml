@@ -1,6 +1,6 @@
 [package]
 name = "orange-relay"
-description = "The relayer of messages between two orange chains (spec 26 §9): it keeps the light clients current, delivers, times out and confirms, over both chains' JSON-RPC"
+description = "The relayer of messages between two orange chains (spec 26 §10): it keeps the light clients current, delivers, times out and confirms, over both chains' JSON-RPC"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

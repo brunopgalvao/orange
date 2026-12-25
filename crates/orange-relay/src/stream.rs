@@ -4,9 +4,8 @@
 
 use std::collections::BTreeMap;
 
-use orange_abi::types::Hash;
+use orange_abi::types::{Address, Hash};
 use orange_bridge::messages::{Message, sent_topic};
-use orange_bridge::proof_block;
 use serde_json::{Value, json};
 
 use crate::chain::{Chain, Problem};
@@ -15,11 +14,11 @@ use crate::rpc::{RpcError, hex, quantity64, unhex, unhex_array};
 /// Most messages remembered at a time.
 pub const MAX_ENTRIES: usize = 100_000;
 /// Most blocks one request reads (spec 20 §3.6).
-const MAX_SPAN: u64 = 10_000;
+pub const MAX_SPAN: u64 = 10_000;
 /// Requests for logs in one round.
 const REQUESTS: usize = 4;
-/// Attempts at an old block whose logs the node refuses, and how long old
-/// blocks are left alone after them.
+/// Attempts at blocks whose logs a node refuses or does not show in full, and
+/// how long old ones are left alone after them.
 const TRIES: u32 = 5;
 const PAUSE_MS: u64 = 3_600_000;
 
@@ -41,6 +40,14 @@ pub struct Entry {
     pub block: u64,
     /// The destination's time from which it cannot be delivered.
     pub deadline: u64,
+    /// Its number among the messenger's.
+    pub nonce: u64,
+    /// Who sent it.
+    pub sender: Address,
+    /// Who is to get it.
+    pub recipient: Address,
+    /// The gas its sender promised the recipient.
+    pub dst_gas: u32,
     /// The gas its sender asked for its callback.
     pub callback_gas: u32,
     /// Sent before this relayer began to follow the chain: looked at after
@@ -62,14 +69,18 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// A message logged in `block`.
+    /// Message `m`, logged in `block`.
     #[must_use]
-    pub fn new(block: u64, deadline: u64, callback_gas: u32) -> Entry {
+    pub fn new(block: u64, m: &Message, old: bool) -> Entry {
         Entry {
             block,
-            deadline,
-            callback_gas,
-            old: false,
+            deadline: m.deadline,
+            nonce: m.nonce,
+            sender: m.sender,
+            recipient: m.recipient,
+            dst_gas: m.dst_gas,
+            callback_gas: m.callback_gas,
+            old,
             phase: None,
             since_ms: 0,
             next_ms: 0,
@@ -92,23 +103,53 @@ impl Entry {
         self.since_ms = now_ms;
     }
 
+    /// Puts it off after a transaction for it reverted although the node had
+    /// said it would go through: two minutes, twice as long each time, at
+    /// most a day.
+    pub fn wait_after_revert(&mut self, now_ms: u64) {
+        let doubled = 120_000 << self.paid.saturating_sub(1).min(10);
+        self.next_ms = now_ms + doubled.min(86_400_000);
+    }
+
+    /// Lets a delivery wait no longer than the `left` seconds to its
+    /// deadline, and as long once `most` transactions for it reverted.
+    pub fn wait_for_deadline(&mut self, now_ms: u64, left: u64, most: u32) {
+        let end = now_ms.saturating_add(left.saturating_mul(1_000));
+        self.next_ms = if self.paid >= most {
+            end
+        } else {
+            self.next_ms.min(end)
+        };
+    }
+
     /// Puts it off after a refusal: 30 s, twice as long each time, at most
     /// an hour.
     pub fn back_off(&mut self, now_ms: u64) {
         self.next_ms = now_ms + (30_000 << self.failures.min(7)).min(3_600_000);
-        self.failures += 1;
+        self.failures = self.failures.saturating_add(1);
     }
 }
 
 /// The messages of one direction.
+///
+/// A messenger numbers all it sends from 1 on and tells how many there are,
+/// so what a node leaves out of its logs shows: a range of blocks counts as
+/// read only once every number in it was seen.
 #[derive(Debug)]
 pub struct Stream {
     /// By id.
     pub entries: BTreeMap<Hash, Entry>,
     /// The blocks read so far: from the first to before the second.
     pub read: Option<(u64, u64)>,
+    /// The lowest number seen, and a block that all lower ones are before.
+    pub low: (u64, u64),
+    /// The highest number seen, and a block that no higher one is before.
+    pub high: (u64, u64),
+    /// When all is read again, because something was dropped or left out.
+    pub again_ms: Option<u64>,
     span: u64,
-    tries: u32,
+    /// Attempts in a row that failed at new blocks, and at old ones.
+    tries: [u32; 2],
     /// When old blocks are read again, after a node refused them.
     old_from_ms: u64,
 }
@@ -118,14 +159,26 @@ impl Default for Stream {
         Stream {
             entries: BTreeMap::new(),
             read: None,
+            low: (0, 0),
+            high: (0, 0),
+            again_ms: None,
             span: MAX_SPAN,
-            tries: 0,
+            tries: [0; 2],
             old_from_ms: 0,
         }
     }
 }
 
 impl Stream {
+    /// Begins at the head, block `next` being the first not made yet, when
+    /// `sent` messages were sent. What is remembered stays.
+    fn begin(&mut self, next: u64, sent: u64) {
+        self.read = Some((next, next));
+        self.low = (sent.saturating_add(1), next);
+        self.high = (sent, next);
+        (self.again_ms, self.tries) = (None, [0; 2]);
+    }
+
     /// Reads more of `src`'s logs: new blocks first, then older ones.
     ///
     /// # Errors
@@ -137,92 +190,205 @@ impl Stream {
         now_ms: u64,
     ) -> Result<(), Problem> {
         let first = src.config.from_block.max(src.base);
-        let next = proof_block(src.base, src.height) + 1;
-        let mut read = self.read.unwrap_or((next, next));
-
+        let next = src.head().saturating_add(1);
+        // Asked for at this round's block, which a node that lags refuses.
+        let sent = src.sent()?;
+        let again = self.again_ms.is_some_and(|at| now_ms >= at);
+        if self.read.is_none() || (again && self.entries.len() < MAX_ENTRIES / 2) {
+            self.begin(next, sent);
+        }
+        if sent < self.high.0 {
+            let e = format!("counts {sent} messages, fewer than were seen");
+            return Err(self.failed(src, (true, true), &e, now_ms));
+        }
         for _ in 0..REQUESTS {
-            if self.entries.len() >= MAX_ENTRIES && !self.evict() {
-                let e = format!("{}: {MAX_ENTRIES} messages wait", src.config.name);
-                return Err(e.into());
-            }
+            let read = self.read.unwrap_or((next, next));
             let newer = read.1 < next;
             let (from, to) = if newer {
-                (read.1, next.min(read.1 + self.span))
-            } else if read.0 > first && now_ms >= self.old_from_ms {
+                if self.high.0 == sent {
+                    self.read = Some((read.0, next));
+                    continue;
+                }
+                (read.1, next.min(read.1.saturating_add(self.span)))
+            } else if self.older(first) && now_ms >= self.old_from_ms && !self.full() {
                 (first.max(read.0.saturating_sub(self.span)), read.0)
             } else {
                 break;
             };
-            match logs(src, from, to - 1, dst.0, None)? {
-                Ok(found) => {
-                    self.span = (self.span * 2).min(MAX_SPAN);
-                    self.tries = if newer { self.tries } else { 0 };
-                    let mut oldest = false;
-                    for (id, block, m) in found {
-                        oldest |= m.nonce == 1;
-                        if m.dst_messenger == dst.1 {
-                            let mut entry = Entry::new(block, m.deadline, m.callback_gas);
-                            entry.old = !newer;
-                            self.entries.entry(id).or_insert(entry);
-                        }
-                    }
-                    read = match newer {
-                        true => (read.0, to),
-                        // No message is older than the first.
-                        false if oldest => (first, read.1),
-                        false => (from, read.1),
-                    };
+            let found = match logs(src, from, to - 1, None)? {
+                Ok(found) => found,
+                Err(_) if self.span > 1 => {
+                    self.span = (self.span / 8).max(1);
+                    continue;
                 }
-                Err(_) if self.span > 1 => self.span = (self.span / 8).max(1),
-                Err(e) => {
-                    // No block holds so many messages that a node refuses its
-                    // logs: it may not keep them, or be asked too much. New
-                    // blocks are not passed over; for old ones it is asked
-                    // again later.
-                    let name = src.config.name.clone();
-                    let e = format!("{name}: the logs of block {from}: {}", e.message);
-                    src.node.rotate();
-                    self.tries += u32::from(!newer);
-                    if self.tries >= TRIES {
-                        self.tries = 0;
-                        self.old_from_ms = now_ms + PAUSE_MS;
-                    }
-                    return Err(e.into());
+                // No block holds so many messages that a node refuses its
+                // logs: it may not keep them, or be asked too much.
+                Err(e) => return Err(self.failed(src, (newer, false), &e.message, now_ms)),
+            };
+            self.span = (self.span * 2).min(MAX_SPAN);
+            let last = if to == next { Some(sent) } else { None };
+            // The configuration vouches for what is before `fromBlock`.
+            let end = from == first && first == src.base;
+            let seen: BTreeMap<u64, u64> = found.iter().map(|(_, b, m)| (m.nonce, *b)).collect();
+            for (id, block, m) in found {
+                let known = m.nonce >= self.low.0 && m.nonce <= self.high.0;
+                if !known && (m.dst_chain, m.dst_messenger) == dst {
+                    let mut entry = Entry::new(block, &m, !newer);
+                    entry.next_ms = now_ms;
+                    // Where it is now said to be, if that was wrong.
+                    self.entries.entry(id).or_insert(entry).block = block;
                 }
             }
-            self.read = Some(read);
+            if self.bound() {
+                self.again_ms = Some(now_ms + PAUSE_MS);
+            }
+            let before = (self.low.0, self.high.0);
+            let whole = if newer {
+                self.rise(&seen, last)
+            } else {
+                self.fall(&seen, end)
+            };
+            if !whole {
+                let why = "do not show every message";
+                return Err(self.failed(src, (newer, true), why, now_ms));
+            }
+            if before != (self.low.0, self.high.0) || to == next {
+                self.tries[usize::from(!newer)] = 0;
+            }
+            self.read = Some(if newer { (read.0, to) } else { (from, read.1) });
         }
-        self.read = Some(read);
         Ok(())
     }
 
-    /// Whether every block of `src` was read that its nodes let be read now.
-    #[must_use]
-    pub fn complete(&self, src: &Chain, now_ms: u64) -> bool {
-        let first = src.config.from_block.max(src.base);
-        self.read.is_some_and(|(from, to)| {
-            (from <= first || now_ms < self.old_from_ms) && to > proof_block(src.base, src.height)
-        })
+    /// Takes the numbers of new blocks, each with its block: all from the
+    /// highest known one on, up to `last` if that is known.
+    fn rise(&mut self, seen: &BTreeMap<u64, u64>, last: Option<u64>) -> bool {
+        let mut high = self.high;
+        for (nonce, block) in seen.range(high.0.saturating_add(1)..) {
+            if *nonce - 1 != high.0 {
+                return false;
+            }
+            high = (*nonce, *block);
+        }
+        let whole = last.is_none_or(|last| last == high.0);
+        if whole {
+            self.high = high;
+        }
+        whole
     }
 
-    /// Forgets the message that failed most often, if one did.
-    fn evict(&mut self) -> bool {
-        let worst = self.entries.iter().filter(|(_, e)| e.failures > 0);
-        let worst = worst.max_by_key(|(_, e)| e.failures).map(|(id, _)| *id);
-        worst.is_some_and(|id| self.entries.remove(&id).is_some())
+    /// Takes the numbers of old blocks: all from the lowest known one down,
+    /// to 1 if there is no older block.
+    fn fall(&mut self, seen: &BTreeMap<u64, u64>, end: bool) -> bool {
+        let mut low = self.low;
+        for (nonce, block) in seen.range(..low.0).rev() {
+            if *nonce != low.0 - 1 {
+                return false;
+            }
+            low = (*nonce, block.saturating_add(1));
+        }
+        let whole = !end || low.0 == 1;
+        if whole {
+            self.low = low;
+        }
+        whole
+    }
+
+    /// Blocks could not be read, `newer` ones or old ones: the next node is
+    /// asked, and if some message was `missed`, from where the last one that
+    /// was seen leaves off. New blocks that keep failing are left to be read
+    /// as old ones, and those are left alone for an hour.
+    fn failed(
+        &mut self,
+        src: &mut Chain,
+        (newer, missed): (bool, bool),
+        why: &str,
+        now_ms: u64,
+    ) -> Problem {
+        let e = format!("{}: the logs of {} {why}", src.config.name, src.node.url());
+        src.node.rotate();
+        let read = self.read.unwrap_or_default();
+        self.read = Some(match (missed, newer) {
+            (false, _) => read,
+            (true, true) => (read.0, self.high.1.max(read.0).min(read.1)),
+            (true, false) => (self.low.1.min(read.1).max(read.0), read.1),
+        });
+        let tries = &mut self.tries[usize::from(!newer)];
+        *tries += 1;
+        if *tries >= TRIES {
+            *tries = 0;
+            if newer {
+                // From the head, with the next answer.
+                self.read = None;
+            } else {
+                self.old_from_ms = now_ms + PAUSE_MS;
+            }
+        }
+        e.into()
+    }
+
+    /// Has all read again in ten minutes: what a node said was wrong.
+    pub fn distrust(&mut self, now_ms: u64) {
+        self.again_ms.get_or_insert(now_ms + 600_000);
+    }
+
+    fn full(&self) -> bool {
+        self.entries.len() >= MAX_ENTRIES
+    }
+
+    /// Whether there are messages before the blocks read.
+    fn older(&self, first: u64) -> bool {
+        self.low.0 > 1 && self.read.is_some_and(|(from, _)| from > first)
+    }
+
+    /// Whether some message sent before `src`'s head may not be known.
+    #[must_use]
+    pub fn unread(&self, src: &Chain) -> bool {
+        let first = src.config.from_block.max(src.base);
+        let new = self.read.is_none_or(|(_, to)| to <= src.head());
+        new || self.older(first) || self.again_ms.is_some()
+    }
+
+    /// Whether more can be read now.
+    #[must_use]
+    pub fn reading(&self, src: &Chain, now_ms: u64) -> bool {
+        let first = src.config.from_block.max(src.base);
+        let new = self.read.is_none_or(|(_, to)| to <= src.head());
+        new || (self.older(first) && now_ms >= self.old_from_ms && !self.full())
+    }
+
+    /// Drops messages beyond [`MAX_ENTRIES`]; whether there were any. First
+    /// go those that failed most, then those of whoever has the most.
+    fn bound(&mut self) -> bool {
+        let excess = self.entries.len().saturating_sub(MAX_ENTRIES);
+        if excess == 0 {
+            return false;
+        }
+        let mut of: BTreeMap<Address, usize> = BTreeMap::new();
+        for e in self.entries.values() {
+            *of.entry(e.sender).or_default() += 1;
+        }
+        let worth = |(id, e): (&Hash, &Entry)| (e.failures, of[&e.sender], e.nonce, *id);
+        let mut all: Vec<_> = self.entries.iter().map(worth).collect();
+        all.sort_unstable_by(|a, b| b.cmp(a));
+        for (.., id) in &all[..excess] {
+            self.entries.remove(id);
+        }
+        true
     }
 }
 
-/// The messages to chain `dst` that `src` logged in `from..=to`, or only the
-/// one with an id.
+/// Messages with their ids and blocks, or why there are none.
 type Logs = Result<Vec<(Hash, u64, Message)>, RpcError>;
 
-fn logs(src: &mut Chain, from: u64, to: u64, dst: u64, id: Option<&Hash>) -> Result<Logs, String> {
+/// The messages that `src` logged in `from..=to`, to any chain, or only the
+/// one with an id.
+fn logs(src: &mut Chain, from: u64, to: u64, id: Option<&Hash>) -> Result<Logs, String> {
     let filter = json!({
         "address": hex(&src.config.messenger),
         "fromBlock": format!("{from:#x}"),
         "toBlock": format!("{to:#x}"),
-        "topics": [hex(&sent_topic()), id.map(|id| hex(id)), format!("0x{dst:064x}")],
+        "topics": [hex(&sent_topic()), id.map(|id| hex(id))],
     });
     let answer = match src.node.call("eth_getLogs", json!([filter]))? {
         Ok(answer) => answer,
@@ -233,10 +399,8 @@ fn logs(src: &mut Chain, from: u64, to: u64, dst: u64, id: Option<&Hash>) -> Res
         let block = quantity64(&log["blockNumber"])?;
         let m = Message::from_log(&unhex(log["data"].as_str()?)?)?;
         let id: Hash = unhex_array(&log["topics"][1])?;
-        let right = (from..=to).contains(&block)
-            && (m.src_chain, m.src_messenger) == known
-            && m.dst_chain == dst
-            && m.id() == id;
+        let right =
+            (from..=to).contains(&block) && (m.src_chain, m.src_messenger) == known && m.id() == id;
         right.then_some((id, block, m))
     };
     let found = answer.as_array().into_iter().flatten();
@@ -247,13 +411,8 @@ fn logs(src: &mut Chain, from: u64, to: u64, dst: u64, id: Option<&Hash>) -> Res
 ///
 /// # Errors
 /// If the node does not answer; without the message if it does not have it.
-pub fn message(
-    src: &mut Chain,
-    id: &Hash,
-    block: u64,
-    dst: u64,
-) -> Result<Option<Message>, String> {
-    let found = logs(src, block, block, dst, Some(id))?.unwrap_or_default();
+pub fn message(src: &mut Chain, id: &Hash, block: u64) -> Result<Option<Message>, String> {
+    let found = logs(src, block, block, Some(id))?.unwrap_or_default();
     let found = found.into_iter().find(|(found, _, _)| found == id);
     if found.is_none() {
         src.node.rotate();
@@ -263,31 +422,209 @@ pub fn message(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::collections::BTreeSet;
+    use std::rc::Rc;
+
+    use orange_bridge::abi;
+
     use super::*;
-    use crate::chain::testing::chain;
+    use crate::chain::testing::chain_of;
+    use crate::rpc::Transport;
+
+    /// A messenger as a node tells of it.
+    #[derive(Default)]
+    struct Ledger {
+        /// Its messages, each with its block.
+        sent: Vec<(u64, Message)>,
+        /// The numbers that the node's logs leave out.
+        hidden: BTreeSet<u64>,
+        /// Less than it says it sent.
+        uncounted: u64,
+        /// Requests for logs.
+        asked: u32,
+    }
+
+    struct Node(Rc<RefCell<Ledger>>);
+
+    impl Transport for Node {
+        fn post(&mut self, _: &str, body: &str) -> Result<String, String> {
+            let mut l = self.0.borrow_mut();
+            let calls: Vec<Value> = serde_json::from_str(body).unwrap();
+            let call = &calls[0];
+            let result = if call["method"] == "eth_call" {
+                let head = quantity64(&call["params"][1]).unwrap();
+                let count = l.sent.iter().filter(|(b, _)| *b <= head).count() as u64;
+                json!(format!("0x{:064x}", count - l.uncounted))
+            } else {
+                l.asked += 1;
+                let at = |name: &str| quantity64(&call["params"][0][name]).unwrap();
+                let range = at("fromBlock")..=at("toBlock");
+                let shown = l.sent.iter();
+                let shown =
+                    shown.filter(|(b, m)| range.contains(b) && !l.hidden.contains(&m.nonce));
+                shown.map(|(b, m)| log(*b, m)).collect()
+            };
+            Ok(json!([{"id": call["id"], "result": result}]).to_string())
+        }
+    }
+
+    fn log(block: u64, m: &Message) -> Value {
+        let data = hex(&abi::encode(&[m.value()]));
+        json!({"blockNumber": format!("{block:#x}"), "data": data, "topics": ["0x", hex(&m.id())]})
+    }
+
+    const DST: (u64, [u8; 20]) = (2, [4; 20]);
+
+    fn numbered(nonce: u64) -> Message {
+        Message {
+            src_chain: 1,
+            src_messenger: [3; 20],
+            nonce,
+            sender: [5; 20],
+            // Every third goes elsewhere.
+            dst_chain: 2 + u64::from(nonce.is_multiple_of(3)),
+            dst_messenger: [4; 20],
+            recipient: [6; 20],
+            deadline: 9,
+            dst_gas: 1,
+            callback_gas: 0,
+            asset_chain: 0,
+            asset: [0; 20],
+            amount: [0; 32],
+            payload: Vec::new(),
+        }
+    }
+
+    /// A chain that sent `count` messages, one every hundred blocks.
+    fn sent(count: u64) -> (Rc<RefCell<Ledger>>, Chain) {
+        let ledger = Rc::new(RefCell::new(Ledger::default()));
+        ledger.borrow_mut().sent = (1..=count).map(|n| (n * 100, numbered(n))).collect();
+        let mut src = chain_of(Box::new(Node(Rc::clone(&ledger))));
+        src.height = count * 100;
+        (ledger, src)
+    }
+
+    fn add(ledger: &RefCell<Ledger>, new: &[(u64, u64)]) {
+        let new = new.iter().map(|(block, n)| (*block, numbered(*n)));
+        ledger.borrow_mut().sent.extend(new);
+    }
+
+    fn nonces(s: &Stream) -> Vec<u64> {
+        let mut all: Vec<_> = s.entries.values().map(|e| e.nonce).collect();
+        all.sort_unstable();
+        all
+    }
+
+    /// Those of `numbers` that go to the chain asked about.
+    fn ours(numbers: std::ops::RangeInclusive<u64>) -> Vec<u64> {
+        numbers.filter(|n| n % 3 != 0).collect()
+    }
 
     #[test]
-    fn beyond_the_limit_the_message_that_failed_most_is_forgotten() {
-        let mut src = chain(|_| Err(json!({"message": "not asked"})));
+    fn a_message_that_a_node_leaves_out_is_missed_and_found() {
+        let (ledger, mut src) = sent(500);
+        let mut s = Stream::default();
+        // An old one: what lies before it waits.
+        ledger.borrow_mut().hidden = [260].into();
+        let mut failed = 0;
+        for _ in 0..20 {
+            failed += u32::from(s.scan(&mut src, DST, 0).is_err());
+        }
+        assert_eq!(failed, TRIES);
+        assert!(s.unread(&src) && !s.reading(&src, 0));
+        assert!(s.reading(&src, PAUSE_MS));
+        assert!(!nonces(&s).contains(&260) && nonces(&s).contains(&500));
+        // An hour later the node may have mended.
+        ledger.borrow_mut().hidden.clear();
+        for _ in 0..3 {
+            s.scan(&mut src, DST, PAUSE_MS).unwrap();
+        }
+        assert_eq!(nonces(&s), ours(1..=500));
+        assert!(!s.unread(&src) && !s.reading(&src, PAUSE_MS));
+        // Nothing new: no logs are asked for.
+        let asked = ledger.borrow().asked;
+        src.height += 1_000;
+        assert!(s.unread(&src));
+        s.scan(&mut src, DST, PAUSE_MS).unwrap();
+        assert!(ledger.borrow().asked == asked && !s.unread(&src));
+
+        // New ones, the last of which, or one between, is not shown.
+        for (first, gap) in [(501, 510), (511, 515)] {
+            let new: Vec<_> = (first..first + 10).map(|n| (src.height + n, n)).collect();
+            add(&ledger, &new);
+            ledger.borrow_mut().hidden = [gap].into();
+            src.height += 2_000;
+            for _ in 1..TRIES {
+                let e = s.scan(&mut src, DST, PAUSE_MS).unwrap_err();
+                assert!(e.text.contains("do not show every message"), "{}", e.text);
+                assert!(s.unread(&src));
+            }
+            assert!(nonces(&s).contains(&(first + 1)), "the others are served");
+            ledger.borrow_mut().hidden.clear();
+            s.scan(&mut src, DST, PAUSE_MS).unwrap();
+            assert_eq!(nonces(&s), ours(1..=first + 9));
+            assert!(!s.unread(&src));
+        }
+        // If it stays so, the relayer goes on with what comes after.
+        let at = src.height;
+        add(&ledger, &[(at + 1, 521), (at + 2, 522), (at + 3, 523)]);
+        ledger.borrow_mut().hidden = [522].into();
+        src.height += 10;
+        for _ in 0..TRIES {
+            assert!(s.scan(&mut src, DST, PAUSE_MS).is_err());
+        }
+        add(&ledger, &[(src.height + 5, 524)]);
+        assert!(s.scan(&mut src, DST, PAUSE_MS).is_err());
+        src.height += 10;
+        let _ = s.scan(&mut src, DST, PAUSE_MS);
+        assert!(nonces(&s).contains(&524) && s.unread(&src));
+        // One that counts fewer than were seen lags or lies.
+        ledger.borrow_mut().uncounted = 9;
+        let e = s.scan(&mut src, DST, PAUSE_MS).unwrap_err();
+        assert!(e.text.contains("fewer than were seen"), "{}", e.text);
+    }
+
+    #[test]
+    fn what_a_full_table_drops_is_found_again() {
+        let (ledger, mut src) = sent(40);
+        let mut s = Stream::default();
+        s.scan(&mut src, DST, 0).unwrap();
+        assert_eq!(nonces(&s), ours(1..=40));
+        let find = |s: &Stream, n: u64| s.entries.iter().find(|e| e.1.nonce == n).map(|e| *e.0);
+        let failed = find(&s, 20).unwrap();
+        s.entries.get_mut(&failed).unwrap().failures = 3;
+        // A flood of one sender fills the table.
         let id = |n: usize| {
-            let mut id = [0; 32];
+            let mut id = [0xFF; 32];
             id[..8].copy_from_slice(&(n as u64).to_be_bytes());
             id
         };
-        let mut s = Stream {
-            read: Some((0, 1)),
-            ..Stream::default()
-        };
-        let all = (0..MAX_ENTRIES).map(|n| (id(n), Entry::new(0, 9, 0)));
-        s.entries.extend(all);
-        // None failed: it reads no more until some are done.
-        let e = s.scan(&mut src, (2, [4; 20]), 0).unwrap_err();
-        assert!(e.text.contains("100000 messages wait"), "{}", e.text);
-        for (n, failures) in [(7, 1), (8, 3), (9, 2)] {
-            s.entries.get_mut(&id(n)).unwrap().failures = failures;
+        let mut spam = Entry::new(0, &numbered(1), false);
+        (spam.sender, spam.nonce) = ([7; 20], 0);
+        for n in s.entries.len()..MAX_ENTRIES {
+            s.entries.insert(id(n), spam.clone());
         }
-        s.scan(&mut src, (2, [4; 20]), 0).unwrap();
-        assert!(s.entries.len() < MAX_ENTRIES && !s.entries.contains_key(&id(8)));
-        assert!(s.complete(&src, 0));
+        add(&ledger, &[(4_001, 41), (4_002, 42), (4_003, 43)]);
+        src.height += 100;
+        s.scan(&mut src, DST, 0).unwrap();
+        // It takes the new ones for one that failed and one of the flood.
+        assert_eq!(s.entries.len(), MAX_ENTRIES);
+        assert_eq!(find(&s, 20), None);
+        assert!(find(&s, 41).is_some() && find(&s, 43).is_some());
+        assert_eq!(
+            s.entries.values().filter(|e| e.nonce == 0).count(),
+            MAX_ENTRIES - 28
+        );
+        assert!(s.unread(&src));
+        // No room yet, then too early, then the time has come.
+        s.scan(&mut src, DST, PAUSE_MS).unwrap();
+        assert_eq!(find(&s, 20), None);
+        s.entries.retain(|_, e| e.nonce != 0);
+        s.scan(&mut src, DST, PAUSE_MS - 1).unwrap();
+        assert_eq!(find(&s, 20), None);
+        s.scan(&mut src, DST, PAUSE_MS).unwrap();
+        assert_eq!(find(&s, 20), Some(failed));
+        assert!(!s.unread(&src));
     }
 }
