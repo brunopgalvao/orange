@@ -496,7 +496,9 @@ fn summary(text: &str) -> String {
         n(&["upgradeDelay"]),
         n(&["fees"]),
         n(&["bootnodes"]),
-    )
+    ) + &v.get("ancestor").map_or(String::new(), |a| {
+        format!("\n  continues the chain whose last block is {a}")
+    })
 }
 
 /// The weights of `set` and their total, for an operator to compare with
