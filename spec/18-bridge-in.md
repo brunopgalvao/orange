@@ -284,9 +284,9 @@ Calls to the light client and the verifier are native calls, charged as spec 16 
 | `submitUpdate`, mainnet period 1888 update (512 members, carries the next committee) | 1 314 284 |
 | `submitFinalityUpdate`, mainnet, rotating into period 1889 | 332 454 |
 | `submitUpdate`, minimal preset (32 members, carries the next committee) | 161 803 |
-| `deliver` of a 12-byte message with a three-account state's proofs, to the test recipient `EthereumMessageRecipient` | 158 705 |
+| `deliver` of a 12-byte message with a three-account state's proofs, to the test recipient `EthereumMessageRecipient` | 158 702 |
 
-Recipients with a limit of their own (§6.4) added 115 gas to `deliver` on 2026-11-06, from 157 914: `consume` reads the recipient's record before the window. Later that day the record of the delivered message's hash (§6.4) added 676, from 158 029: 600 for the second 32-byte word the `delivered/` entry now writes (spec 16 §6.1), the rest the verifier's and the inbox's code around it.
+Recipients with a limit of their own (§6.4) added 115 gas to `deliver` on 2026-11-06, from 157 914: `consume` reads the recipient's record before the window. Later that day the record of the delivered message's hash (§6.4) added 676, from 158 029: 600 for the second 32-byte word the `delivered/` entry now writes (spec 16 §6.1), the rest the verifier's and the inbox's code around it. On 2026-12-25 the bridge modules rebuilt against `orange-abi` with the bulk lane (06 §5.2) took 3 off, from 158 705: with the modules as they were, the kernel that has the lane measures the old figure.
 
 A mainnet `deliver` carries proofs of about 9 account-trie nodes and 7 storage-trie nodes (the WETH proof of §10 has 9 and 7), about 10 KiB of calldata.
 
