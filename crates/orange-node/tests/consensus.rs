@@ -621,8 +621,9 @@ fn a_laggard_is_answered_once_per_view() {
     );
     let view = simplex(&sim, 0).view;
     // A timeout vote for view 1 says its sender is stuck there. Node 0 answers with the
-    // certificate that brought it into its view: here the notarization of the previous
-    // view, with the proposal, a quorum that verifies.
+    // certificate that brought it into its view: here the quorum of the previous view, with
+    // the proposal. It has finalized that proposal, so it sends the finalize votes, which
+    // the laggard may have missed too (spec 08 §5a).
     let laggard = validator_id(&keys[1]);
     let stale = vote(&keys[1], 1, [0; 32]);
     sim.nodes[0].deliver(laggard, TOPIC, stale.clone()).unwrap();
@@ -639,7 +640,10 @@ fn a_laggard_is_answered_once_per_view() {
     else {
         panic!("{sent:?}")
     };
-    assert_eq!((certificate.kind, certificate.view), (KIND_VOTE, view - 1));
+    assert_eq!(
+        (certificate.kind, certificate.view),
+        (KIND_FINALIZE, view - 1)
+    );
     assert_ne!(certificate.hash, [0; 32]);
     assert!(certificate.votes.0.len() >= quorum(4));
     assert_eq!(
@@ -730,7 +734,7 @@ fn a_skipped_view_forwards_the_tip_with_the_timeout_certificate() {
         .deliver(laggard, TOPIC, vote(&keys[3], 1, [0; 32]))
         .unwrap();
     let sent = sends(&mut sim.nodes[0], &laggard);
-    // First the tip's notarization with its proposal, then the timeout certificate.
+    // First the tip's certificate with its proposal, then the timeout certificate.
     assert_eq!(sent.len(), 2, "{sent:?}");
     let ConsensusMessage::Certificate {
         certificate: tip,

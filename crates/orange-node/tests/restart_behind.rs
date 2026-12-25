@@ -4,11 +4,17 @@
 
 mod support;
 
-use orange_abi::chain::{GenesisParams, ValidatorSet};
+use k256::ecdsa::SigningKey;
+use orange_abi::chain::consensus::{KIND_VOTE, TOPIC, signing_preimage};
+use orange_abi::chain::{
+    Certificate, ConsensusMessage, GenesisParams, Proposal, Signature, SignedVote, ValidatorSet,
+};
+use orange_abi::codec::Seq;
 use orange_abi::types::Genesis;
 use orange_abi::{Decode, Encode};
-use orange_node::{NodeConfig, Sim};
-use support::{SLOT_MS, keys, staking_genesis, v1};
+use orange_host::hash::keccak256;
+use orange_node::{Node, NodeConfig, Outbound, Sim, validator_id};
+use support::{CHAIN_ID, SLOT_MS, keys, staking_genesis, v1};
 
 const EPOCH: u64 = 8;
 
@@ -82,6 +88,18 @@ fn restarted_in_its_peers_epoch() {
     catches_up_without_a_quorum(18, 22);
 }
 
+/// The peer is one block ahead: the restarted validators get its tip with
+/// its certificate and lack no proposal, so nothing but the finalize
+/// certificate shows them that the tip is finalized (spec 08 §5a). They
+/// stayed one block behind before, at 16 when the block after an epoch's
+/// last one was the peer's last.
+#[test]
+fn restarted_one_block_behind() {
+    catches_up_without_a_quorum(14, 15);
+    catches_up_without_a_quorum(14, 17);
+    catches_up_without_a_quorum(17, 18);
+}
+
 /// The restarted validators are needed for the quorum that comes back.
 #[test]
 fn a_quorum_of_restarted_validators_goes_on() {
@@ -124,4 +142,135 @@ fn blocks_nobody_holds_are_not_asked_for_without_end() {
         })
         .unwrap();
     assert!(caught, "{:?}", sim.finalized_heights().unwrap());
+}
+
+/// The peers sync requests went to since the last look, drained with the
+/// rest of `node`'s outbound.
+fn asked(node: &mut Node) -> Vec<[u8; 32]> {
+    node.take_outbound()
+        .into_iter()
+        .filter_map(|m| match m {
+            Outbound::Request { peer, .. } => Some(peer),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A timeout vote for `view` signed with `key`.
+fn timeout_vote(key: &SigningKey, view: u64) -> Vec<u8> {
+    let digest = keccak256(&signing_preimage(KIND_VOTE, CHAIN_ID, view, &[0; 32]));
+    ConsensusMessage::Vote {
+        view,
+        hash: [0; 32],
+        signature: Signature(orange_node::sign_recoverable(key, &digest).unwrap()),
+    }
+    .to_bytes()
+}
+
+/// Validator 1 of a chain of `height` blocks without epochs, started again
+/// over its tables without those `lost` picks, and without its chain state;
+/// what the driver asks for goes to the wire as it is.
+fn restarted_over_tables(height: u64, lost: impl Fn(&[u8], &[u8]) -> bool) -> (Node, u64) {
+    let keys = keys(4);
+    let mut genesis = staking_genesis(&keys);
+    let mut params = GenesisParams::from_bytes(&genesis.params).unwrap();
+    params.staking = orange_abi::staking::StakingParams::default();
+    genesis.params = params.to_bytes();
+    let config = NodeConfig {
+        now_ms: 1_000_000,
+        ..NodeConfig::default()
+    };
+    let mut sim = Sim::new(v1(), &genesis, &keys, 0, &config, 20).unwrap();
+    let there = sim
+        .run_until(400 * SLOT_MS, |s| {
+            s.nodes[1].finalized_height().unwrap() >= height
+        })
+        .unwrap();
+    assert!(there);
+    let mut tables = sim.nodes[1].persisted();
+    let state = sim.nodes[1].simplex_state().unwrap();
+    assert!(state.tip_height >= height);
+    // As a node leaves it that walked down from its tip before it stopped.
+    tables.insert(b"simplex/linked".to_vec(), state.tip_hash.to_vec());
+    tables.retain(|k, v| !lost(k, v));
+    let config = NodeConfig {
+        now_ms: sim.now_ms,
+        persisted: tables,
+        key: Some(keys[1].clone()),
+        ..NodeConfig::default()
+    };
+    let mut node = Node::open(v1(), &genesis, config).unwrap();
+    node.set_catch_up(false);
+    node.start(Some(state.to_bytes())).unwrap();
+    asked(&mut node);
+    (node, state.view)
+}
+
+/// Whether a table entry is the proposal at `height`.
+fn is_proposal(key: &[u8], value: &[u8], height: u64) -> bool {
+    key.starts_with(b"prop/") && Proposal::from_bytes(value).unwrap().height == height
+}
+
+/// A certificate nobody signed makes a node that is behind ask, since any
+/// peer's certificates may be the only thing it hears, but any message a
+/// validator did sign takes that request's place (spec 08 §7a): a peer that
+/// sends such certificates and never answers does not hold catch-up up. The
+/// node lost its chain state and one proposal, so a tip found to link
+/// before the restart is walked down from again.
+#[test]
+fn a_verified_message_replaces_the_request_a_forged_certificate_drew() {
+    let (mut node, view) = restarted_over_tables(8, |k, v| is_proposal(k, v, 4));
+    assert_eq!(node.finalized_height().unwrap(), 3);
+    let keys = keys(4);
+    let (stranger, voter) = ([0xEE; 32], validator_id(&keys[0]));
+    let forged = ConsensusMessage::Certificate {
+        certificate: Certificate {
+            kind: KIND_VOTE,
+            view: view + 1,
+            hash: [0; 32],
+            votes: Seq((0..4)
+                .map(|validator| SignedVote {
+                    validator,
+                    signature: Signature([7; 65]),
+                })
+                .collect()),
+        },
+        proposal: None,
+    }
+    .to_bytes();
+    node.deliver(stranger, TOPIC, forged.clone()).unwrap();
+    assert_eq!(asked(&mut node), vec![stranger]);
+    node.deliver(stranger, TOPIC, forged.clone()).unwrap();
+    assert!(asked(&mut node).is_empty(), "one request at a time");
+    node.deliver(voter, TOPIC, timeout_vote(&keys[0], view))
+        .unwrap();
+    assert_eq!(asked(&mut node), vec![voter]);
+    // The request to the validator stays, whoever sends what.
+    node.deliver(stranger, TOPIC, forged).unwrap();
+    node.deliver(
+        validator_id(&keys[2]),
+        TOPIC,
+        timeout_vote(&keys[2], view + 1),
+    )
+    .unwrap();
+    assert!(asked(&mut node).is_empty());
+}
+
+/// A tip more than 16 heights above the finalized head is not walked down
+/// from (spec 08 §7a): the node asks although it holds every proposal. A
+/// closer one that links draws no request.
+#[test]
+fn a_far_tip_is_asked_about_without_reading_the_chain() {
+    let keys = keys(4);
+    for (height, asks) in [(8, false), (20, true)] {
+        // Without its certificate a block is not re-executed, so the node
+        // stops below it with every proposal in its tables.
+        let lost = |k: &[u8], _: &[u8]| k == [b"cert/".as_slice(), &2u64.to_le_bytes()].concat();
+        let (mut node, view) = restarted_over_tables(height, lost);
+        assert_eq!(node.finalized_height().unwrap(), 1);
+        let voter = validator_id(&keys[0]);
+        node.deliver(voter, TOPIC, timeout_vote(&keys[0], view))
+            .unwrap();
+        assert_eq!(asked(&mut node), vec![voter; usize::from(asks)], "{height}");
+    }
 }
