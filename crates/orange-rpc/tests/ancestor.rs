@@ -345,13 +345,13 @@ fn traces_are_of_the_numbered_block() {
     let tracer = json!({ "tracer": "callTracer" });
     for (hash, height) in w.hashes.iter().zip(1..) {
         let params = json!([at(height), tracer]);
-        let traced = ok(rpc, "debug_traceBlockByNumber", params);
-        assert_eq!(traced[0]["txHash"], *hash);
+        let block_trace = ok(rpc, "debug_traceBlockByNumber", params);
+        assert_eq!(block_trace[0]["txHash"], *hash);
         let alone = ok(rpc, "debug_traceTransaction", json!([hash, tracer]));
-        assert_eq!(traced[0]["result"], alone);
+        assert_eq!(block_trace[0]["result"], alone);
         let block = ok(rpc, "eth_getBlockByNumber", json!([at(height), false]));
         let params = json!([block["hash"], tracer]);
-        assert_eq!(ok(rpc, "debug_traceBlockByHash", params), traced);
+        assert_eq!(ok(rpc, "debug_traceBlockByHash", params), block_trace);
         let params = json!([{ "data": NUMBER }, at(height), tracer]);
         let seen = ok(rpc, "debug_traceCall", params);
         assert_eq!(seen["output"], format!("{:#066x}", BASE + height));

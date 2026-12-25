@@ -2,8 +2,8 @@
 //! ancestor, block N. The genesis block follows it in the header chain and
 //! is number N + 1; `NUMBER` and `BLOCKHASH` count from there, across the
 //! boundary; heights, on which consensus, epochs and the store run, still
-//! count from 0. The chain keeps its base over a restart, a snapshot import
-//! and a join from peers. A genesis without an ancestor makes the chain it
+//! count from 0. The chain keeps its base over a restart, a snapshot import,
+//! a join from peers and a kernel upgrade. A genesis without an ancestor makes the chain it
 //! always made.
 
 mod support;
@@ -20,7 +20,11 @@ use orange_node::statesync::ServeLimits;
 use orange_node::{Node, NodeConfig, NodeError, Sim, StoreConfig};
 use orange_scratch::Scratch;
 use orange_store::Trust;
-use support::{ETHER, SLOT_MS, Wallet, alice, genesis, include, v1};
+use orange_upgrade::Action;
+use support::{
+    ETHER, SLOT_MS, Wallet, alice, genesis, governance, governed, include, run_until,
+    stage_actions, v1, v2,
+};
 
 const PROBE_RUNTIME: &str = include_str!("fixtures/evm/Probe.runtime");
 const PROBE: [u8; 20] = [0x52; 20];
@@ -40,6 +44,13 @@ fn epochs_of_four() -> UpgradeParams {
     }
 }
 
+fn unhex(hex: &str) -> Vec<u8> {
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect()
+}
+
 fn with_params(mut genesis: Genesis, edit: impl FnOnce(&mut GenesisParams)) -> Genesis {
     let mut params = GenesisParams::from_bytes(&genesis.params).unwrap();
     edit(&mut params);
@@ -52,14 +63,10 @@ fn chain(validators: u8, ancestor: Ancestor) -> Genesis {
     let genesis = genesis(&support::keys(validators), epochs_of_four(), 10);
     with_params(genesis, |p| {
         p.ancestor = ancestor;
-        let hex = PROBE_RUNTIME.trim();
         p.allocations.0.push(Allocation {
             address: PROBE,
             nonce: 1,
-            code: (0..hex.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-                .collect(),
+            code: unhex(PROBE_RUNTIME.trim()),
             ..Allocation::default()
         });
     })
@@ -140,14 +147,8 @@ fn a_genesis_without_an_ancestor_is_the_block_it_was() {
     let mut node = started(&genesis, StoreConfig::Memory);
     assert_eq!(node.base(), 0);
     assert_eq!(node.state_get(keys::ANCESTOR), None);
-    let hash: String = hash_at(&mut node, 0)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    assert_eq!(
-        hash,
-        "82d19f521e6e959bfd46b9f5233194ceed8df9ac5a15fe3d85396d15574be016"
-    );
+    let before = "82d19f521e6e959bfd46b9f5233194ceed8df9ac5a15fe3d85396d15574be016";
+    assert_eq!(hash_at(&mut node, 0).to_vec(), unhex(before));
     let block = node.block_by_number(0).unwrap().unwrap();
     assert_eq!(block.parent_hash, [0; 32]);
 }
@@ -356,4 +357,41 @@ fn a_validator_joins_a_network_that_continues_a_chain() {
         hash_at(&mut sim.nodes[0], at)
     );
     assert_eq!(sim.nodes[3].account(&bob.address).unwrap().balance, ETHER);
+}
+
+/// An upgrade activates at a height, and the kernel after it numbers blocks
+/// as the one before did.
+#[test]
+fn an_upgraded_kernel_keeps_the_base() {
+    let genesis = with_params(chain(1, ANCESTOR), |p| p.upgrades = governed(2, 0));
+    let mut node = started(&genesis, StoreConfig::Memory);
+    let (governance, code) = (governance(), v2());
+    let mut nonce = 0;
+    for action in stage_actions(code) {
+        let receipt = include(&mut node, &governance.action(nonce, &action));
+        assert_eq!(receipt.status, 1);
+        nonce += 1;
+    }
+    let activation_height = node.block_number().unwrap() + 5;
+    assert!(activation_height < ANCESTOR.number);
+    let propose = Action::Propose {
+        code_hash: keccak256(code),
+        activation_height,
+        required_gates: 0,
+    };
+    let receipt = include(&mut node, &governance.action(nonce, &propose));
+    assert_eq!(receipt.status, 1);
+    run_until(&mut node, 10, &mut |n| {
+        n.block_number().unwrap() > activation_height
+    });
+    assert_eq!(node.kernel_version().unwrap(), 2);
+    assert_eq!(node.base(), BASE);
+    let (height, seen, parent) = recorded(&mut node, 0);
+    assert_eq!(seen, word(BASE + height));
+    assert_eq!(parent, hash_at(&mut node, height - 1));
+    // The chain of headers holds over the switch.
+    for h in activation_height - 1..height {
+        let parent = node.block_by_number(h + 1).unwrap().unwrap().parent_hash;
+        assert_eq!(parent, hash_at(&mut node, h));
+    }
 }
