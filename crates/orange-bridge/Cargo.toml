@@ -20,6 +20,9 @@ orange-ethlc = { path = "../orange-ethlc", features = ["testing"] }
 orange-fuzz = { path = "../orange-fuzz" }
 orange-recompile = { path = "../orange-recompile" }
 orange-rlp = { path = "../orange-rlp" }
+# The node's JSON-RPC, which a relayer of a live chain reads.
+orange-rpc = { path = "../orange-rpc" }
+serde_json = "1"
 
 [lints]
 workspace = true
