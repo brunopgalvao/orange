@@ -1869,6 +1869,83 @@ fn receipts_and_transactions_longer_than_one_value_are_kept() {
     }
 }
 
+/// A header holds 32 bytes per transaction, so past about two thousand it is
+/// longer than one storage value and is kept in pieces (spec 15 §7.1).
+/// Before, the host refused it and the kernel did not notice: the chain had
+/// no header at that height, by number or by hash, and the next block fell
+/// back to the lowest base fee.
+#[test]
+fn a_header_longer_than_one_value_is_kept() {
+    use orange_abi::pieces;
+    let alice = Wallet::new(1);
+    let mut chain = Chain::new(vec![funded(alice.address, 100 * ETHER)]);
+    let entries = |chain: &Chain, height: u64| -> Vec<usize> {
+        let key = [keys::BLOCK, &height.to_be_bytes()].concat();
+        let entries = chain.node.state_scan(&key);
+        entries.iter().map(|(_, value)| value.len()).collect()
+    };
+    // As many transactions as fit a leader's take of the mempool, none of
+    // which can run: each is listed all the same.
+    let junk: Vec<Vec<u8>> = (0..10_000u32).map(|i| i.to_be_bytes().to_vec()).collect();
+    let (long, _) = execute_directly(&mut chain, 1, &junk.iter().collect::<Vec<_>>());
+    let listed: Vec<[u8; 32]> = junk.iter().map(|raw| keccak256(raw)).collect();
+    assert_eq!(long.tx_hashes.0, listed);
+    let bytes = long.to_bytes();
+    let last = bytes.len() % 65_536;
+    assert_eq!(entries(&chain, 1), [65_536, 65_536, 65_536, 65_536, last]);
+    let key = [keys::BLOCK, &1u64.to_be_bytes()[..]].concat();
+    assert_eq!(
+        pieces::read(&key, |k| chain.node.state_get(k)),
+        Some(bytes.clone())
+    );
+    // The next block names it as its parent and takes its base fee from it.
+    let (next, _) = execute_directly(&mut chain, 2, &[]);
+    let hash = orange_eth::header::block_hash(&long, keccak256);
+    assert_eq!(next.parent_hash, hash);
+    assert_eq!(chain.node.block_by_hash(&hash).unwrap(), Some(long));
+    // One that fits is one value, as before.
+    assert_eq!(entries(&chain, 2), [next.to_bytes().len()]);
+    // Every piece is proven by the next header's state root, like any entry.
+    let root = next.state_root;
+    for index in 0..5 {
+        let key = pieces::piece_key(&key, index);
+        let value = chain.node.state_get(&key).unwrap();
+        let proof = chain.node.state_proof_at(2, &key).unwrap();
+        assert_eq!(
+            proof.verify(keccak256, &root, &key),
+            Ok(Some(keccak256(&value)))
+        );
+    }
+}
+
+/// A record the host would refuse stops the chain before it starts, rather
+/// than being missing from it (spec 05 §4.2): code longer than one storage
+/// value, and a validator set past the most there can be.
+#[test]
+fn a_genesis_the_state_cannot_hold_does_not_start() {
+    let open = |validators: usize, code: usize| {
+        let keys: Vec<SigningKey> = (1..=validators)
+            .map(|i| {
+                let mut key = [1; 32];
+                key[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                SigningKey::from_slice(&key).unwrap()
+            })
+            .collect();
+        let contract = Allocation {
+            address: [0x55; 20],
+            nonce: 1,
+            code: vec![0; code],
+            ..Allocation::default()
+        };
+        let genesis = genesis(&keys, vec![contract]);
+        Node::open(kernel_module(), &genesis, NodeConfig::default())
+    };
+    let mut node = open(256, 65_536).unwrap();
+    assert_eq!(node.code(&[0x55; 20]).unwrap().len(), 65_536);
+    assert!(open(1, 65_537).is_err());
+    assert!(open(257, 1).is_err());
+}
+
 /// The longest receipts one transaction can make, in one long log after
 /// another and in as many empty ones as its gas pays for, take less than a
 /// query's gas to answer (spec 20 §3.6).

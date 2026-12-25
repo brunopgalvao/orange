@@ -9,7 +9,6 @@
 
 mod support;
 
-use orange_abi::Encode;
 use orange_abi::chain::Proposal;
 use orange_bridge::abi::{self, Value};
 use orange_bridge::{group_key, light_client_v2_args, verifier_v2_args};
@@ -921,7 +920,8 @@ fn a_message_is_delivered_on_a_threshold_certificate() {
             anchor_root: root,
             ..Proposal::default()
         }
-        .to_bytes();
+        .hash_preimage(&keccak256)
+        .to_vec();
         let message =
             orange_bls::certificate::message_v2(CHAIN_A, 0, height + 2, &keccak256(&proposal));
         let signature = orange_bls::evm::encode_g1(signer.sign(&message).point());

@@ -8,7 +8,6 @@
 
 mod support;
 
-use orange_abi::Encode;
 use orange_abi::bridge::{Message, message_key};
 use orange_abi::chain::Proposal;
 use orange_bridge::abi::{self, Value};
@@ -33,8 +32,8 @@ const WINDOW: u64 = 3_600;
 const VERIFY_TX_GAS: u64 = 150_368;
 /// Of which execution.
 const VERIFY_GAS: u64 = 126_708;
-/// Gas of a light client `submit` transaction with a 103-byte proposal.
-const SUBMIT_TX_GAS: u64 = 206_756;
+/// Gas of a light client `submit` transaction with a proposal's 192-byte hash preimage.
+const SUBMIT_TX_GAS: u64 = 208_134;
 /// Gas of an inbox `prove` transaction with a 3-sibling proof and a 4-byte payload.
 const PROVE_TX_GAS: u64 = 86_316;
 /// Gas of a `prove` transaction in a state of 4 099 entries, whose proof has 14 siblings.
@@ -190,7 +189,7 @@ fn the_verifier_refuses_a_bad_group_key() {
     refused(&mut eth, &big);
 }
 
-/// An encoded proposal at `height` anchoring `anchor_height` with `root`.
+/// The hash preimage of a proposal at `height` anchoring `anchor_height` with `root`.
 fn proposal(height: u64, anchor_height: u64, root: [u8; 32]) -> Vec<u8> {
     Proposal {
         view: height + 7,
@@ -202,7 +201,8 @@ fn proposal(height: u64, anchor_height: u64, root: [u8; 32]) -> Vec<u8> {
         txs: orange_abi::codec::Seq(vec![vec![0xC0; 3]]),
         ..Proposal::default()
     }
-    .to_bytes()
+    .hash_preimage(&keccak256)
+    .to_vec()
 }
 
 fn submit_call(proposal: &[u8], signature: &[u8]) -> Vec<u8> {
@@ -258,7 +258,7 @@ fn the_light_client_stores_certified_anchors_in_order() {
     let data = submit_call(&p, &signature);
     let outcome = eth.call(RELAYER, client, &data);
     assert!(outcome.success, "{outcome:?}");
-    assert_eq!((p.len(), outcome.gas), (103, SUBMIT_TX_GAS));
+    assert_eq!((p.len(), outcome.gas), (192, SUBMIT_TX_GAS));
     assert_eq!(state_root(&mut eth, client, 18), [0x55; 32]);
     assert_eq!(
         word_u64(

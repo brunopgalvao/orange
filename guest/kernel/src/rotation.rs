@@ -7,8 +7,8 @@ use alloc::vec::Vec;
 
 use orange_abi::codec::Seq;
 use orange_abi::rotation::{
-    Handoff, MAX_EVIDENCE_QUERY, MAX_EVIDENCE_QUERY_BYTES, RotationCertificate, ThresholdEvidence,
-    keys, offence, query, rotation_message,
+    Handoff, MAX_EVIDENCE_QUERY, RotationCertificate, ThresholdEvidence, keys, offence, query,
+    rotation_message,
 };
 use orange_abi::staking::{
     DST_SIGNATURE, G1_LENGTH, G2_LENGTH, KeySetRecord, epoch_of, keys as skeys,
@@ -168,9 +168,9 @@ pub fn record_evidence(evidence: &ThresholdEvidence, height: u64) -> Option<Hash
 /// jailed already.
 pub fn put_evidence(evidence: &ThresholdEvidence, offender: &Hash) {
     let index: u64 = state::get(keys::EVIDENCE_COUNT).unwrap_or(0);
-    // A proposal it holds, and a report's evidence, can be longer than one
-    // storage value.
-    state::set_long(&id_key(keys::EVIDENCE, index), &evidence.to_bytes());
+    // One storage value holds it: the subject of evidence that shows an
+    // offence is at most 192 bytes.
+    state::set(&id_key(keys::EVIDENCE, index), evidence);
     state::set(&[keys::EVIDENCE_SEEN, &evidence.id()[..]].concat(), &index);
     state::set(keys::EVIDENCE_COUNT, &(index + 1));
     staking::slash_id(offender);
@@ -205,20 +205,9 @@ pub fn query(method: &str, params: &[u8]) -> Option<QueryResult> {
         query::THRESHOLD_EVIDENCE => {
             let count: u64 = state::get(keys::EVIDENCE_COUNT).unwrap_or(0);
             let end = count.min(first.saturating_add(MAX_EVIDENCE_QUERY as u64));
-            let mut records: Vec<ThresholdEvidence> = Vec::new();
-            let mut bytes = 0;
-            for i in first..end {
-                let Some(record) = state::get_long(&id_key(keys::EVIDENCE, i)) else {
-                    continue;
-                };
-                bytes += record.len();
-                records.push(
-                    ThresholdEvidence::from_bytes(&record).unwrap_or_else(|_| orange_guest::trap()),
-                );
-                if bytes > MAX_EVIDENCE_QUERY_BYTES {
-                    break;
-                }
-            }
+            let records: Vec<ThresholdEvidence> = (first..end)
+                .filter_map(|i| state::get(&id_key(keys::EVIDENCE, i)))
+                .collect();
             Some(found(Some(Seq(records).to_bytes())))
         }
         _ => None,

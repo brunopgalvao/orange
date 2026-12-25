@@ -813,9 +813,8 @@ fn traces_are_checked_against_the_block() {
         Proposal::from_bytes(&tables[&[b"prop/".as_slice(), &hash].concat()]).unwrap()
     };
     let put = |tables: &mut std::collections::BTreeMap<Vec<u8>, Vec<u8>>, p: &Proposal| {
-        let bytes = p.to_bytes();
-        let hash = keccak256(&bytes);
-        tables.insert([b"prop/".as_slice(), &hash].concat(), bytes);
+        let hash = orange_abi::chain::proposal_hash(&keccak256, p);
+        tables.insert([b"prop/".as_slice(), &hash].concat(), p.to_bytes());
         tables.insert(at(b"final/", p.height), hash.to_vec());
         tables.insert(at(b"cert/", p.height), vec![0]);
     };

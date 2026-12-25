@@ -5,6 +5,7 @@
 use alloc::vec::Vec;
 
 use crate::codec::{Decode, DecodeError, Decoder, Encode, Encoder, Seq};
+use crate::files::Keccak;
 use crate::types::{Address, Hash};
 
 macro_rules! record {
@@ -580,8 +581,8 @@ record! {
 }
 
 record! {
-    /// What a leader proposes in a view. The proposal hash is `keccak256` of
-    /// this encoding; it is what votes name and what parents link to.
+    /// What a leader proposes in a view. Its hash, [`proposal_hash`], is what
+    /// votes name and what parents link to.
     Proposal {
         /// View the proposal was made in.
         view: u64,
@@ -605,6 +606,42 @@ record! {
         /// most [`crate::staking::MAX_DKG`].
         dkg: Seq<Vec<u8>>,
     }
+}
+
+/// Length of a proposal's hash preimage ([`Proposal::hash_preimage`]).
+pub const PROPOSAL_PREIMAGE_LENGTH: usize = 192;
+
+impl Proposal {
+    /// What the proposal hash is the `keccak256` of (spec 08 §4): the fixed
+    /// fields before `txs`, 96 bytes as encoded, then the `keccak256` of
+    /// each encoded list, `txs`, `evidence` and `dkg`. Its length does not
+    /// depend on what the proposal carries, so a light client is given these
+    /// 192 bytes in place of the proposal (spec 17 §4).
+    #[must_use]
+    pub fn hash_preimage(&self, keccak: Keccak<'_>) -> [u8; PROPOSAL_PREIMAGE_LENGTH] {
+        let mut e = Encoder::new();
+        self.view.encode(&mut e);
+        self.height.encode(&mut e);
+        self.parent.encode(&mut e);
+        self.timestamp_ms.encode(&mut e);
+        self.anchor_height.encode(&mut e);
+        self.anchor_root.encode(&mut e);
+        e.put(&keccak(&self.txs.to_bytes()));
+        e.put(&keccak(&self.evidence.to_bytes()));
+        e.put(&keccak(&self.dkg.to_bytes()));
+        let mut out = [0; PROPOSAL_PREIMAGE_LENGTH];
+        out.copy_from_slice(&e.finish());
+        out
+    }
+}
+
+/// The hash of `proposal` (spec 08 §4): `keccak256` of
+/// [`Proposal::hash_preimage`], and not of its encoding. Everything that
+/// hashes a proposal calls this, or hashes the preimage where that is all
+/// it holds.
+#[must_use]
+pub fn proposal_hash(keccak: Keccak<'_>, proposal: &Proposal) -> Hash {
+    keccak(&proposal.hash_preimage(keccak))
 }
 
 /// A recoverable secp256k1 signature: `r || s || recovery id`.
@@ -836,6 +873,90 @@ record! {
     }
 }
 
+/// A [`SyncResponse`] whose proposals are found but not decoded: a list of
+/// empty transactions takes many times its bytes in memory once decoded, so
+/// the requester decodes a proposal only when it knows its hash (spec 08 §7a).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncParts<'a> {
+    /// The responder's finalized height.
+    pub finalized_height: u64,
+    /// The encoded proposals, lowest first.
+    pub proposals: Vec<&'a [u8]>,
+    /// Finalize certificate whose hash is the last proposal's.
+    pub certificate: Option<Certificate>,
+    /// The threshold certificate, or empty.
+    pub threshold: Vec<u8>,
+}
+
+impl<'a> SyncParts<'a> {
+    /// Reads an encoded [`SyncResponse`] whose every part is within what an
+    /// honest peer sends: proposals that validators vote for on a chain of
+    /// `max_txs` (spec 08 §5), and certificates of the longest there are.
+    /// Their number has no bound, since one certificate can finalize any.
+    ///
+    /// # Errors
+    /// `BadLength` for a part past its bound, else as [`SyncResponse`]'s
+    /// decoding.
+    pub fn read(bytes: &'a [u8], max_txs: usize) -> Result<SyncParts<'a>, DecodeError> {
+        /// An option byte and a certificate, then a length and a threshold certificate.
+        const CERTIFICATES: usize =
+            1 + consensus::MAX_CERTIFICATE_BYTES + 1 + crate::rotation::CERTIFICATE_V2_LENGTH;
+        let mut d = Decoder::new(bytes);
+        let finalized_height = d.get()?;
+        let mut proposals = Vec::new();
+        for _ in 0..d.read_len()? {
+            let from = bytes.len() - d.remaining();
+            skip_proposal(&mut d, max_txs)?;
+            let proposal = &bytes[from..bytes.len() - d.remaining()];
+            if proposal.len() > consensus::MAX_PROPOSAL_BYTES {
+                return Err(DecodeError::BadLength);
+            }
+            proposals.push(proposal);
+        }
+        if d.remaining() > CERTIFICATES {
+            return Err(DecodeError::BadLength);
+        }
+        let (certificate, threshold) = (d.get()?, d.get()?);
+        d.finish()?;
+        Ok(SyncParts {
+            finalized_height,
+            proposals,
+            certificate,
+            threshold,
+        })
+    }
+}
+
+/// Moves `d` past an encoded [`Proposal`] with no more transactions,
+/// evidence and envelopes than validators vote for.
+fn skip_proposal(d: &mut Decoder<'_>, max_txs: usize) -> Result<(), DecodeError> {
+    // View, height, parent, timestamp and anchor.
+    d.raw(8 + 8 + 32 + 8 + 8 + 32)?;
+    skip_byte_strings(d, max_txs)?;
+    for _ in 0..read_count(d, consensus::MAX_EVIDENCE)? {
+        d.get::<Evidence>()?;
+    }
+    skip_byte_strings(d, crate::staking::MAX_DKG)
+}
+
+/// Moves `d` past a list of at most `most` byte strings.
+fn skip_byte_strings(d: &mut Decoder<'_>, most: usize) -> Result<(), DecodeError> {
+    for _ in 0..read_count(d, most)? {
+        let len = d.read_len()?;
+        d.raw(len)?;
+    }
+    Ok(())
+}
+
+/// Reads the count of a list of at most `most` items.
+fn read_count(d: &mut Decoder<'_>, most: usize) -> Result<usize, DecodeError> {
+    let count = d.read_len()?;
+    if count > most {
+        return Err(DecodeError::BadLength);
+    }
+    Ok(count)
+}
+
 /// A consensus message on `consensus::TOPIC`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConsensusMessage {
@@ -1036,6 +1157,11 @@ pub mod consensus {
     /// Peer score change for the peer that delivered an equivocation.
     pub const EQUIVOCATION_PENALTY: i64 = -100;
 
+    /// Most bytes of an encoded certificate: kind, view, hash, and an index
+    /// and a signature per vote of a set of the most validators there can be.
+    pub const MAX_CERTIFICATE_BYTES: usize =
+        1 + 8 + 32 + 2 + crate::staking::MAX_REGISTERED * (4 + 65);
+
     /// The longest message a node decodes, by its first byte, the tag of its
     /// `ConsensusMessage` (spec 08 §4): the longest an honest node sends, in
     /// a set of the most validators there can be. Zero for an unknown tag.
@@ -1043,20 +1169,29 @@ pub mod consensus {
     pub const fn max_message_bytes(tag: u8) -> usize {
         /// The tag, a view, a hash and a signature.
         const VOTE: usize = 1 + 8 + 32 + 65;
-        /// A certificate: kind, view, hash, and an index and a signature per vote.
-        const CERTIFICATE: usize = 1 + 8 + 32 + 2 + crate::staking::MAX_REGISTERED * (4 + 65);
         /// Partial signatures: key set, index and a 48-byte signature each.
         #[allow(clippy::cast_possible_truncation)]
         const PARTIALS: usize = 2 + crate::staking::MAX_REGISTERED
             * crate::staking::SHARES_PER_MEMBER as usize
             * (8 + 4 + 1 + 48);
+        /// The longest DKG envelope, a confirmation: the tag and the
+        /// envelope's length, its epoch, kind and signature, and in its body
+        /// the key set, a point per share of the threshold, and a public
+        /// share per share, each list with its length.
+        #[allow(clippy::cast_possible_truncation)]
+        const CONFIRMATION: usize = {
+            let shares =
+                crate::staking::MAX_REGISTERED * crate::staking::SHARES_PER_MEMBER as usize;
+            let threshold = shares * 2 / 3 + 1;
+            let body = 3 + threshold * 96 + 2 + shares * (1 + 96);
+            1 + 3 + 8 + 1 + 3 + body + 65
+        };
         match tag {
             0 => 1 + MAX_PROPOSAL_BYTES + 65,
             1 | 2 => VOTE,
-            3 => 1 + CERTIFICATE + 1 + MAX_PROPOSAL_BYTES,
+            3 => 1 + MAX_CERTIFICATE_BYTES + 1 + MAX_PROPOSAL_BYTES,
             4 => VOTE + PARTIALS,
-            // Evidence can hold a proposal, in under a KiB of its own.
-            5 => MAX_PROPOSAL_BYTES + (1 << 10),
+            5 => CONFIRMATION,
             6 => 1 + 8 + 65,
             _ => 0,
         }
@@ -1583,11 +1718,63 @@ mod tests {
         });
     }
 
+    /// The hash covers the 96 bytes of fixed fields as encoded and each list
+    /// by its own hash (spec 08 §4), so the preimage has one length, and no
+    /// field can change without changing it.
+    #[test]
+    fn a_proposal_is_hashed_by_a_short_preimage() {
+        // Not keccak256, but it tells inputs apart by content and length.
+        let hash = |bytes: &[u8]| -> Hash {
+            let mut out = [0u8; 32];
+            out[..8].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+            for (i, b) in bytes.iter().enumerate() {
+                let at = 8 + i % 24;
+                out[at] = out[at].rotate_left(3) ^ b;
+            }
+            out
+        };
+        let proposal = Proposal {
+            view: 1,
+            height: 2,
+            parent: [3; 32],
+            timestamp_ms: 4,
+            anchor_height: 5,
+            anchor_root: [6; 32],
+            txs: Seq(vec![vec![7; 300], vec![8]]),
+            evidence: Seq(vec![Evidence::default()]),
+            dkg: Seq(vec![vec![9; 200]]),
+        };
+        let preimage = proposal.hash_preimage(&hash);
+        assert_eq!(preimage.len(), PROPOSAL_PREIMAGE_LENGTH);
+        assert_eq!(preimage[..96], proposal.to_bytes()[..96]);
+        assert_eq!(preimage[96..128], hash(&proposal.txs.to_bytes()));
+        assert_eq!(preimage[128..160], hash(&proposal.evidence.to_bytes()));
+        assert_eq!(preimage[160..], hash(&proposal.dkg.to_bytes()));
+        assert_eq!(proposal_hash(&hash, &proposal), hash(&preimage));
+        assert_ne!(proposal_hash(&hash, &proposal), hash(&proposal.to_bytes()));
+        let changes: [fn(&mut Proposal); 9] = [
+            |p| p.view += 1,
+            |p| p.height += 1,
+            |p| p.parent[0] ^= 1,
+            |p| p.timestamp_ms += 1,
+            |p| p.anchor_height += 1,
+            |p| p.anchor_root[31] ^= 1,
+            |p| p.txs.0.swap(0, 1),
+            |p| p.evidence.0.clear(),
+            |p| p.dkg.0.push(vec![]),
+        ];
+        for change in changes {
+            let mut other = proposal.clone();
+            change(&mut other);
+            assert_ne!(other.hash_preimage(&hash), preimage);
+        }
+    }
+
     /// Every kind's bound is the length of its longest honest message (spec
-    /// 08 §4), the envelope's aside, which leaves room around a proposal.
+    /// 08 §4), for an envelope a confirmation of the largest key set.
     #[test]
     fn message_bounds_fit_the_longest_honest_messages() {
-        use crate::staking::{MAX_REGISTERED, PartialShare};
+        use crate::staking::{DkgEnvelope, KeySetVote, MAX_REGISTERED, PartialShare};
         use consensus::{MAX_PROPOSAL_BYTES, max_message_bytes};
         let (view, hash, signature) = (u64::MAX, [9; 32], Signature([9; 65]));
         let mut proposal = Proposal::default();
@@ -1609,6 +1796,12 @@ mod tests {
             };
             4 * MAX_REGISTERED
         ];
+        let equal = [(1, true); MAX_REGISTERED];
+        let (shares, threshold) = crate::staking::stake_shares(&equal);
+        let vote = KeySetVote {
+            key_set: vec![0; 96 * threshold as usize],
+            public_shares: Seq(vec![vec![0; 96]; shares.iter().sum::<u32>() as usize]),
+        };
         let longest = [
             ConsensusMessage::Propose {
                 proposal: proposal.clone(),
@@ -1639,13 +1832,109 @@ mod tests {
                 signature,
                 partials: Seq(partials),
             },
+            ConsensusMessage::Dkg {
+                envelope: DkgEnvelope {
+                    epoch: view,
+                    kind: crate::staking::envelope::CONFIRM,
+                    body: vote.to_bytes(),
+                    signature,
+                }
+                .to_bytes(),
+            },
             ConsensusMessage::Fetch { view, signature },
         ];
         for m in longest {
             let bytes = m.to_bytes();
             assert_eq!(bytes.len(), max_message_bytes(bytes[0]), "{}", bytes[0]);
         }
-        assert_eq!(max_message_bytes(5), MAX_PROPOSAL_BYTES + 1_024);
+        assert_eq!(max_message_bytes(5), 164_982);
         assert_eq!(max_message_bytes(7), 0);
+    }
+
+    /// The parts of a sync response are those its decoding gives, each up to
+    /// the longest an honest peer sends and none past it (spec 08 §7a).
+    #[test]
+    fn a_sync_response_is_read_in_bounded_parts() {
+        use crate::rotation::CERTIFICATE_V2_LENGTH;
+        use crate::staking::{MAX_DKG, MAX_REGISTERED};
+        use consensus::{MAX_CERTIFICATE_BYTES, MAX_EVIDENCE, MAX_PROPOSAL_BYTES};
+        const MAX_TXS: usize = 3;
+        let full = Proposal {
+            height: 7,
+            txs: Seq(vec![vec![1; 200], vec![], vec![2]]),
+            evidence: Seq(vec![Evidence::default(); MAX_EVIDENCE]),
+            dkg: Seq(vec![vec![3; 9]; MAX_DKG]),
+            ..Proposal::default()
+        };
+        let mut longest = Proposal::default();
+        let room = MAX_PROPOSAL_BYTES - longest.to_bytes().len();
+        longest.txs.0.push(vec![0; room - 3]);
+        let vote = SignedVote {
+            validator: 0,
+            signature: Signature([9; 65]),
+        };
+        let honest = SyncResponse {
+            finalized_height: 9,
+            proposals: Seq(vec![full, longest, Proposal::default()]),
+            certificate: Some(Certificate {
+                votes: Seq(vec![vote.clone(); MAX_REGISTERED]),
+                ..Certificate::default()
+            }),
+            threshold: vec![2; CERTIFICATE_V2_LENGTH],
+        };
+        let certificate = honest.certificate.as_ref().unwrap();
+        assert_eq!(certificate.to_bytes().len(), MAX_CERTIFICATE_BYTES);
+        let bytes = honest.to_bytes();
+        let parts = SyncParts::read(&bytes, MAX_TXS).unwrap();
+        assert_eq!(parts.finalized_height, 9);
+        let decoded = parts.proposals.iter().map(|p| Proposal::from_bytes(p));
+        assert_eq!(
+            decoded.collect::<Result<Vec<_>, _>>().as_ref(),
+            Ok(&honest.proposals.0)
+        );
+        assert_eq!(parts.certificate, honest.certificate);
+        assert_eq!(parts.threshold, honest.threshold);
+        let none = SyncResponse::default().to_bytes();
+        let parts = SyncParts::read(&none, MAX_TXS).unwrap();
+        assert_eq!((parts.proposals.len(), parts.certificate), (0, None));
+        // One item or byte more than an honest peer sends, in each part.
+        let past: [fn(&mut SyncResponse); 6] = [
+            |r| r.proposals.0[0].txs.0.push(vec![]),
+            |r| r.proposals.0[0].evidence.0.push(Evidence::default()),
+            |r| r.proposals.0[0].dkg.0.push(vec![]),
+            |r| r.proposals.0[1].txs.0[0].push(0),
+            |r| {
+                let votes = &mut r.certificate.as_mut().unwrap().votes.0;
+                votes.push(votes[0].clone());
+            },
+            |r| r.threshold.push(0),
+        ];
+        for change in past {
+            let mut response = honest.clone();
+            change(&mut response);
+            assert_eq!(
+                SyncParts::read(&response.to_bytes(), MAX_TXS),
+                Err(DecodeError::BadLength)
+            );
+        }
+        // What does not decode is not read either.
+        let short = SyncResponse {
+            proposals: Seq(vec![honest.proposals.0[0].clone()]),
+            certificate: None,
+            ..honest
+        }
+        .to_bytes();
+        assert!(SyncParts::read(&short, MAX_TXS).is_ok());
+        for len in 0..short.len() {
+            assert_eq!(
+                SyncParts::read(&short[..len], MAX_TXS),
+                Err(DecodeError::Truncated)
+            );
+        }
+        let trailing = [&short[..], &[0]].concat();
+        assert_eq!(
+            SyncParts::read(&trailing, MAX_TXS),
+            Err(DecodeError::Trailing)
+        );
     }
 }
