@@ -23,6 +23,47 @@ fn rpc(alice: &Wallet) -> Rpc {
 }
 
 #[test]
+fn rejection_texts() {
+    let texts = [
+        (reason::MALFORMED, "malformed transaction"),
+        (reason::BAD_SIGNATURE, "invalid sender"),
+        (reason::WRONG_CHAIN, "invalid chain id for signer"),
+        (reason::BAD_NONCE, "invalid nonce"),
+        (
+            reason::INSUFFICIENT_FUNDS,
+            "insufficient funds for gas * price + value",
+        ),
+        (reason::GAS_TOO_LOW, "intrinsic gas too low"),
+        (reason::UNSUPPORTED, "transaction type not supported"),
+        (reason::GAS_LIMIT_TOO_HIGH, "transaction gas limit too high"),
+        (reason::INITCODE_TOO_LARGE, "max initcode size exceeded"),
+        (reason::SENDER_NOT_EOA, "sender not an eoa"),
+        (
+            reason::SYSTEM_ACTION,
+            "not a valid system action (governance, upgrade or module install)",
+        ),
+        (reason::STAKING_ACTION, "not a valid staking action"),
+        (reason::OUTBOX_MESSAGE, "not a valid outbox message"),
+        (reason::BRIDGE_CALL, "not a valid bridge call"),
+        (
+            reason::BRIDGE_UPDATE,
+            "light client update does not advance the light client",
+        ),
+        (reason::MESSAGE_DELIVERED, "message already delivered"),
+        (reason::INBOX_PAUSED, "inbox paused"),
+        (
+            reason::SENDER_NOT_APPROVED,
+            "sender not approved: this chain accepts transactions from approved accounts only",
+        ),
+        (99, "rejected"),
+    ];
+    for (code, text) in texts {
+        assert_eq!(reason_text(code), text);
+    }
+    assert!(reason_text(reason::FEE_TOO_LOW).contains("max fee per gas less than block base fee"));
+}
+
+#[test]
 fn encodings() {
     // The README's example genesis funds the account of the all-ones private key.
     assert_eq!(
@@ -80,39 +121,6 @@ fn encodings() {
             .message
             .contains("too long")
     );
-    let texts = [
-        (reason::MALFORMED, "malformed transaction"),
-        (reason::BAD_SIGNATURE, "invalid sender"),
-        (reason::WRONG_CHAIN, "invalid chain id for signer"),
-        (reason::BAD_NONCE, "invalid nonce"),
-        (
-            reason::INSUFFICIENT_FUNDS,
-            "insufficient funds for gas * price + value",
-        ),
-        (reason::GAS_TOO_LOW, "intrinsic gas too low"),
-        (reason::UNSUPPORTED, "transaction type not supported"),
-        (reason::GAS_LIMIT_TOO_HIGH, "transaction gas limit too high"),
-        (reason::INITCODE_TOO_LARGE, "max initcode size exceeded"),
-        (reason::SENDER_NOT_EOA, "sender not an eoa"),
-        (
-            reason::SYSTEM_ACTION,
-            "not a valid system action (governance, upgrade or module install)",
-        ),
-        (reason::STAKING_ACTION, "not a valid staking action"),
-        (reason::OUTBOX_MESSAGE, "not a valid outbox message"),
-        (reason::BRIDGE_CALL, "not a valid bridge call"),
-        (
-            reason::BRIDGE_UPDATE,
-            "light client update does not advance the light client",
-        ),
-        (reason::MESSAGE_DELIVERED, "message already delivered"),
-        (reason::INBOX_PAUSED, "inbox paused"),
-        (99, "rejected"),
-    ];
-    for (code, text) in texts {
-        assert_eq!(reason_text(code), text);
-    }
-    assert!(reason_text(reason::FEE_TOO_LOW).contains("max fee per gas less than block base fee"));
     let e: RpcError = orange_node::NodeError::Decode("x").into();
     assert_eq!((e.code, e.data), (-32603, None));
     let e: RpcError = orange_node::SubmitError::Rejected(reason::BAD_NONCE).into();

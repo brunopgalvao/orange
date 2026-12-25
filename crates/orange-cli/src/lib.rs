@@ -183,6 +183,7 @@ pub fn parse_genesis(text: &str) -> Result<Genesis, String> {
     ceremony::bootnodes(&v)?;
     let params = GenesisParams {
         slot_ms,
+        admission: parse_admission(&v, &allocations)?,
         max_txs: u32::try_from(max_txs)
             .ok()
             .ok_or("genesis: maxTxs too large")?,
@@ -333,6 +334,24 @@ fn parse_name(v: &Value) -> Result<Vec<u8>, String> {
             "genesis: name must be 1 to {} bytes of lower-case letters, digits and '-', starting with a letter",
             orange_abi::chain::MAX_CHAIN_NAME
         ))
+}
+
+/// The `admission` contract (spec 20 §2.6), which must be allocated with
+/// code: a chain that named an empty account would admit nobody.
+fn parse_admission(v: &Value, allocations: &[Allocation]) -> Result<[u8; 20], String> {
+    let Some(value) = v.get("admission") else {
+        return Ok([0; 20]);
+    };
+    value
+        .as_str()
+        .and_then(|a| orange_rpc::methods::parse_hex(a).ok())
+        .and_then(|a| <[u8; 20]>::try_from(a).ok())
+        .filter(|a| {
+            allocations
+                .iter()
+                .any(|x| x.address == *a && !x.code.is_empty())
+        })
+        .ok_or("genesis: admission must be the 0x address of a contract in alloc".to_owned())
 }
 
 /// `genesis` with the genesis time `seconds`, for an `orange dev` chain that

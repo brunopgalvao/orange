@@ -64,6 +64,18 @@ A set-code transaction's view has `type` `0x4`, the dynamic-fee fields, `accessL
 
 A transaction a block records that could not run keeps its hash, and a later block that runs it replaces the receipt stored under that hash (codex ADR 0022). `eth_getTransactionReceipt` answers the later block's receipt; every view of the first block (`eth_getBlockReceipts`, its logs in `eth_getLogs`, the filters and `logs` subscriptions, the log indexes of its other receipts, the fee views and the trace check of §9) shows the failed receipt that block gave it (§3.2): status 0, no gas and no logs. Before 2026-12-10 those views read the later receipt, so the transaction's logs were answered under both blocks.
 
+### 2.6 Approved accounts
+
+A chain may admit transactions from approved accounts only. `GenesisParams::admission` (the genesis JSON's `admission`) names the *admission contract*; the zero address, the default, admits every account. The parameter is encoded after the chain's name and only when it is not zero, so a genesis without it hashes as before.
+
+An account `a` is *approved* when the admission contract's storage slot `keccak256(0x00^12 ‖ a ‖ 0x00^32)` is not zero: the entry of `a` in a Solidity mapping at slot 0. The kernel reads the slot and runs no code of the contract, so the check costs one read and cannot fail. How accounts get on the list, and who decides, is the contract's own business; `contracts/ApprovedAccounts.sol` is the reference, whose owner can be an operator, a multisig or an application's own timelock.
+
+- **Where it applies.** The kernel checks the sender at admission, when it builds a block and when it executes one, against the state at that moment. A transaction whose sender is not approved is refused with reason 25, `SENDER_NOT_APPROVED`; one in a block whose sender lost its approval earlier in the block does not run.
+- **What it covers.** Only the sender. A deployment is a transaction like any other, so only approved accounts deploy. An account that is not approved can still sign what an approved one sends: a request to a contract, or a set-code authorization.
+- **What it leaves open.** Reads, `eth_call` and `eth_estimateGas` are open to all. Transactions to the governance address are not checked: governance decides who may act there (13 §9), and a governed call (13 §9.2) can repair a list that admits nobody, if the contract obeys the governance address.
+
+A validator of a chain with staking sends its staking transactions from its account, which therefore has to be approved.
+
 ## 3. The block header
 
 ### 3.1 Ethereum header and block hash

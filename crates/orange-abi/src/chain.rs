@@ -98,6 +98,11 @@ pub struct GenesisParams {
     /// when zero, so parameters without a name encode, and hash, exactly
     /// as before it existed.
     pub name: Vec<u8>,
+    /// The contract that says which accounts may send transactions (spec 20
+    /// §2.6); the zero address, the default, lets every account send.
+    /// Encoded after the name only when it is not zero, the time and the
+    /// name then encoded even when absent.
+    pub admission: Address,
 }
 
 /// The longest chain name, in bytes.
@@ -130,18 +135,23 @@ impl Encode for GenesisParams {
         self.bridge_in.encode(e);
         self.governance.encode(e);
         self.fees.encode(e);
-        if self.genesis_time != 0 || !self.name.is_empty() {
+        let admission = self.admission != [0; 20];
+        if self.genesis_time != 0 || !self.name.is_empty() || admission {
             self.genesis_time.encode(e);
         }
-        if !self.name.is_empty() {
+        if !self.name.is_empty() || admission {
             self.name.encode(e);
+        }
+        if admission {
+            self.admission.encode(e);
         }
     }
 }
 
 impl Decode for GenesisParams {
     /// Parameters that end after `fees` have no genesis time, zero, and
-    /// parameters that end after the time no name.
+    /// parameters that end after the time no name, and parameters that end
+    /// after the name no admission contract.
     fn decode(d: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         let mut p = GenesisParams {
             slot_ms: d.get()?,
@@ -154,12 +164,16 @@ impl Decode for GenesisParams {
             fees: d.get()?,
             genesis_time: 0,
             name: Vec::new(),
+            admission: [0; 20],
         };
         if d.remaining() != 0 {
             p.genesis_time = d.get()?;
         }
         if d.remaining() != 0 {
             p.name = d.get()?;
+        }
+        if d.remaining() != 0 {
+            p.admission = d.get()?;
         }
         Ok(p)
     }
@@ -471,6 +485,9 @@ pub mod reason {
     pub const INBOX_PAUSED: u32 = 23;
     /// The maximum priority fee per gas is above the maximum fee per gas.
     pub const TIP_ABOVE_FEE_CAP: u32 = 24;
+    /// The chain admits only approved accounts, and the sender is not one
+    /// (spec 20 §2.6).
+    pub const SENDER_NOT_APPROVED: u32 = 25;
 }
 
 /// Storage key prefixes of the reference kernel.
@@ -1162,6 +1179,7 @@ mod tests {
             fees: crate::fees::FeeParams::production(),
             genesis_time: 1_792_800_000,
             name: b"tangerine".to_vec(),
+            admission: [6; 20],
         });
         // Without a time the parameters encode as before the field existed,
         // and such an encoding reads as no time.

@@ -1356,3 +1356,33 @@ fn a_node_fetches_its_state_from_a_peer_that_serves_snapshots() {
         "3 handoffs verified, reaching key set 7"
     );
 }
+
+#[test]
+fn genesis_admission() {
+    let admission = |json: &str| {
+        parse_genesis(json).map(|g| GenesisParams::from_bytes(&g.params).unwrap().admission)
+    };
+    let list = "0xadadadadadadadadadadadadadadadadadadadad";
+    let with = |code: &str, named: &str| {
+        format!(
+            r#"{{"chainId": 1, "alloc": {{"{list}": {{"code": "{code}"}}}}, "admission": {named}}}"#
+        )
+    };
+    assert_eq!(admission(r#"{"chainId": 1}"#), Ok([0; 20]));
+    assert_eq!(
+        admission(&with("0x00", &format!("\"{list}\""))),
+        Ok([0xAD; 20])
+    );
+    // Not an address, an address nothing is at, and an account without code.
+    for bad in [
+        with("0x00", "5"),
+        with("0x00", r#""0x12""#),
+        with("0x00", r#""0x1111111111111111111111111111111111111111""#),
+        with("0x", &format!("\"{list}\"")),
+    ] {
+        assert_eq!(
+            admission(&bad),
+            Err("genesis: admission must be the 0x address of a contract in alloc".to_owned())
+        );
+    }
+}

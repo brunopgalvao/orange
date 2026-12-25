@@ -145,6 +145,9 @@ pub fn reason_text(code: u32) -> &'static str {
         reason::BRIDGE_UPDATE => "light client update does not advance the light client",
         reason::MESSAGE_DELIVERED => "message already delivered",
         reason::INBOX_PAUSED => "inbox paused",
+        reason::SENDER_NOT_APPROVED => {
+            "sender not approved: this chain accepts transactions from approved accounts only"
+        }
         _ => "rejected",
     }
 }

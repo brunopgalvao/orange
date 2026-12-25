@@ -62,9 +62,28 @@ fn admissible(s: &Signed, account: &Account) -> Result<(), u32> {
     }
 }
 
+/// Whether the chain lets the sender of `s` send it (spec 20 §2.6): the
+/// admission contract, if genesis named one, holds a non-zero word for the
+/// sender in the mapping at its slot 0. Transactions to the governance
+/// address are left to governance, which has its own rules for who may act
+/// and is how a chain repairs a list that locked everyone out.
+fn approved(s: &Signed) -> Result<(), u32> {
+    let contract = state::params().admission;
+    if contract == [0; 20] || s.tx.to == Some(orange_upgrade::UPGRADE_ADDRESS) {
+        return Ok(());
+    }
+    let mut entry = [0u8; 64];
+    entry[12..32].copy_from_slice(&s.from);
+    if evm::storage(&contract, &state::keccak256(&entry)) == [0; 32] {
+        return Err(reason::SENDER_NOT_APPROVED);
+    }
+    Ok(())
+}
+
 fn check(raw: &[u8], base_fee: u64) -> Result<Signed, u32> {
     let s = decode_signed(raw, state::chain_id())?;
     well_formed(&s, base_fee)?;
+    approved(&s)?;
     crate::governance::admit(&s)?;
     crate::staking::admit(&s)?;
     crate::outbox::admit(&s)?;
@@ -228,7 +247,10 @@ fn run_tx(
     trace: Option<Tracing>,
 ) -> Option<(Receipt, Option<TxTrace>)> {
     let s = decode_signed(raw, chain_id).ok()?;
-    if well_formed(&s, block.base_fee).is_err() || cumulative + s.tx.gas_limit > BLOCK_GAS_LIMIT {
+    if well_formed(&s, block.base_fee).is_err()
+        || approved(&s).is_err()
+        || cumulative + s.tx.gas_limit > BLOCK_GAS_LIMIT
+    {
         return None;
     }
     let message = Message {
