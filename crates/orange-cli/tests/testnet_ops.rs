@@ -432,6 +432,49 @@ fn no_start_skips_the_configuration_check() {
     }
 }
 
+/// A joining host whose trusted nodes give no key, as when they are not up
+/// yet, starts no node: it says what failed, by a status systemd starts it
+/// again after, whatever the status of the command that asked them. The node
+/// here says its arguments and ends, so `run` has ended when it is judged.
+#[test]
+fn a_join_without_a_key_to_trust_starts_no_node() {
+    let hosts = Hosts::new(
+        "no-trust",
+        "late rpc local 127.0.0.1:1 127.0.0.1:2 join=sync trust=127.0.0.1:3\n",
+    );
+    let host = hosts.host("late");
+    let env_file = host.join("etc/orange/node.env");
+    let env = std::fs::read_to_string(&env_file).unwrap();
+    let env = format!("{env}\nORANGE_EXTRA_ARGS='--extra 1'\n");
+    std::fs::write(&env_file, env).unwrap();
+    let binary = |snapshot: &str| {
+        let script = format!(
+            "#!/bin/sh\ncase \"$1\" in\nnode) echo \"node up: $*\" ;;\n\
+             genesis) echo {HASH} ;;\nsnapshot) {snapshot} ;;\nesac\n"
+        );
+        std::fs::write(host.join("opt/orange/bin/orange"), script).unwrap();
+    };
+    binary(&format!("echo no answer >&2; exit {CONFIG_ERROR}"));
+    let reason = "no key to trust from ORANGE_TRUST_FROM=127.0.0.1:3";
+    let (status, text) = hosts.run("late");
+    assert_eq!(status, Some(1), "{text}");
+    assert!(
+        text.contains("no answer") && text.contains(reason),
+        "{text}"
+    );
+    assert!(!text.contains("node up"), "{text}");
+    let (ok, text) = hosts.on("late", &["args"]);
+    assert!(!ok && text.contains(reason), "{text}");
+    // Started again once they answer.
+    binary("echo 1:0xaa");
+    let (status, text) = hosts.run("late");
+    assert_eq!(status, Some(0), "{text}");
+    assert!(
+        text.contains("--sync-from-peers --trust-key 1:0xaa --extra 1\n"),
+        "{text}"
+    );
+}
+
 /// A restart checks the configuration before it stops the node: one it
 /// refuses leaves the running node alone, rather than stopped for good.
 #[test]
