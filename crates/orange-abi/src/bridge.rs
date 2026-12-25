@@ -63,8 +63,8 @@ pub fn message_key(nonce: u64) -> Vec<u8> {
     .concat()
 }
 
-/// Byte offsets of the anchor in an encoded proposal (spec 08 §4): the
-/// fields before it are fixed-size, so a contract reads it in place.
+/// Byte offsets of the anchor in a proposal's hash preimage (spec 08 §4),
+/// the same as in the encoded proposal: a contract reads it in place.
 pub mod anchor {
     /// Offset of the proposal's height, little-endian `u64`.
     pub const HEIGHT: usize = 8;
@@ -72,8 +72,8 @@ pub mod anchor {
     pub const ANCHOR_HEIGHT: usize = 56;
     /// Offset of the anchor's 32-byte state root.
     pub const ANCHOR_ROOT: usize = 64;
-    /// The shortest encoded proposal.
-    pub const MIN_LENGTH: usize = 96;
+    /// The length of the preimage, whatever the proposal carries.
+    pub const LENGTH: usize = crate::chain::PROPOSAL_PREIMAGE_LENGTH;
 }
 
 /// Query methods of the bridge.
@@ -275,13 +275,16 @@ impl Message {
     }
 }
 
-/// `query::FINALITY_PROOF`'s result: a threshold certificate and the
-/// proposal it certifies, as a relayer submits them to the light client.
+/// `query::FINALITY_PROOF`'s result: a threshold certificate and the hash
+/// preimage of the proposal it certifies, as a relayer submits them to the
+/// light client.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FinalityProof {
     /// The 89-byte certificate (spec 12 §7).
     pub certificate: Vec<u8>,
-    /// The encoded proposal whose hash the certificate names (spec 08 §4).
+    /// The 192 bytes whose `keccak256` is the proposal hash the certificate
+    /// names ([`Proposal::hash_preimage`](crate::chain::Proposal::hash_preimage),
+    /// spec 08 §4): the light client's `proposal`.
     pub proposal: Vec<u8>,
 }
 
@@ -326,9 +329,9 @@ mod tests {
                 anchor::HEIGHT,
                 anchor::ANCHOR_HEIGHT,
                 anchor::ANCHOR_ROOT,
-                anchor::MIN_LENGTH
+                anchor::LENGTH
             ),
-            (8, 56, 64, 96)
+            (8, 56, 64, 192)
         );
     }
 

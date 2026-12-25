@@ -67,6 +67,7 @@ cast logs --address $COUNTER --from-block 0 --rpc-url $RPC
 The genesis file sets the chain id, slot time, accounts, validators and optional features. See [`examples/genesis.json`](examples/genesis.json).
 
 - **Accounts.** An `alloc` entry is a balance in wei, or a geth-style account with `balance`, `nonce`, `code` and `storage`, which predeploys a contract.
+- **Validators.** A `validators` entry is an id, which weighs 1, or `{"id": "0x<id>", "weight": "<gwei>"}`. The weight is the validator's stake in gwei: votes count by it, and with staking on it is bonded at genesis on top of the `alloc` balances (spec 15 §2).
 - **Kernel modules.** A `modules` array installs modules at genesis (spec 16 §4.1). Each module's address becomes a native contract that Solidity calls like any other.
 - **Fees.** Without a `fees` object, the base fee stays zero. With one, for example `{"denominator": 125, "elasticity": 2, "minBaseFee": "1000000000"}`, the chain runs the fee market of spec 23. The base fee is burned, or paid to a `treasury` address.
 - **Governance.** A `governance` address acts alone under the key track, the right setting for development. `"governanceMode": "stake"`, or `orange gov set-mode stake` later, hands decisions to the validators for good. `orange gov` prints the calldata of every governance call.

@@ -73,6 +73,13 @@ fn template() -> Value {
     })
 }
 
+/// The validator ids of `keys`.
+fn ids_of(keys: &[k256::ecdsa::SigningKey]) -> Vec<String> {
+    keys.iter()
+        .map(|k| data(&orange_node::validator_id(k)))
+        .collect()
+}
+
 /// Three operators' keys and cards, the first two with bootnode addresses.
 fn operators(dir: &Scratch) -> Vec<(String, String)> {
     (0..3)
@@ -161,10 +168,7 @@ fn operators_assemble_and_verify_a_genesis() {
         .iter()
         .map(|(k, _)| parse_key(std::fs::read_to_string(k).unwrap().trim()).unwrap())
         .collect();
-    let mut ids: Vec<String> = keys
-        .iter()
-        .map(|k| data(&orange_node::validator_id(k)))
-        .collect();
+    let mut ids = ids_of(&keys);
     ids.sort();
     assert_eq!(v["validators"], json!(ids));
     for key in &keys {
@@ -279,6 +283,72 @@ fn operators_assemble_and_verify_a_genesis() {
     assert_eq!(v["timestamp"], json!(1_900_000_000u64));
     assert_eq!(v["bootnodes"], json!(["10.0.0.1:30333"]));
     assert_eq!(v["alloc"][data(&client::address(&keys[0]))], json!("0x10"));
+    // `--operator-weight` gives every validator that stake, which `verify`
+    // shows; the template's own files list plain ids.
+    let weighted = path(&dir, "weighted.json");
+    let said = genesis(&[
+        "assemble",
+        "--template",
+        &template_path,
+        "--kernel",
+        &kernel,
+        "--out",
+        &weighted,
+        "--operator",
+        &ops[0].1,
+        "--operator",
+        &ops[1].1,
+        "--operator-weight",
+        "50000000000000000",
+    ])
+    .unwrap();
+    let weighted_hash = said.rsplit(' ').next().unwrap();
+    let mut v = read_json(&weighted);
+    let mut pair = ids_of(&keys[..2]);
+    pair.sort();
+    assert_eq!(
+        v["validators"],
+        json!([
+            {"id": pair[0], "weight": "50000000000000000"},
+            {"id": pair[1], "weight": "50000000000000000"},
+        ])
+    );
+    let verified = |path: &str, hash: &str| {
+        genesis(&[
+            "verify",
+            "--genesis",
+            path,
+            "--kernel",
+            &kernel,
+            "--hash",
+            hash,
+            "--operator",
+            &ops[0].1,
+            "--operator",
+            &ops[1].1,
+        ])
+        .unwrap()
+    };
+    let said = verified(&weighted, weighted_hash);
+    assert!(
+        said.ends_with(
+            "\n  weights, stake in gwei: 100000000000000000 in all, 50000000000000000 each"
+        ),
+        "{said}"
+    );
+    // Unequal weights are listed one by one.
+    v["validators"][1] = json!({"id": pair[1], "weight": 7});
+    write_json(&weighted, &v);
+    let hash = genesis(&["hash", "--genesis", &weighted, "--kernel", &kernel]).unwrap();
+    assert_ne!(hash, weighted_hash);
+    let said = verified(&weighted, &hash);
+    assert!(
+        said.ends_with(&format!(
+            "\n  weights, stake in gwei: 50000000000000007 in all\n    {} 50000000000000000\n    {} 7",
+            pair[0], pair[1]
+        )),
+        "{said}"
+    );
     // A key file prints its public half.
     run(&args(&["key", "--key-file", &ops[0].0])).unwrap();
 }
@@ -496,6 +566,26 @@ fn every_ceremony_mistake_is_named() {
         ]),
         "--operator-funding lots: expected an amount in wei, decimal or 0x hex"
     );
+    for weight in ["0", "1.5", "18446744073709551616"] {
+        assert_eq!(
+            with(&[
+                "--out",
+                &out,
+                "--operator",
+                &card,
+                "--operator-weight",
+                weight
+            ]),
+            format!(
+                "--operator-weight {weight}: expected a stake in whole gwei, decimal or 0x hex, from 1 to 18446744073709551615"
+            )
+        );
+    }
+    // Without its amount the flag would leave every validator at 1 gwei.
+    assert_eq!(
+        with(&["--out", &out, "--operator", &card, "--operator-weight"]),
+        "--operator-weight names no stake: give it in whole gwei"
+    );
     assert_eq!(
         with(&["--out", &out, "--operator", &card, "--bootnode", "x"]),
         "--bootnode x: expected an ip:port peers can dial or a host:port"
@@ -577,12 +667,12 @@ fn every_ceremony_mistake_is_named() {
     assert_eq!(v["alloc"].as_object().unwrap().len(), 2);
     // The library refuses what no file reaches it with.
     assert_eq!(
-        ceremony::assemble(&json!([]), &[], "1", &[]),
+        ceremony::assemble(&json!([]), &[], "1", None, &[]),
         Err("template: not a JSON object".to_owned())
     );
     // A template without an allocation gets one.
     assert_eq!(
-        ceremony::assemble(&json!({"chainId": 1}), &[], "1", &[]).unwrap()["alloc"],
+        ceremony::assemble(&json!({"chainId": 1}), &[], "1", None, &[]).unwrap()["alloc"],
         json!({})
     );
     assert!(

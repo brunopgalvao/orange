@@ -2,16 +2,19 @@
 //! time with the same state, history and proofs it had; a crash inside a
 //! block's write leaves the block before and the driver finalizes it again;
 //! a restart between a block's write and the driver's takes the block from
-//! the log; a kernel switch survives a restart; and a validator of a
-//! simulated network restarts from its store while the others keep
-//! finalizing.
+//! the log, and so do validators of a network that all die there at once,
+//! or one whose vote the others need; a kernel switch survives a restart;
+//! and a validator of a simulated network restarts from its store while the
+//! others keep finalizing.
 
 mod support;
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use orange_abi::chain::{Account, BlockHeader, UpgradeParams};
+use orange_abi::Decode;
+use orange_abi::chain::{Account, BlockHeader, Proposal, UpgradeParams, proposal_hash};
+use orange_abi::types::Genesis;
 use orange_host::Storage;
 use orange_host::hash::keccak256;
 use orange_node::node::QUERY_GAS;
@@ -255,6 +258,162 @@ fn a_restart_between_the_block_and_the_driver_takes_the_block_from_the_log() {
             .iter()
             .all(|(name, _)| name != b"equivocations")
     );
+}
+
+/// What the driver keeps of itself: its tables and its state.
+type Records = (BTreeMap<Vec<u8>, Vec<u8>>, Option<Vec<u8>>);
+
+/// Four validators over disk stores in `dir` and an observer in memory.
+fn network(dir: &Path) -> (Sim, Genesis) {
+    let validators = keys(4);
+    let genesis = genesis(&validators, UpgradeParams::default(), 10);
+    let template = NodeConfig {
+        now_ms: 10_000,
+        state_history: 64,
+        ..NodeConfig::default()
+    };
+    let stores: Vec<StoreConfig> = (0..4)
+        .map(|i| StoreConfig::Disk(dir.join(i.to_string())))
+        .collect();
+    let sim = Sim::with_stores(v1(), &genesis, &validators, 1, &template, 20, &stores).unwrap();
+    (sim, genesis)
+}
+
+/// Runs `sim` until the four validators have finalized and executed the
+/// block that carries `raw`, all at one height; that height, and each
+/// validator's records as they were before it finalized the block.
+fn finalize_carrying(sim: &mut Sim, raw: &[u8]) -> (u64, Vec<Records>) {
+    let hash = sim.submit(0, raw).unwrap();
+    let mut before: Vec<Records> = vec![Records::default(); 4];
+    let done = sim
+        .run_until(20 * SLOT_MS, |s| {
+            let mut all = true;
+            for (node, records) in s.nodes.iter_mut().zip(&mut before) {
+                if node.receipt(&hash).unwrap().is_none() {
+                    *records = (node.persisted(), node.persisted_driver_state.clone());
+                    all = false;
+                }
+            }
+            all
+        })
+        .unwrap();
+    assert!(done, "{:?}", sim.finalized_heights().unwrap());
+    let height = sim.nodes[0].receipt(&hash).unwrap().unwrap().height;
+    for (node, records) in sim.nodes.iter_mut().zip(&before) {
+        assert_eq!(node.finalized_height().unwrap(), height);
+        assert!(!records.0.contains_key(&at_height(b"final/", height)));
+    }
+    (height, before)
+}
+
+fn at_height(prefix: &[u8], height: u64) -> Vec<u8> {
+    [prefix, &height.to_le_bytes()].concat()
+}
+
+/// The hash `node` finalized at `height`, checked against the proposal it
+/// keeps under it.
+fn finalized_at(node: &Node, height: u64) -> ([u8; 32], Proposal) {
+    let tables = node.persisted();
+    let hash: [u8; 32] = tables[&at_height(b"final/", height)]
+        .as_slice()
+        .try_into()
+        .unwrap();
+    let proposal = Proposal::from_bytes(&tables[&[b"prop/".as_slice(), &hash].concat()]).unwrap();
+    assert_eq!(proposal_hash(&keccak256, &proposal), hash);
+    (hash, proposal)
+}
+
+/// Four validators die together after their chain stores took a block with a
+/// transaction and before their driver stores took anything of it, or, with
+/// the state file already replaced, before the tables did. They come back,
+/// go on finalizing on the hash they signed, and an observer that never
+/// stopped follows them (spec 08 §4, spec 22 §5): the driver takes the first
+/// from the block log and the host puts the second back, and either hash,
+/// made otherwise than the votes', would leave the chain at that block.
+#[test]
+fn four_validators_that_die_between_the_block_and_the_driver_go_on() {
+    for state_written in [false, true] {
+        let dir = scratch("four-between");
+        let (mut sim, genesis) = network(&dir);
+        let bob = Wallet::new(0x46);
+        let pay = |nonce: u64| alice().tx(nonce, bob.address, ETHER, 21_000, &[]);
+        finalize_carrying(&mut sim, &pay(0));
+        let (height, before) = finalize_carrying(&mut sim, &pay(1));
+        let (signed, block) = finalized_at(&sim.nodes[4], height);
+        assert_eq!(block.txs.0, [pay(1)]);
+        for i in 0..4 {
+            sim.crash(i);
+        }
+        // Nothing they sent is still on its way.
+        sim.advance(SLOT_MS).unwrap();
+        for (i, (tables, state)) in before.into_iter().enumerate() {
+            let written = sim.nodes[i].persisted_driver_state.clone();
+            let state = if state_written { written } else { state };
+            sim.revive_with_records(i, v1(), &genesis, tables, state)
+                .unwrap();
+            assert_eq!(sim.nodes[i].block_number().unwrap(), height);
+            assert!(sim.nodes[i].executed.is_empty());
+        }
+        let (next, _) = finalize_carrying(&mut sim, &pay(2));
+        assert!(next > height, "{state_written}");
+        let on = sim
+            .run_until(30 * SLOT_MS, |s| {
+                (0..5).all(|i| s.nodes[i].finalized_height().unwrap() >= next + 3)
+            })
+            .unwrap();
+        assert!(on, "{:?}", sim.finalized_heights().unwrap());
+        for node in &mut sim.nodes {
+            assert_eq!(finalized_at(node, height).0, signed);
+            assert_eq!(finalized_at(node, height + 1).1.parent, signed);
+            assert_eq!(node.account(&bob.address).unwrap().balance, 3 * ETHER);
+            assert!(node.metrics.iter().all(|(n, _)| n != b"equivocations"));
+        }
+    }
+}
+
+/// A validator that dies there alone takes the block from its log and votes
+/// again: with one of the other three gone, nothing is finalized without it.
+#[test]
+fn a_validator_restarted_from_its_log_votes_again() {
+    for state_written in [false, true] {
+        let dir = scratch("one-between");
+        let (mut sim, genesis) = network(&dir);
+        let bob = Wallet::new(0x47);
+        let pay = |nonce: u64| alice().tx(nonce, bob.address, ETHER, 21_000, &[]);
+        let (height, mut before) = finalize_carrying(&mut sim, &pay(0));
+        sim.crash(3);
+        let target = height + 2;
+        let ahead = sim
+            .run_until(20 * SLOT_MS, |s| {
+                s.nodes[0].finalized_height().unwrap() >= target
+            })
+            .unwrap();
+        assert!(ahead);
+        let (tables, state) = before.remove(3);
+        let written = sim.nodes[3].persisted_driver_state.clone();
+        let state = if state_written { written } else { state };
+        sim.revive_with_records(3, v1(), &genesis, tables, state)
+            .unwrap();
+        assert_eq!(sim.nodes[3].block_number().unwrap(), height);
+        sim.crash(0);
+        let hash = sim.submit(1, &pay(1)).unwrap();
+        let included = sim
+            .run_until(60 * SLOT_MS, |s| {
+                (1..4).all(|i| s.nodes[i].receipt(&hash).unwrap().is_some())
+            })
+            .unwrap();
+        assert!(included, "{:?}", sim.finalized_heights().unwrap());
+        assert_eq!(
+            finalized_at(&sim.nodes[3], height),
+            finalized_at(&sim.nodes[4], height)
+        );
+        assert!(
+            sim.nodes[1]
+                .metrics
+                .iter()
+                .all(|(n, _)| n != b"equivocations")
+        );
+    }
 }
 
 #[test]

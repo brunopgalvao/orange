@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use orange_abi::chain::consensus::{KIND_FINALIZE, signing_preimage};
-use orange_abi::chain::{Certificate, Proposal, SnapshotRecord, ValidatorSet, keys};
+use orange_abi::chain::{Certificate, Proposal, SnapshotRecord, ValidatorSet, keys, proposal_hash};
 use orange_abi::codec::{Decoder, Encoder, Seq};
 use orange_abi::rotation::threshold_certificate;
 use orange_abi::{Decode, DecodeError, Encode};
@@ -180,7 +180,7 @@ impl SnapshotHeader {
         {
             return Err(SnapshotError::Verify(PAST_HORIZON));
         }
-        let hash = keccak256(&self.anchor_proposal);
+        let hash = proposal_hash(&keccak256, &proposal);
         self.verify_certificate(&proposal, &hash, chain_id, trust)?;
         let record = SnapshotRecord {
             height: self.height,
@@ -217,7 +217,7 @@ impl SnapshotHeader {
             .ok()
             .filter(|p| p.height == self.height)
             .ok_or(SnapshotError::Verify("the head proposal is not block's"))?;
-        let mut parent = (head.height, keccak256(&self.head_proposal));
+        let mut parent = (head.height, proposal_hash(&keccak256, &head));
         for link in &self.links.0 {
             let p = Proposal::from_bytes(link)
                 .ok()
@@ -227,7 +227,7 @@ impl SnapshotHeader {
                     "the links do not join the head to the anchoring proposal",
                 ));
             }
-            parent = (p.height, keccak256(link));
+            parent = (p.height, proposal_hash(&keccak256, &p));
         }
         if (anchoring.height, anchoring.parent) != (parent.0 + 1, parent.1) {
             return Err(SnapshotError::Verify(
@@ -587,9 +587,9 @@ fn votes_certify(
 /// names, or none for a vote certificate. An export links the head to the
 /// lowest proposal whose certificate needs the same trust as the latest's.
 /// Whether `certificate`, a threshold or a vote certificate, certifies
-/// `proposal` itself, whose encoding is `bytes`, rather than a descendant.
-fn certifies(certificate: &[u8], proposal: &Proposal, bytes: &[u8]) -> bool {
-    let hash = keccak256(bytes);
+/// `proposal` itself rather than a descendant.
+fn certifies(certificate: &[u8], proposal: &Proposal) -> bool {
+    let hash = proposal_hash(&keccak256, proposal);
     match threshold_certificate(certificate) {
         Some(t) => t.height == proposal.height && t.block_hash == hash,
         None => Certificate::from_bytes(certificate).is_ok_and(|c| c.hash == hash),
@@ -1030,7 +1030,7 @@ impl Snapshot {
             // A certificate that finalized several blocks at once is kept
             // under each of their heights, but certifies the last alone;
             // a verifier holds it to the proposal it names (spec 22 §7.2).
-            let Some(certificate) = certificate.filter(|c| certifies(c, &proposal, bytes)) else {
+            let Some(certificate) = certificate.filter(|c| certifies(c, &proposal)) else {
                 continue;
             };
             candidates.push((height, bytes, certificate, trie, proposal));
@@ -1339,8 +1339,9 @@ mod tests {
             ikm[..8].copy_from_slice(&i.to_be_bytes());
             SecretKey::generate(&ikm, b"").unwrap()
         };
-        let anchoring = proposal(30, 25, [1; 32]).to_bytes();
-        let hash = keccak256(&anchoring);
+        let anchoring = proposal(30, 25, [1; 32]);
+        let hash = proposal_hash(&keccak256, &anchoring);
+        let anchoring = anchoring.to_bytes();
         // A header certified by key set `id`, signed with `signer`'s key.
         let header = |epoch: u64, id: u64, signer: u64| SnapshotHeader {
             chain_id: CHAIN,
@@ -1458,16 +1459,15 @@ mod tests {
         let mut out = vec![2];
         out.extend(2u64.to_be_bytes());
         out.extend(p.height.to_be_bytes());
-        out.extend(keccak256(&p.to_bytes()));
+        out.extend(proposal_hash(&keccak256, p));
         out.extend([2; 48]);
         out
     }
 
     fn finalize(tables: &mut Tables, p: &Proposal, certified: bool) {
-        let bytes = p.to_bytes();
-        let hash = keccak256(&bytes);
+        let hash = proposal_hash(&keccak256, p);
         tables.insert(height_key(b"final/", p.height), hash.to_vec());
-        tables.insert([b"prop/".as_slice(), &hash].concat(), bytes);
+        tables.insert([b"prop/".as_slice(), &hash].concat(), p.to_bytes());
         if certified {
             tables.insert(height_key(b"cert/", p.height), certificate(hash).to_bytes());
         }
@@ -1625,7 +1625,7 @@ mod tests {
         assert!(why(export(&s, &tables, None, "e")).contains("do not hold block 1"));
         let head = proposal(1, 0, [0; 32]);
         finalize(&mut tables, &head, true);
-        let hash = keccak256(&head.to_bytes());
+        let hash = proposal_hash(&keccak256, &head);
         tables.remove(&[b"prop/".as_slice(), &hash].concat());
         assert!(why(export(&s, &tables, None, "f")).contains("the proposal of block 1"));
         finalize(&mut tables, &head, false);
@@ -1763,12 +1763,12 @@ mod tests {
         let head = proposal(4, 0, [0; 32]);
         finalize(&mut tables, &head, true);
         let mut anchoring = proposal(6, 5, committed.root());
-        anchoring.parent = keccak256(&head.to_bytes());
+        anchoring.parent = proposal_hash(&keccak256, &head);
         // Heights 5 has no proposal of its own here; one links them.
         let mut five = proposal(5, 0, [0; 32]);
-        five.parent = keccak256(&head.to_bytes());
+        five.parent = proposal_hash(&keccak256, &head);
         finalize(&mut tables, &five, false);
-        anchoring.parent = keccak256(&five.to_bytes());
+        anchoring.parent = proposal_hash(&keccak256, &five);
         finalize(&mut tables, &anchoring, true);
         let dir = scratch("runs-out");
         std::fs::create_dir_all(&dir).unwrap();
