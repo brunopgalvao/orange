@@ -153,7 +153,7 @@ The cut happens whatever became of the lane since: changing or removing it leave
 
 The query `bulk_lane` takes nothing and returns the `BulkLane` in force after the last block, with status 1 when there is none.
 
-Limits of this version: a leader's take from its pool does not count the lane, so an honest leader can propose more lane transactions than fit, which are then recorded as failed at no charge to their senders and must be sent again. Governance SHOULD NOT set a lane before the nodes of the chain take their pool's transactions by it.
+**Leaders and the lane.** The reference host's pool counts the lane when it answers a leader's take (14 §3), so an honest leader on an executed parent proposes no more than fits, and it keeps what a block's lane had no room for, for a later block (14 §5). The lane it goes by is the one its last executed block left. A leader that builds on blocks it has not executed does not see a `setBulkLane` in them: until it has executed that block, it may propose more than the new lane has room for, which wastes that space of the block and nothing else, or less than it could. A host that does not know the lane proposes too much whenever more uploads wait than fit, and one that drops from its pool whatever a block carried loses the excess, which its senders must then send again. Governance SHOULD NOT set a lane before the nodes of the chain take their pool's transactions by it.
 
 ## 6. Faults and resource limits
 

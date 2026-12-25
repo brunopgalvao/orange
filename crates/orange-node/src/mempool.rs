@@ -1,7 +1,8 @@
 //! The mempool (spec 14): per-sender queues ordered by nonce, the pending
 //! (executable) and queued (gapped) split, replacement by price bump, limits
-//! with eviction by the current tip, the block-ordered take, and geth's
-//! rules for delegated accounts and EIP-7702 authorities.
+//! with eviction by the current tip, the block-ordered take, the bulk lane's
+//! share of both, and geth's rules for delegated accounts and EIP-7702
+//! authorities.
 //!
 //! The pool is policy, not validity: the node admits a transaction only once
 //! the kernel's `kernel_stf_validate_tx` accepts it against the sender's
@@ -15,6 +16,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fmt;
 
 use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
+use orange_abi::bulk::{BulkLane, LaneUse};
 use orange_abi::chain::{Account, reason};
 use orange_abi::types::{Ahead, ValidateResult};
 use orange_host::hash::keccak256;
@@ -46,6 +48,10 @@ pub const MAX_TX_BYTES: usize = 128 << 10;
 /// sees the transaction, so the count bounds what a transaction of
 /// [`MAX_TX_BYTES`], which could carry about 1 400 of them, costs to read.
 pub const MAX_AUTHORIZATIONS: usize = 64;
+/// The transactions of the bulk lane (spec 06 §5.2) hold at most this
+/// fraction of [`PoolLimits::max_bytes`] (spec 14 §4): about a thousand cheap
+/// uploads would otherwise fill the pool by their bytes.
+pub const LANE_SHARE_DIVISOR: usize = 4;
 /// The least increase, in percent, of both fee fields that lets a transaction
 /// replace one with the same sender and nonce: geth's default price bump.
 pub const PRICE_BUMP: u128 = 10;
@@ -84,7 +90,7 @@ impl Default for PoolLimits {
 }
 
 /// Why the pool refused a transaction the kernel accepted. The texts are
-/// geth's.
+/// geth's, but for the bulk lane's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolError {
     /// The pool holds a transaction with the same sender and nonce, and this
@@ -107,6 +113,22 @@ pub enum PoolError {
     /// A set-code transaction carries more than [`MAX_AUTHORIZATIONS`]
     /// authorizations.
     TooManyAuthorizations,
+    /// A transaction of the bulk lane longer than all the lane's
+    /// transactions of a block may be: no block could run it.
+    LaneBytes {
+        /// Its length.
+        bytes: usize,
+        /// The lane's `max_bytes`.
+        max: u32,
+    },
+    /// A transaction of the bulk lane whose gas limit is above what the
+    /// lane's transactions of a block may have in all.
+    LaneGas {
+        /// Its gas limit.
+        gas: u64,
+        /// The lane's `max_gas`.
+        max: u64,
+    },
 }
 
 impl fmt::Display for PoolError {
@@ -121,6 +143,18 @@ impl fmt::Display for PoolError {
             }
             PoolError::AuthorityReserved => "authority already reserved",
             PoolError::TooManyAuthorizations => "too many authorizations",
+            PoolError::LaneBytes { bytes, max } => {
+                return write!(
+                    f,
+                    "transaction exceeds the bulk lane: {bytes} bytes, a block takes {max}"
+                );
+            }
+            PoolError::LaneGas { gas, max } => {
+                return write!(
+                    f,
+                    "transaction exceeds the bulk lane: gas limit {gas}, a block takes {max}"
+                );
+            }
         })
     }
 }
@@ -149,6 +183,10 @@ pub struct PoolTx {
     /// The authorities a set-code transaction's authorizations name, those
     /// whose signatures recover; empty for every other type.
     pub authorities: Vec<Address>,
+    /// Recipient, `None` for a creation.
+    pub to: Option<Address>,
+    /// The first four bytes of its calldata, if it has as many.
+    pub selector: Option<[u8; 4]>,
     /// Ordering priority, as the kernel's validation reported it.
     pub priority: u64,
     /// Order of arrival, which breaks priority ties.
@@ -181,6 +219,8 @@ impl PoolTx {
             tip_cap: tx.priority_fee.unwrap_or(tx.gas_price),
             gas: tx.gas_limit,
             cost: tx.max_cost()?,
+            to: tx.to,
+            selector: tx.input.first_chunk().copied(),
             priority: 0,
             arrival: 0,
             announced: false,
@@ -193,6 +233,13 @@ impl PoolTx {
     #[must_use]
     pub fn tip_at(&self, base_fee: u128) -> u128 {
         self.tip_cap.min(self.fee_cap.saturating_sub(base_fee))
+    }
+
+    /// Whether it is a transaction of `lane` (spec 06 §5.2).
+    #[must_use]
+    pub fn is_of(&self, lane: &BulkLane) -> bool {
+        let selector = self.selector.as_ref().map_or(&[][..], |s| &s[..]);
+        lane.takes(self.to.as_ref(), selector)
     }
 
     /// Whether `self` may replace `old`: both fee fields higher, and at
@@ -317,6 +364,10 @@ pub struct Mempool {
     /// many pool transactions name it.
     authorities: HashMap<Address, usize>,
     bytes: usize,
+    /// The bulk lane in force for the next block, if there is one.
+    lane: Option<BulkLane>,
+    /// Bytes of the lane's transactions.
+    lane_bytes: usize,
     arrivals: u64,
     /// Capacity; see [`PoolLimits`].
     pub limits: PoolLimits,
@@ -348,6 +399,91 @@ impl Mempool {
     #[must_use]
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// The bulk lane the pool goes by; see [`Mempool::set_lane`].
+    #[must_use]
+    pub fn lane(&self) -> Option<&BulkLane> {
+        self.lane.as_ref()
+    }
+
+    /// Bytes of the bulk lane's transactions held.
+    #[must_use]
+    pub fn lane_bytes(&self) -> usize {
+        self.lane_bytes
+    }
+
+    /// Whether `tx` is a transaction of the bulk lane in force.
+    #[must_use]
+    pub fn in_lane(&self, tx: &PoolTx) -> bool {
+        self.lane.as_ref().is_some_and(|lane| tx.is_of(lane))
+    }
+
+    /// Goes by `lane`, what the last block left in force for the next one
+    /// (spec 14 §5). Drops the transactions no block can run under it, and
+    /// returns their hashes; their senders' later ones are queued behind the
+    /// gap. What the lane's transactions hold beyond their share of the pool
+    /// stays until the next of them arrives.
+    pub fn set_lane(&mut self, lane: Option<BulkLane>) -> Vec<[u8; 32]> {
+        if self.lane == lane {
+            return Vec::new();
+        }
+        self.lane = lane;
+        let of_lane: Vec<&PoolTx> = self.iter().filter(|tx| self.in_lane(tx)).collect();
+        let bytes = of_lane.iter().map(|tx| tx.raw.len()).sum();
+        let stuck: Vec<[u8; 32]> = of_lane
+            .iter()
+            .filter(|tx| self.check_lane(tx).is_err())
+            .map(|tx| tx.hash)
+            .collect();
+        self.lane_bytes = bytes;
+        for hash in &stuck {
+            self.remove(hash);
+        }
+        stuck
+    }
+
+    /// Which of `txs`, the raw transactions of a block, are of `lane`, each
+    /// with its hash, length and gas limit; none when the pool holds none of
+    /// those that are, since only the pool asks what became of them.
+    #[must_use]
+    pub fn listed(&self, lane: &BulkLane, txs: &[Vec<u8>]) -> Vec<([u8; 32], usize, u64)> {
+        let mut any_held = false;
+        let mut out = Vec::new();
+        for raw in txs {
+            let Ok(tx) = orange_eth::decode(raw) else {
+                continue;
+            };
+            if lane.takes(tx.to.as_ref(), &tx.input) {
+                let hash = keccak256(raw);
+                any_held |= self.index.contains_key(&hash);
+                out.push((hash, raw.len(), tx.gas_limit));
+            }
+        }
+        if any_held { out } else { Vec::new() }
+    }
+
+    /// Refuses a transaction of the bulk lane that an empty lane has no room
+    /// for: no block could run it.
+    fn check_lane(&self, tx: &PoolTx) -> Result<(), PoolError> {
+        let Some(lane) = self.lane.as_ref().filter(|lane| tx.is_of(lane)) else {
+            return Ok(());
+        };
+        let bytes = tx.raw.len();
+        let whole = LaneUse::default();
+        if whole.with(lane, bytes, tx.gas).is_some() {
+            return Ok(());
+        }
+        Err(match whole.with(lane, bytes, 0) {
+            None => PoolError::LaneBytes {
+                bytes,
+                max: lane.max_bytes,
+            },
+            Some(_) => PoolError::LaneGas {
+                gas: tx.gas,
+                max: lane.max_gas,
+            },
+        })
     }
 
     /// A transaction by hash.
@@ -440,19 +576,22 @@ impl Mempool {
     }
 
     /// The checks of a newcomer that need no kernel (spec 14 §2): its size,
+    /// that the bulk lane has room for it if it is of the lane,
     /// geth's limits for delegated accounts and authorities, and for a
     /// replacement the price bump and that the sender's pending transactions
     /// stay funded with it in place of the one it replaces (geth's overdraft
     /// check).
     ///
     /// # Errors
-    /// [`PoolError::Oversized`], [`PoolError::InflightLimit`],
+    /// [`PoolError::Oversized`], [`PoolError::LaneBytes`],
+    /// [`PoolError::LaneGas`], [`PoolError::InflightLimit`],
     /// [`PoolError::AuthorityReserved`], [`PoolError::Underpriced`] or
     /// [`PoolError::Overdraft`].
     pub fn check(&self, tx: &PoolTx) -> Result<(), PoolError> {
         if tx.raw.len() > self.limits.max_tx_bytes {
             return Err(PoolError::Oversized);
         }
+        self.check_lane(tx)?;
         let held = |address: &Address| self.queues.get(address).map_or(0, |q| q.txs.len());
         if tx.authorities.iter().any(|authority| held(authority) > 1) {
             return Err(PoolError::AuthorityReserved);
@@ -557,19 +696,29 @@ impl Mempool {
     /// displaced.
     fn put(&mut self, tx: PoolTx) -> Option<PoolTx> {
         let (sender, nonce, hash, len) = (tx.sender, tx.nonce, tx.hash, tx.raw.len());
+        let of_lane = if self.in_lane(&tx) { len } else { 0 };
         for authority in &tx.authorities {
             *self.authorities.entry(*authority).or_default() += 1;
         }
         let queue = self.queues.get_mut(&sender)?;
         let old = queue.txs.insert(nonce, tx);
         if let Some(old) = &old {
-            self.index.remove(&old.hash);
-            self.bytes -= old.raw.len();
-            self.unname(&old.authorities);
+            self.forget(old);
         }
         self.index.insert(hash, (sender, nonce));
         self.bytes += len;
+        self.lane_bytes += of_lane;
         old
+    }
+
+    /// Uncounts `tx`, which has left its sender's queue.
+    fn forget(&mut self, tx: &PoolTx) {
+        self.index.remove(&tx.hash);
+        self.bytes -= tx.raw.len();
+        if self.in_lane(tx) {
+            self.lane_bytes -= tx.raw.len();
+        }
+        self.unname(&tx.authorities);
     }
 
     /// Forgets that a transaction leaving the pool named `authorities`.
@@ -593,9 +742,7 @@ impl Mempool {
         if queue.txs.is_empty() {
             self.queues.remove(sender);
         }
-        self.index.remove(&tx.hash);
-        self.bytes -= tx.raw.len();
-        self.unname(&tx.authorities);
+        self.forget(&tx);
         Some(tx)
     }
 
@@ -605,19 +752,27 @@ impl Mempool {
     /// cheapest first by its tip under `base_fee`, the latest among equals,
     /// each with its sender's later transactions. A pending newcomer may
     /// evict any queued transaction and a pending one it outbids, a queued
-    /// one only queued ones it outbids. `None` if no such set exists.
+    /// one only queued ones it outbids. When the newcomer is of the bulk
+    /// lane, the lane's transactions make room within their share first, in
+    /// the same order. `None` if no such set exists.
     fn plan_eviction(&self, sender: &Address, nonce: u64, base_fee: u128) -> Option<Vec<[u8; 32]>> {
         let limits = self.limits;
         let (_, mut queued) = self.status();
-        let (mut count, mut bytes) = (self.len(), self.bytes);
+        let (mut count, mut bytes, mut lane_bytes) = (self.len(), self.bytes, self.lane_bytes);
+        let queue = self.queues.get(sender)?;
+        let (newcomer, newcomer_pending) = (queue.txs.get(&nonce)?, queue.is_pending(nonce));
+        // The lane's share binds its own transactions, not the others'.
+        let share = if self.in_lane(newcomer) {
+            limits.max_bytes / LANE_SHARE_DIVISOR
+        } else {
+            usize::MAX
+        };
         let over = |count: usize, bytes: usize, queued: usize| {
             count > limits.max_txs || bytes > limits.max_bytes || queued > limits.max_queued
         };
-        if !over(count, bytes, queued) {
+        if lane_bytes <= share && !over(count, bytes, queued) {
             return Some(Vec::new());
         }
-        let queue = self.queues.get(sender)?;
-        let (newcomer, newcomer_pending) = (queue.txs.get(&nonce)?, queue.is_pending(nonce));
         // Each queue's pending run, read once.
         let ends: HashMap<&Address, u64> = self
             .queues
@@ -645,9 +800,17 @@ impl Mempool {
         // above it are gone.
         let mut cut: HashMap<Address, u64> = HashMap::new();
         let mut victims = Vec::new();
-        for (_, tx) in candidates {
-            if !over(count, bytes, queued) {
-                break;
+        let of_lane = candidates.iter().filter(|(_, tx)| self.in_lane(tx));
+        let of_lane = of_lane.map(|(_, tx)| (true, *tx));
+        let of_any = candidates.iter().map(|(_, tx)| (false, *tx));
+        for (for_share, tx) in of_lane.chain(of_any) {
+            let enough = if for_share {
+                lane_bytes <= share
+            } else {
+                !over(count, bytes, queued)
+            };
+            if enough {
+                continue;
             }
             let end = cut.get(&tx.sender).copied().unwrap_or(u64::MAX);
             if tx.nonce >= end {
@@ -657,12 +820,15 @@ impl Mempool {
             for (_, gone) in tail.take_while(|(n, _)| **n < end) {
                 count -= 1;
                 bytes -= gone.raw.len();
+                if self.in_lane(gone) {
+                    lane_bytes -= gone.raw.len();
+                }
                 queued -= usize::from(!pending(gone));
                 victims.push(gone.hash);
             }
             cut.insert(tx.sender, tx.nonce);
         }
-        (!over(count, bytes, queued)).then_some(victims)
+        (lane_bytes <= share && !over(count, bytes, queued)).then_some(victims)
     }
 
     /// Drops `sender`'s first unfunded pending transaction if its nonce is
@@ -680,6 +846,29 @@ impl Mempool {
     pub fn remove(&mut self, hash: &[u8; 32]) -> Option<PoolTx> {
         let (sender, nonce) = *self.index.get(hash)?;
         self.take_out(&sender, nonce)
+    }
+
+    /// Takes out what a block carried (spec 14 §5), whether or not it ran,
+    /// but for what can only have waited: the transactions in `refused`,
+    /// which the bulk lane had no room for (spec 06 §5.2), and those whose
+    /// nonce is above their sender's account nonce after the block, which
+    /// `nonce` reads. The block carried one of those without what comes
+    /// before it, or with it but it did not run.
+    pub fn remove_carried(
+        &mut self,
+        carried: &[[u8; 32]],
+        refused: &HashSet<[u8; 32]>,
+        nonce: &dyn Fn(&Address) -> u64,
+    ) {
+        for hash in carried {
+            let held = self.index.get(hash).copied();
+            if let Some((sender, at)) = held
+                && !refused.contains(hash)
+                && at <= nonce(&sender)
+            {
+                self.take_out(&sender, at);
+            }
+        }
     }
 
     /// Brings `sender`'s queue up to its account after a block (spec 14 §5):
@@ -754,7 +943,10 @@ impl Mempool {
     /// it, is left out too. A sender
     /// that an authorization of a transaction ahead of it names, one in
     /// `skip` or one taken before, contributes nothing more: the
-    /// authorization can move its nonce when it runs. The pool keeps what
+    /// authorization can move its nonce when it runs. So does one whose next
+    /// transaction is of the bulk lane and past what is left of a block's
+    /// share for it, counted as the kernel counts it (spec 06 §5.2); a
+    /// transaction in `skip` uses none of that. The pool keeps what
     /// it hands out until a block includes it.
     #[must_use]
     pub fn take(
@@ -807,6 +999,7 @@ impl Mempool {
         }
         let mut spent = vec![0u128; runs.len()];
         let (mut bytes, mut gas) = (0usize, 0u64);
+        let mut lane_use = LaneUse::default();
         let mut taken = Vec::new();
         while let Some((_, _, run, at)) = heap.pop() {
             let (tx, skipped) = runs[run].0[at];
@@ -823,6 +1016,12 @@ impl Mempool {
             if bytes + len > max_bytes || gas + used > max_gas || cost > runs[run].1 || underpriced
             {
                 continue;
+            }
+            if let Some(lane) = self.lane.as_ref().filter(|l| !skipped && tx.is_of(l)) {
+                let Some(next) = lane_use.with(lane, len, used) else {
+                    continue;
+                };
+                lane_use = next;
             }
             bytes += len;
             gas += used;
