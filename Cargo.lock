@@ -2108,6 +2108,7 @@ dependencies = [
  "orange-scratch",
  "orange-store",
  "orange-upgrade",
+ "orange-vm",
  "serde_json",
 ]
 

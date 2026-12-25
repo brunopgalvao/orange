@@ -67,7 +67,9 @@
 //! network of several operators (see [`ceremony`]).
 //!
 //! `orange file` stores a file in the chain's file storage and reads one back
-//! (see [`file`]).
+//! (see [`file`]). An operator brings file storage up on a chain that runs with
+//! `orange file deploy` (see [`file_setup`]), `orange gov install` (see
+//! [`install`]) and `orange gov set-bulk-lane` (see [`govern`]).
 //!
 //! `orange upgrade` stages and proposes a kernel upgrade through governance
 //! (see [`upgrade`]), and `orange devnet` runs a network of validator
@@ -77,13 +79,17 @@
 
 pub mod bridge;
 pub mod ceremony;
+pub mod checks;
 pub mod client;
 pub mod complaints;
 pub mod devnet;
 pub mod doctor;
 pub mod fees;
 pub mod file;
+pub mod file_setup;
 pub mod gov;
+pub mod govern;
+pub mod install;
 pub mod modules;
 pub mod snapshot;
 pub mod staking;
@@ -151,7 +157,12 @@ pub const USAGE: &str = "usage:
   orange genesis verify --genesis <genesis.json> --kernel <kernel> --hash <0x genesis hash> [--key-file <key>] [--operator <card.json>]...
   orange snapshot export --data-dir <dir> --out <file> [--epoch <n>] | verify --snapshot <file> --genesis <genesis.json> [--trust-key <id>:<0x 96 bytes> | <0x 96 bytes>] | import --snapshot <file> --data-dir <dir> --kernel <kernel> --genesis <genesis.json> [--trust-key <id>:<0x 96 bytes> | <0x 96 bytes>] | trust-key --rpc <addr,...>
   orange gov  submit <target> <0x calldata> | vote <id> yes|no | execute <id> | veto <id> | pause <target> | set-guardian <address> | set-mode stake | set-params <voting> <timelock> <quorumBps> <deposit> | set-fee-params <denominator> <elasticity> <minBaseFee> <treasury|burn> | set-bulk-lane <to> <0x selector> <maxBytes> <maxGas> <maxTxs> <bodyBlocks> | set-bulk-lane none
-  orange file id --file <path> | put --file <path> --storage <address> --key-file <path> [--rpc 127.0.0.1:8545] [--periods 1] [--auto-renew] [--window 32] [--timeout <s>] | get --id <0x file id> --storage <address> --out <path> [--rpc 127.0.0.1:8545]
+  orange gov  install --code <module.elf|module.orange> --address <address> [--init <0x bytes>] [--hooks] [--code-hash <0x hash>] [--check [--chain-id <id>] [--rpc 127.0.0.1:8545]]
+  orange gov  install ... | set-bulk-lane ... | vote ... | execute ... --key-file <path> --chain-id <id> [--rpc 127.0.0.1:8545] [--timeout <s>]
+  orange file id --file <path> | put --file <path> --storage <address> --key-file <path> [--rpc 127.0.0.1:8545] [--periods 1] [--auto-renew] [--window 32] [--timeout <s>] | get --id <0x file id> --storage <address> --out <path> [--rpc 127.0.0.1:8545] [--timeout <s>]
+  orange file renew --id <0x file id> --days <n> | remove --id <0x file id> | release --id <0x file id> --owner <address>, each with --storage <address> --key-file <path> [--rpc 127.0.0.1:8545] [--timeout <s>]
+  orange file deploy --settings <files.json> --key-file <path> [--rpc 127.0.0.1:8545] [--timeout <s>]
+  orange file check --settings <files.json> --storage <address> [--code <module.elf|module.orange>] [--rpc 127.0.0.1:8545] [--timeout <s>]
   orange doctor [--rpc 127.0.0.1:8545] [--max-head-age <s>] [--max-finality-lag <blocks>] [--min-peers <n>] [--max-mempool <txs>] [--max-call-ms <ms>] [--min-disk-free <MiB>]
   orange upgrade --kernel <kernel.elf|kernel.orange> (--key <64 hex> | --key-file <path>) [--rpc 127.0.0.1:8545] [--delay <blocks>] [--required-gates <g,g,...>] [--timeout <s>]
   orange devnet init --dir <dir> --kernel <kernel.elf|kernel.orange> [--validators 4] [--chain-id 1337] [--slot-ms 400] [--epoch-blocks 20] [--dkg-phase-blocks 5] [--upgrade-delay 2] [--host 127.0.0.1] [--p2p-port 30301] [--rpc-port 8545] [--seed <64 hex>] [--governance-key <64 hex>] [--force]
@@ -812,7 +823,7 @@ fn tool_output(command: &str, args: &[String]) -> Option<Result<String, CliError
             "genesis" => ceremony::run(args),
             "doctor" => doctor::run(args),
             "file" => file::run(args),
-            "gov" => gov::parse(args.get(2..).unwrap_or(&[])).map(|call| gov::describe(&call)),
+            "gov" => govern::run(args),
             "upgrade" => upgrade::run(args),
             "snapshot" => snapshot::run(args),
             _ => return None,
@@ -1289,7 +1300,9 @@ pub(crate) fn run_inner(
             && let Some((height, hash)) = node.executed.last()
         {
             seen.set(executed);
-            eprintln!("block {height} {}", orange_rpc::methods::data(hash));
+            // Not `eprintln!`, which panics when the log's disk is full.
+            let hash = orange_rpc::methods::data(hash);
+            let _ = writeln!(std::io::stderr(), "block {height} {hash}");
         }
     }));
     orange_rpc::http::serve(listener, &mut rpc, |rpc| {
