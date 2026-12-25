@@ -496,9 +496,12 @@ impl<'a> Account<'a> {
                 Err(e) => return Err(format!("{what}: {e}")),
             }
             let sent = Instant::now();
-            while sent.elapsed() < self.stall && !(used && hashes.is_empty()) {
+            // Once the nonce is used, the receipts are looked for once more.
+            let mut over = used && hashes.is_empty();
+            while !over && sent.elapsed() < self.stall {
                 // The nonce first: what it has passed has a receipt by then.
                 used |= self.nonce("latest")? > nonce;
+                over = used;
                 for hash in &hashes {
                     let receipt = self
                         .node
@@ -510,9 +513,6 @@ impl<'a> Account<'a> {
                     }
                 }
                 self.node.pause(what)?;
-                if used {
-                    break;
-                }
             }
             if used {
                 self.node.pause(what)?;

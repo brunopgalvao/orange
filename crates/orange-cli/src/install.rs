@@ -125,10 +125,8 @@ impl Module {
                 input: &input,
             };
             let what = format!("chunk {index}");
-            while account
-                .send(&what, &tx, account.nonce("latest")?)?
-                .is_none()
-            {}
+            let attempt = || account.send(&what, &tx, account.nonce("latest")?);
+            while attempt()?.is_none() {}
             sent += 1;
         }
         Ok(sent)
@@ -260,15 +258,14 @@ fn install(account: &Account<'_>, module: &Module, meant: &Install) -> Result<St
     };
     let ready = |open: &[Open]| {
         module.gates_active(account.node)?;
-        for p in open {
-            let Some(other) = p.install() else { continue };
-            if other.target == meant.target || other.code_hash == meant.code_hash {
-                return Err(format!(
-                    "wait for another install of this module or at this address: {}\n{}",
-                    p.stands(),
-                    gov::meaning(&p.action)
-                ));
-            }
+        let clashes =
+            |other: Install| other.target == meant.target || other.code_hash == meant.code_hash;
+        if let Some(p) = open.iter().find(|p| p.install().is_some_and(clashes)) {
+            return Err(format!(
+                "wait for another install of this module or at this address: {}\n{}",
+                p.stands(),
+                gov::meaning(&p.action)
+            ));
         }
         module.stage(account)
     };
