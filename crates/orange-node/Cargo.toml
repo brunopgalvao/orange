@@ -37,6 +37,7 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 orange-recompile = { path = "../orange-recompile" }
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 orange-ethlc = { path = "../orange-ethlc", features = ["testing"] }
+serde_json = "1"
 
 [lints]
 workspace = true
