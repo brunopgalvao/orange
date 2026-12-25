@@ -9,6 +9,7 @@ mod support;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use k256::ecdsa::SigningKey;
@@ -174,7 +175,12 @@ impl Net {
     /// Sends a transaction of `from`; its hash.
     fn submit(&self, from: &SigningKey, to: Option<[u8; 20]>, wei: u128, data: &[u8]) -> Value {
         let params = json!([hex(&address(from)), "pending"]);
-        let nonce = self.quantity("eth_getTransactionCount", &params).unwrap();
+        // A node that was down may lag.
+        let nonce = self.devnet.nodes.iter().filter_map(|node| {
+            let count = client::call(&node.rpc, "eth_getTransactionCount", &params);
+            client::quantity(&count.ok()?).ok()
+        });
+        let nonce = nonce.max().unwrap();
         let chain = self.contracts.chain;
         let raw = tx_on(chain, from, nonce, to, wei, data, 6_000_000, 50 * GWEI);
         self.ask("eth_sendRawTransaction", &json!([hex(&raw)]))
@@ -187,7 +193,8 @@ impl Net {
         until(60, "a receipt", || {
             let receipt = self.ask("eth_getTransactionReceipt", &json!([hash]));
             found = receipt.unwrap_or_default();
-            !found.is_null()
+            // Without gas it has not run, and may yet (spec 20 §3.2).
+            found["gasUsed"].as_str().is_some_and(|gas| gas != "0x0")
         });
         assert_eq!(found["status"], "0x1", "{found}");
         found
@@ -450,4 +457,181 @@ fn a_relayer_that_cannot_start_says_why() {
     fails(&args, "relay.json");
     std::fs::write(&path, "{}").unwrap();
     fails(&args, "chains must be a list of two chains");
+}
+
+/// Fills the blocks of `net` until `stop`: every account of the crowd keeps
+/// a few transactions of 100 000 bytes waiting, some four million gas each.
+fn crowd(net: &Net, stop: &AtomicBool) {
+    let blob = vec![0xC5; 100_000];
+    let mut nonces = [0u64; CROWD as usize];
+    while !stop.load(Ordering::Relaxed) {
+        for (n, nonce) in (0..CROWD).zip(&mut nonces) {
+            let from = key(0x80 + n);
+            let params = json!([hex(&address(&from)), "latest"]);
+            let Some(mined) = net.quantity("eth_getTransactionCount", &params) else {
+                continue;
+            };
+            *nonce = mined.max(*nonce);
+            while *nonce < mined + 4 {
+                let to = Some(RECIPIENT);
+                let chain = net.contracts.chain;
+                let raw = tx_on(chain, &from, *nonce, to, 0, &blob, 4_100_000, 30 * GWEI);
+                let sent = net.ask("eth_sendRawTransaction", &json!([hex(&raw)]));
+                if sent.is_err() {
+                    // The base fee is above what it offers, or a node is down.
+                    *nonce = mined;
+                    break;
+                }
+                *nonce += 1;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// The share of the gas limit that the last `count` blocks used, in percent,
+/// and the last one's base fee in gwei.
+fn fullness(net: &Net, count: u64) -> (u64, u64) {
+    let head = net.quantity("eth_blockNumber", &json!([])).unwrap();
+    let mut used = 0;
+    let mut base = 0;
+    for number in head - count + 1..=head {
+        let params = json!([format!("{number:#x}"), false]);
+        let block = net.ask("eth_getBlockByNumber", &params).unwrap();
+        used += client::quantity(&block["gasUsed"]).unwrap();
+        base = client::quantity(&block["baseFeePerGas"]).unwrap();
+    }
+    (used / (count * 300_000), base / 1_000_000_000)
+}
+
+/// A message sent in the long run, and whether it can be delivered.
+struct Sent {
+    from: usize,
+    m: Message,
+    lost: bool,
+}
+
+/// Sends one of each kind from net `from`.
+fn wave(nets: &[Net; 2], from: usize, sent: &mut Vec<Sent>) {
+    let net = &nets[from];
+    let me = address(&owner());
+    let mut add = |s: &Send, app, lost| {
+        let m = net.send(&owner(), s, app);
+        sent.push(Sent { from, m, lost });
+    };
+    let mut native = net.draft(1_800);
+    (native.recipient, native.amount, native.payload) = (me, 1_000, vec![]);
+    add(&native, false, false);
+    if from == 1 {
+        let mut token = native.clone();
+        (token.asset, token.amount) = (net.contracts.token, 70);
+        add(&token, false, false);
+    }
+    let mut plain = net.draft(1_800);
+    plain.callback_gas = 100_000;
+    add(&plain, true, false);
+    // To an account without code, which takes no message.
+    let mut lost = net.draft(45);
+    (lost.recipient, lost.amount, lost.callback_gas) = (RECIPIENT, 333, 100_000);
+    add(&lost, true, true);
+}
+
+/// The long form: about five minutes.
+#[test]
+#[ignore = "runs eight nodes for minutes"]
+fn two_relayers_through_full_blocks_and_restarts() {
+    let dir = Scratch::new("relay", "long");
+    std::fs::create_dir_all(&*dir).unwrap();
+    let nets = networks(&dir, 4);
+    let configs = [0, 1].map(|n| config(&dir, &nets, n));
+    stock(&nets[1]);
+    let apps = nets.each_ref().map(|n| n.balance(&n.contracts.app));
+    let mut relays = configs.each_ref().map(|c| Some(Relay::start(c)));
+    let stop = AtomicBool::new(false);
+    let mut sent = Vec::new();
+    std::thread::scope(|scope| {
+        // Whatever fails, the crowd goes home.
+        let _guard = Raise(&stop);
+        for net in &nets {
+            scope.spawn(|| crowd(net, &stop));
+        }
+        for round in 0..8 {
+            eprintln!(
+                "round {round}, percent full and base fee: {:?}",
+                nets.each_ref().map(|n| fullness(n, 10))
+            );
+            wave(&nets, round % 2, &mut sent);
+            match round {
+                1 => nets[0].node("stop", 1),
+                2 => relays[0] = None,
+                3 => nets[1].node("stop", 0),
+                4 => {
+                    nets[0].node("start", 1);
+                    relays[0] = Some(Relay::start(&configs[0]));
+                }
+                5 => relays[1] = None,
+                6 => {
+                    nets[1].node("start", 0);
+                    relays[1] = Some(Relay::start(&configs[1]));
+                }
+                _ => {}
+            }
+        }
+        let full = nets.each_ref().map(|n| fullness(n, 30).0);
+        assert!(
+            full.iter().all(|f| *f > 50),
+            "blocks were not full: {full:?}"
+        );
+        let ended = |s: &Sent| {
+            if s.lost {
+                nets[s.from].status(&s.m) == 3
+            } else if s.m.callback_gas != 0 {
+                nets[s.from].status(&s.m) == 2
+            } else {
+                nets[1 - s.from].received(&s.m)
+            }
+        };
+        let start = Instant::now();
+        while !sent.iter().all(ended) {
+            let left = sent.iter().filter(|s| !ended(s)).count();
+            if start.elapsed() > Duration::from_mins(5) {
+                let logs =
+                    [0, 1].map(|n| std::fs::read_to_string(dir.join(format!("relay-{n}.log"))));
+                panic!("{left} messages left: {logs:#?}");
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        eprintln!("all ended {:?} after the last was sent", start.elapsed());
+    });
+    drop(relays);
+    let me = address(&owner());
+    let held = |i: usize, token| nets[i].view(&token, "balanceOf(address)", &[Abi::address(&me)]);
+    // Four waves each way, each delivered once and each loss made good.
+    assert_eq!(held(1, nets[1].contracts.far_native), Some(4_000));
+    assert_eq!(held(0, nets[0].contracts.far_native), Some(4_000));
+    assert_eq!(held(0, nets[0].contracts.far_token), Some(280));
+    let refunded = nets.each_ref().map(|n| n.balance(&n.contracts.app));
+    assert_eq!(refunded, apps.map(|before| before + 4 * 333));
+    assert!(nets[0].current(&nets[1]) || nets[1].current(&nets[0]));
+    for n in 0..2 {
+        let log = std::fs::read_to_string(dir.join(format!("relay-{n}.log"))).unwrap();
+        let count = |what: &str| log.matches(what).count();
+        eprintln!(
+            "relayer {n}: {} roots, {} key sets, {} delivered, {} timed out, {} confirmed, {} reverted",
+            count("submitted"),
+            count("moved to key set"),
+            count("delivered"),
+            count("timed out"),
+            count("confirmed"),
+            count("reverted"),
+        );
+    }
+}
+
+struct Raise<'a>(&'a AtomicBool);
+
+impl Drop for Raise<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
