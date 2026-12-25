@@ -539,11 +539,13 @@ impl Net {
         let path = self.settings();
         std::fs::write(&path, settings.to_string()).unwrap();
         let key = self.key_file(&Net::rich());
-        for i in [0, 1] {
+        // A network of one asks the same node again.
+        let other = 1.min(self.count() - 1);
+        for (i, sent) in [(0, "2 trans"), (other, "0 trans")] {
             let args = ["--key-file", &key, "--rpc", self.rpc(i)];
             let text = ok(&[&["file", "deploy", "--settings", &path], &args[..]].concat());
             let first = text.lines().next().unwrap();
-            assert!(first.contains(["2 trans", "0 trans"][i]), "{text}");
+            assert!(first.contains(sent), "{text}");
             let at = first.split_whitespace().nth(1).unwrap();
             self.storage = parse_hex(at.trim_end_matches(','))
                 .unwrap()
@@ -557,7 +559,7 @@ impl Net {
         let install: Vec<&str> = install.iter().map(String::as_str).collect();
         self.sends(0, &self.governance(), &install);
         self.level(0);
-        let again = self.sends(1, &self.governance(), &install);
+        let again = self.sends(other, &self.governance(), &install);
         assert!(again.contains("nothing was sent"), "{again}");
     }
 
