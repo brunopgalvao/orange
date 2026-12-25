@@ -608,7 +608,9 @@ fn two_relayers_through_full_blocks_and_restarts() {
         let start = Instant::now();
         while !sent.iter().all(ended) {
             let left = sent.iter().filter(|s| !ended(s)).count();
-            if start.elapsed() > Duration::from_mins(5) {
+            // Some forty blocks, of which each may take these nodes ten
+            // seconds on a busy machine.
+            if start.elapsed() > Duration::from_mins(10) {
                 for n in 0..2 {
                     let log = std::fs::read_to_string(dir.join(format!("relay-{n}.log")));
                     eprintln!("relayer {n}:\n{}", log.unwrap());
