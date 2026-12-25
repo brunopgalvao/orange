@@ -39,6 +39,7 @@
 //! The genesis file is
 //! JSON: `{"chainId": 1337, "slotMs": 400, "maxTxs": 64,
 //! "alloc": {"0x<address>": "<wei>"}, "validators": ["0x<32-byte id>"]}`.
+//! `maxTxs`, the most transactions of a block, is at most [`MAX_BLOCK_TXS`].
 //! An `alloc` entry is a balance, or a geth-style account that predeploys a
 //! contract: `{"balance": "<wei>", "nonce": "0x1", "code": "0x<bytecode>",
 //! "storage": {"0x<slot>": "0x<value>"}}`, every field optional. An
@@ -158,6 +159,12 @@ pub const USAGE: &str = "usage:
 /// Where `orange node` listens for peers unless `--listen` says otherwise.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:30333";
 
+/// The largest `maxTxs` a genesis file may set: the kernel gas of a block is
+/// bounded for blocks of at most so many transactions (spec 19 §5.1). One of
+/// more can pass that bound, or be too long for a query to read back, which
+/// stops the node that executes it.
+pub const MAX_BLOCK_TXS: u32 = 65_000;
+
 /// Parses a genesis JSON document.
 ///
 /// # Errors
@@ -191,7 +198,10 @@ pub fn parse_genesis(text: &str) -> Result<Genesis, String> {
         admission: parse_admission(&v, &allocations)?,
         max_txs: u32::try_from(max_txs)
             .ok()
-            .ok_or("genesis: maxTxs too large")?,
+            .filter(|n| *n <= MAX_BLOCK_TXS)
+            .ok_or(format!(
+                "genesis: maxTxs too large: {max_txs}, at most {MAX_BLOCK_TXS}"
+            ))?,
         allocations: Seq(allocations),
         upgrades: parse_upgrades(&v)?,
         staking: staking::parse_staking(&v)?,
