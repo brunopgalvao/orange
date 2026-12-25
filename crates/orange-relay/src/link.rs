@@ -344,15 +344,22 @@ impl Link {
             return Ok(());
         };
         let rounds = match self.doubted {
-            Some((doubted, rounds)) if doubted == height => rounds.saturating_add(1),
-            _ => 1,
+            Some((doubted, rounds)) if doubted == height => rounds,
+            _ => 0,
         };
+        if ahead && height <= remote.height.saturating_add(FAR_AHEAD) {
+            // No node has spoken against it: this is not a round that counts.
+            self.doubted = Some((height, rounds));
+            if height <= remote.height {
+                // This node ought to have the header.
+                remote.node.rotate();
+            }
+            return Ok(());
+        }
+        let rounds = rounds.saturating_add(1);
         self.doubted = Some((height, rounds));
         host.node.rotate();
         remote.node.rotate();
-        if ahead && height <= remote.height.saturating_add(FAR_AHEAD) {
-            return Ok(());
-        }
         let e = format!(
             "{}: the light client {} holds a root of height {height} that the chain never had",
             host.config.name,
@@ -773,8 +780,9 @@ fn field(answer: &Value, name: &str, length: usize) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::chain::testing::chain;
+    use crate::chain::testing::{Script, chain, chain_of};
     use crate::config::Confirm;
+    use crate::rpc::{Endpoint, Transport};
 
     #[test]
     fn what_another_relayer_did_first_is_no_problem() {
@@ -828,6 +836,62 @@ mod tests {
         let e = link.check_held(&mut host, 0).unwrap_err();
         assert!(e.operator && e.text.contains("height 5 that the chain never had"));
         assert!(link.held.is_empty() && !link.live);
+    }
+
+    /// Holds a root of nines for every height, none of them revoked.
+    struct Client;
+
+    impl Transport for Client {
+        fn post(&mut self, _: &str, body: &str) -> Result<String, String> {
+            let calls: Vec<Value> = serde_json::from_str(body).unwrap();
+            let root = hex(&abi::call("stateRoots(uint64)", &[]));
+            let answer = |call: &Value| {
+                let data = call["params"][0]["data"].as_str();
+                let result = match data {
+                    None => json!([]),
+                    Some(data) if data.starts_with(&root) => json!(hex(&[9; 32])),
+                    Some(_) => json!(hex(&[0; 32])),
+                };
+                json!({"id": call["id"], "result": result})
+            };
+            Ok(Value::Array(calls.iter().map(answer).collect()).to_string())
+        }
+    }
+
+    #[test]
+    fn only_nodes_that_speak_against_a_root_are_counted() {
+        let mut host = chain_of(Box::new(Client));
+        let mut link = Link {
+            latest: 5,
+            ..Link::default()
+        };
+        let urls = vec!["http://one".to_owned(), "http://two".to_owned()];
+        // The head is below the root: no node has to have it, and none is
+        // left for that.
+        let node = Script(|_| Ok(Value::Null));
+        let mut remote = chain(node.0);
+        remote.node = Endpoint::new(Box::new(node), urls);
+        for _ in 0..DOUBTS {
+            assert_eq!(link.compare(&mut host, &mut remote), Ok(()));
+            assert_eq!(remote.node.url(), "http://one");
+        }
+        // A node whose head is above it ought to: another is asked.
+        remote.height = 5;
+        for other in ["http://two", "http://one", "http://two"] {
+            assert_eq!(link.compare(&mut host, &mut remote), Ok(()));
+            assert_eq!(remote.node.url(), other);
+        }
+        // None of these rounds helps a node that lies now.
+        let mut remote = chain(|_| Ok(json!({"stateRoot": hex(&[8; 32])})));
+        remote.height = 5;
+        for round in 1..=DOUBTS {
+            let e = link.compare(&mut host, &mut remote).unwrap_err();
+            assert_eq!(e.operator, round == DOUBTS, "{round}: {}", e.text);
+        }
+        // One that shows the root clears it.
+        let mut remote = chain(|_| Ok(json!({"stateRoot": hex(&[9; 32])})));
+        assert_eq!(link.compare(&mut host, &mut remote), Ok(()));
+        assert_eq!((link.doubted, link.compared.0), (None, 5));
     }
 
     #[test]
