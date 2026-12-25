@@ -99,6 +99,7 @@ pub struct Outcome {
 pub struct Eth {
     evm: MainnetEvm<MainnetContext<CacheDB<EmptyDB>>>,
     nonces: BTreeMap<Address, u64>,
+    chain_id: u64,
 }
 
 impl Default for Eth {
@@ -109,6 +110,11 @@ impl Default for Eth {
 
 impl Eth {
     pub fn new() -> Eth {
+        Eth::with_chain_id(ETH_CHAIN_ID)
+    }
+
+    /// A chain of another id, for tests that need two chains.
+    pub fn with_chain_id(chain_id: u64) -> Eth {
         let mut block = BlockEnv {
             number: U256::from(1),
             timestamp: U256::from(1_000_000),
@@ -123,7 +129,7 @@ impl Eth {
         let evm = Context::mainnet()
             .modify_cfg_chained(|cfg| {
                 cfg.set_spec_and_mainnet_gas_params(SpecId::OSAKA);
-                cfg.chain_id = ETH_CHAIN_ID;
+                cfg.chain_id = chain_id;
             })
             .with_block(block)
             .with_db(CacheDB::new(EmptyDB::default()))
@@ -131,6 +137,7 @@ impl Eth {
         Eth {
             evm,
             nonces: BTreeMap::new(),
+            chain_id,
         }
     }
 
@@ -155,7 +162,7 @@ impl Eth {
             gas_limit: 16_000_000,
             gas_price: 0,
             nonce: *nonce,
-            chain_id: Some(ETH_CHAIN_ID),
+            chain_id: Some(self.chain_id),
             ..TxEnv::default()
         };
         *nonce += 1;
@@ -276,6 +283,25 @@ impl Eth {
             .map_or(0, |a| a.info.balance.to::<u128>())
     }
 
+    /// The non-zero storage slots of `account`.
+    pub fn storage(&self, account: [u8; 20]) -> BTreeMap<[u8; 32], [u8; 32]> {
+        self.evm
+            .ctx
+            .journaled_state
+            .database
+            .cache
+            .accounts
+            .get(&Address::from(account))
+            .map(|a| {
+                a.storage
+                    .iter()
+                    .filter(|(_, v)| !v.is_zero())
+                    .map(|(k, v)| (k.to_be_bytes::<32>(), v.to_be_bytes::<32>()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// The state as Ethereum commits to it, with the proofs `eth_getProof` returns.
     pub fn state(&self) -> orange_ethlc::testing::EthState {
         let mut out = orange_ethlc::testing::EthState::default();
@@ -313,7 +339,7 @@ impl Eth {
             gas_limit: 16_000_000,
             gas_price: 0,
             nonce,
-            chain_id: Some(ETH_CHAIN_ID),
+            chain_id: Some(self.chain_id),
             ..TxEnv::default()
         };
         Self::outcome(self.evm.transact(tx).unwrap().result).0
