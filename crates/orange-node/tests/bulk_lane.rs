@@ -17,9 +17,11 @@ use orange_abi::types::{Block, BuildArgs, Effect, ExecContext, Genesis, Input, L
 use orange_abi::{Decode, Encode};
 use orange_eth::stub::{Stub, cut};
 use orange_host::hash::keccak256;
+use orange_node::statesync::ServeLimits;
 use orange_node::{ARCHIVE, Node, NodeConfig, Sim, StoreConfig};
 use orange_rlp::{encode_bytes, encode_list, encode_uint};
 use orange_scratch::Scratch;
+use orange_store::Trust;
 use orange_upgrade::Action;
 use support::{
     CHAIN_ID, ETHER, SLOT_MS, Wallet, governance, governed, include, keys as validator_keys,
@@ -900,13 +902,16 @@ fn a_kernel_upgrade_leaves_pending_cuts_to_the_next_kernel() {
     }
 }
 
-/// A node that joins from a snapshot taken between an upload and its cut has
-/// the whole body, and makes the same cut in the same block.
-#[test]
-fn a_node_that_joins_before_a_cut_makes_it_too() {
+/// How a new node gets a snapshot of the chain in the first directory, for
+/// its own chain state in the second.
+type Join = fn(&mut Sim, &Genesis, &[Scratch; 2]);
+
+/// A node that joins between an upload and its cut, as `join` has it, has the
+/// whole body, and makes the same cut in the same block.
+fn joins_before_a_cut(name: &str, join: Join) {
     let genesis = genesis(64, GovernanceParams::default(), 8);
     let validators = validator_keys(1);
-    let dirs = ["source", "target"].map(|name| Scratch::new("node-bulk-join", name));
+    let dirs = ["source", "target"].map(|of| Scratch::new(name, of));
     let stores = [StoreConfig::Disk(dirs[0].to_path_buf())];
     let template = NodeConfig {
         now_ms: 1_000,
@@ -914,6 +919,9 @@ fn a_node_that_joins_before_a_cut_makes_it_too() {
     };
     let mut sim = Sim::with_stores(v1(), &genesis, &validators, 1, &template, 20, &stores).unwrap();
     sim.nodes[0].set_backend(orange_host::Backend::Native);
+    sim.nodes[0]
+        .serve_snapshots(ServeLimits::default())
+        .unwrap();
     sim.crash(1);
     let set = Call::Submit {
         target: GOVERNANCE_ADDRESS,
@@ -940,11 +948,9 @@ fn a_node_that_joins_before_a_cut_makes_it_too() {
         s.nodes[0].finalized_height().unwrap() >= 20
     });
     assert!(done.unwrap());
-    let file = dirs[0].join("join.snap");
-    let snapshot = sim.nodes[0].export_snapshot(None, &file).unwrap();
-    assert!(snapshot.header.height > listed);
-    sim.revive_from_snapshot(1, v1(), &genesis, &snapshot, dirs[1].to_path_buf())
-        .unwrap();
+    join(&mut sim, &genesis, &dirs);
+    // It did not execute the upload, so its body is the snapshot's.
+    assert!(sim.nodes[1].executed.iter().all(|b| b.0 > listed));
     assert_eq!(sim.nodes[1].transaction(&hash).unwrap(), Some(raw.clone()));
     reach(&mut sim, 40);
     for node in &mut sim.nodes {
@@ -958,6 +964,30 @@ fn a_node_that_joins_before_a_cut_makes_it_too() {
         assert_eq!(node.transaction(&hash).unwrap(), cut(&raw));
         assert_eq!(node.block_by_number(listed + 1_025).unwrap(), header);
     }
+}
+
+#[test]
+fn a_node_that_joins_from_a_file_before_a_cut_makes_it_too() {
+    joins_before_a_cut("node-bulk-join", |sim, genesis, [source, target]| {
+        let file = source.join("join.snap");
+        let snapshot = sim.nodes[0].export_snapshot(None, &file).unwrap();
+        sim.revive_from_snapshot(1, v1(), genesis, &snapshot, target.to_path_buf())
+            .unwrap();
+    });
+}
+
+/// From its peer's snapshots (spec 22 §7.4), which that peer serves only
+/// once it was told to: without `serve_snapshots` the new node would ask for
+/// offers for ever and stay at height 0.
+#[test]
+fn a_node_that_joins_from_a_peer_before_a_cut_makes_it_too() {
+    joins_before_a_cut("node-bulk-peers", |sim, genesis, [_, target]| {
+        let trust = Trust::Genesis(Sim::validator_set(&validator_keys(1)));
+        sim.join_from_peers(1, v1(), genesis, target.to_path_buf(), trust)
+            .unwrap();
+        let joined = sim.run_until(60 * SLOT_MS, |s| s.joining().is_none());
+        assert!(joined.unwrap(), "{:?}", sim.sync_events);
+    });
 }
 
 #[test]
