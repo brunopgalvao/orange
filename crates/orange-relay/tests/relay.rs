@@ -486,6 +486,31 @@ fn a_callback_that_asks_for_too_much_does_not_hold_up_the_refund() {
 }
 
 #[test]
+fn a_node_that_goes_away_before_a_delivery_only_delays_it() {
+    let mut w = World::new(0);
+    let mut r = w.relayer(0, w.config());
+    w.settle(&mut r);
+    let m = w.send(0, &w.draft(0, b""));
+    // It fails when the one message is read again to be delivered.
+    let failed = Rc::new(Cell::new(0));
+    let count = Rc::clone(&failed);
+    hook(&w, move |side, _, method, params| {
+        let one = method == "eth_getLogs" && params[0]["topics"][1].is_string();
+        (side == 0 && one && count.get() == 0).then(|| {
+            count.set(1);
+            None
+        })
+    });
+    let (step, lines) = w.settle(&mut r);
+    assert!(
+        failed.get() == 1 && lines.contains("connection refused"),
+        "{lines}"
+    );
+    assert!(w.delivered(&m) && step.open == 0, "{lines}");
+    assert!(!lines.contains("reverted"), "{lines}");
+}
+
+#[test]
 fn a_timeout_waits_for_a_root_that_shows_the_clock() {
     let mut w = World::new(0);
     let mut r = w.relayer(0, w.config());
