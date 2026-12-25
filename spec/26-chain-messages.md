@@ -224,6 +224,17 @@ Measured on revm against `OrangeStateVerifier` with a small state; each sibling 
 
 Every message leaves one permanent slot on each side, and one more for a `requestId`.
 
+### 8.1 `maxDstGas`
+
+A delivery must fit one transaction, at most 16 777 216 gas (spec 20 §2), and the messenger refuses one that leaves the recipient less than `dstGas` after the 63/64 rule. What `deliver` takes beside `dstGas × 64/63`, measured on revm (`crates/orange-bridge/tests/messages_gas.rs`, which pins the numbers):
+
+| Delivery | Gas beside the recipient's |
+|---|---|
+| proof of 30 siblings, payload of 1 byte | 242 145 |
+| proof of 256 siblings, payload of 4 096 bytes, a verifier with a delay, first mint of an asset | 472 071 |
+
+In that worst case a `dstGas` of 16 050 000 still fits and 16 051 000 does not (`InsufficientGas`): such a message can only time out. A route's `maxDstGas` MUST NOT be above 16 050 000 and SHOULD NOT be above **15 000 000**, half a block's gas (`MAX_DST_GAS` in `crates/orange-bridge/src/messages.rs`), which leaves a million for changes of price. The contract does not check it, since a destination's limits are not known to it. A relayer pays the whole amount: one that will not spend that much on a stranger's message sets a limit of its own (§9.4), so senders should ask for what they need.
+
 ## 9. Trust and failure
 
 | Case | Result |
@@ -241,3 +252,68 @@ Every message leaves one permanent slot on each side, and one more for a `reques
 Relayers MUST submit every handoff of the group key (spec 17 §5.3): a light client left behind past its key age can be deceived. `maxTtl` SHOULD be well below the key age, and `minTtl` above the verifier's delay, or a message can expire before its delivery is provable.
 
 The size of a block does not matter here: `OrangeLightClientV2` is given the 192-byte preimage of a proposal's hash (08 §4, 17 §4), never its transactions.
+
+## 9. The relayer
+
+`orange relay` carries messages between two orange chains, in both directions, over their JSON-RPC. It holds no authority: every function it calls is open to anyone (§4), and what it says is proven to the contracts. The logic is the library `crates/orange-relay`; the command is a loop around it. Any number of relayers may serve one pair of chains.
+
+### 9.1 What it does
+
+Each round, on both chains:
+
+1. **Keys first.** It moves each chain's light client along every handoff the other chain recorded, in order (spec 17 §7), whether or not messages wait. A client that is stranded (17 §5.4), or whose key set is too old for the next handoff, is reported with what its owner has to send: the relayer cannot do it.
+2. **Messages.** It reads `MessageSent` logs, new blocks first, then older ones back to `fromBlock`, and asks both messengers what became of each message.
+3. **Roots.** For messages that wait it asks for the certificate that covers them (`orange_getCoveringProof`), takes and verifies the storage proofs against that root while the node still has the state, and only then pays for `submit`. A verifier with a delay is told of the root by `observe`, and the proofs are kept until it accepts it.
+4. **Ends.** `deliver` before the deadline; after it `poke`, if the destination's clock is behind, and `timeOut`; `confirm` for deliveries whose sender asked for a callback, or for all or none as configured.
+
+It does not send `payRefund`, `claimTo` or `retryCallback` (§6.3, §6.5): their beneficiaries do.
+
+### 9.2 What may go wrong
+
+| Case | What it does |
+|---|---|
+| It is stopped at any point | everything is read from the chains again. The state file is only a cache, ignored if it is damaged or of another configuration; without it the day's spending starts at zero |
+| A node is down, lags, stands still or is of another chain | it asks the next in the list. A head lower than one seen is not believed for five minutes |
+| A transaction is dropped, or the base fee rises | sent again after `resubmitMs`, at an eighth more if the fee asks for it, up to `maxFeePerGas` |
+| Another relayer is faster | it does not count as a failure; it gives way for 2 to 30 seconds, less after each success |
+| A delivery reverts | found by `eth_estimateGas`, which costs nothing; tried again after 30 seconds, then twice as long each time, at most an hour. Others go on. A message for which three transactions reverted in blocks, although the node had said they would go through, is paid for once an hour at most |
+| A limit of the destination is full | tried when `OverLimit` says it has room |
+| The state a proof needs is pruned | a newer root is submitted, against which the node still can prove |
+| A node lies | proofs are verified before gas is paid for their root, and each transaction is tried first. What remains is bounded by `dailyBudget` |
+| The light client holds a root the chain never had | reported: the guardian has to suspend the verifier |
+
+A budget counts each transaction at the most it can cost, not at what it did cost. A fifth of it is reserved for key handoffs, so that messages cannot use up what keeps the light clients safe.
+
+Before feature gate 2 is active (spec 19), a certificate cannot be verified within a node's query budget, so the relayer cannot try `submit` and `rotate` first and sends them with 500 000 gas. Raise `--query-gas` on its nodes, or activate the gate.
+
+### 9.3 Bounds
+
+It remembers at most 100 000 unfinished messages and forgets the one that failed most often first; looks at 512 a round; keeps 64 roots with 512 slots each; has 16 transactions in flight on each chain; and sends calls in batches of at most 100. An idle round takes at most 40 calls for both chains.
+
+### 9.4 Configuration
+
+`--config` names a JSON file. Paths in it are relative to its directory, amounts of wei are decimal strings, and an unknown setting is an error.
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `chains` | the two chains, each with the settings below | |
+| `name`, `chainId`, `messenger` | what the log calls it, its chain id and its `Messenger` | |
+| `rpc` | its nodes, `http://host:port`, the first preferred | |
+| `keyFile` | a file with the key that pays there, 64 hex digits. No argument or log line ever holds a key | |
+| `dailyBudget`, `maxFeePerGas` | the most wei a UTC day, and one gas, may cost | |
+| `fromBlock` | the block before which no message was sent | 0 |
+| `confirm` | `never`, `requested` or `always` | `requested` |
+| `timeouts` | whether to time messages out | `true` |
+| `maxMessageGas` | the most gas for one delivery or callback | 5 000 000 |
+| `pollMs`, `rootIntervalMs`, `resubmitMs` | between rounds; the least between two roots of one client; until a transaction is sent again | 2 000, 10 000, 15 000 |
+| `stateFile` | the cache | none |
+
+A message whose delivery needs more than `maxMessageGas` is left to a relayer that allows more, or to its timeout.
+
+### 9.5 `--once` and exit codes
+
+With `--once` the relayer ends when it can do nothing more now, or after `--timeout` seconds (300): 0 if no message is left, 3 if some still wait, 4 if something needs an operator (a key without funds, a used-up budget, a stranded or paused light client, a missing route). A configuration it cannot use ends it with 2, with or without `--once`. Without `--once` it logs such problems as `NEEDS AN OPERATOR` and goes on.
+
+### 9.6 Registry
+
+`ops/message-routes.json` lists the pairs of chains with open routes and the contracts at each end. It is empty until a network is launched.

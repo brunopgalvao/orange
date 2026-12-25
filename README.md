@@ -124,6 +124,36 @@ orange devnet wait --dir devnet --kernel-version 2
 
 A network run by several operators starts with a genesis ceremony: `orange key generate`, `orange genesis operator`, `orange genesis assemble` and `orange genesis verify`. [`ops/testnet/`](ops/testnet/README.md) has the systemd unit, a container alternative, the host and inventory scripts, and the operator's runbook. `tools/rehearse-testnet.sh` rehearses the whole flow on one machine.
 
+### Relay messages between two chains
+
+Two orange chains with a messenger on each ([spec 26](spec/26-chain-messages.md)) need someone to carry the messages. `orange relay` does it for both directions:
+
+```json
+{
+  "chains": [
+    {"name": "north", "chainId": 1001, "rpc": ["http://127.0.0.1:8545"], "messenger": "0x...",
+     "keyFile": "north.key", "dailyBudget": "50000000000000000", "maxFeePerGas": "100000000000"},
+    {"name": "south", "chainId": 2002, "rpc": ["http://127.0.0.1:9545"], "messenger": "0x...",
+     "keyFile": "south.key", "dailyBudget": "50000000000000000", "maxFeePerGas": "100000000000"}
+  ],
+  "stateFile": "relay.state"
+}
+```
+
+```sh
+orange key generate --out north.key
+orange key generate --out south.key
+orange relay --config relay.json                  # runs until stopped
+orange relay --config relay.json --once; echo $?  # 0 nothing left, 2 cannot start, 3 messages wait, 4 needs you
+```
+
+- **Keys.** The keys only pay gas and have no rights in any contract. Give each relayer keys of its own, used by nothing else: two programs that send from one account replace each other's transactions. Keep the files readable by the relayer alone.
+- **Funding.** The first log lines name the account that pays on each chain; send it the chain's currency. Nobody pays relayers back. `dailyBudget` counts each transaction at the most it can cost, and a fifth of it is kept for key handoffs. Keep a `stateFile`: without one a restart begins the day's budget again.
+- **Nodes.** Give each chain two nodes or more. They must keep recent state (the default 1 024 blocks will do) and be reached over plain `http://`: use your own, or a tunnel. Before feature gate 2 is active, start them with a higher `--query-gas`, or the relayer sends light client updates without trying them first.
+- **Stopping.** Stop it whenever you like. It reads what it needs from the chains again.
+- **`NEEDS AN OPERATOR`** in the log means that waiting will not help: an account without funds, a used-up budget, a paused or stranded light client. The line says which.
+- **If nobody relays**, no message arrives and no refund is paid, but nothing is lost: whoever relays later delivers what is still in time and times out the rest. The light clients are more urgent. One that misses key handoffs for longer than its key age can be deceived by keys whose holders have left, and has to be deployed again. Run a relayer even when no messages are sent, and better two, by different people.
+
 ## Monitor a node
 
 Every node serves Prometheus metrics at `GET /metrics` and a JSON status at `GET /status` on its RPC address. `orange doctor` turns both into a verdict and exits non-zero when the node is unhealthy:
@@ -162,6 +192,7 @@ CI also runs the Docker Compose devnet and an ecosystem suite of ethers, viem an
 | `crates/orange-bls` | Threshold BLS, DKG and finality certificates |
 | `crates/orange-upgrade` | Kernel upgrades and feature gates |
 | `crates/orange-bridge`, `orange-ethlc` | The relayer to Ethereum and the token bridge; the light client of Ethereum |
+| `crates/orange-relay` | The relayer of messages between two orange chains, run by `orange relay` |
 | `crates/orange-metrics` | Metrics registry and health rules |
 | `crates/orange-conformance`, `orange-fuzz` | Ethereum execution-spec tests through both backends; the fuzzing harness |
 | `guest/` | Programs that run on the VM: the reference kernel, kernel modules and the precompile module |
