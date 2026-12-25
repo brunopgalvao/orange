@@ -75,7 +75,15 @@ pub fn deployed(owner: [u8; 20]) -> [Deployed; 2] {
         let args = [name, Value::Bytes(b"NEAR".to_vec()), num(6)];
         eth.deploy(DEPLOYER, &init_code("TestToken"), &abi::encode(&args));
     }
-    let route = route_config(&messenger, &create_address(&owner, 2));
+    // As the other tests' routes, but for messages that live a few seconds,
+    // so that live tests see them time out.
+    let route = Value::Tuple(vec![
+        Value::address(&messenger),
+        Value::address(&create_address(&owner, 2)),
+        num(5),
+        num(u64::from(MAX_TTL)),
+        num(u64::from(MAX_DST_GAS)),
+    ]);
     // Each asset by the chain it is at home on.
     let homes = [CHAIN_A, CHAIN_B]
         .map(|home| [NATIVE, token].map(|asset| Listing::new(home, asset, LIMIT)));

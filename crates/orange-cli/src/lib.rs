@@ -80,6 +80,7 @@ pub mod doctor;
 pub mod fees;
 pub mod gov;
 pub mod modules;
+pub mod relay;
 pub mod snapshot;
 pub mod staking;
 pub mod upgrade;
@@ -146,6 +147,7 @@ pub const USAGE: &str = "usage:
   orange genesis verify --genesis <genesis.json> --kernel <kernel> --hash <0x genesis hash> [--key-file <key>] [--operator <card.json>]...
   orange snapshot export --data-dir <dir> --out <file> [--epoch <n>] | verify --snapshot <file> --genesis <genesis.json> [--trust-key <id>:<0x 96 bytes> | <0x 96 bytes>] | import --snapshot <file> --data-dir <dir> --kernel <kernel> --genesis <genesis.json> [--trust-key <id>:<0x 96 bytes> | <0x 96 bytes>] | trust-key --rpc <addr,...>
   orange gov  submit <target> <0x calldata> | vote <id> yes|no | execute <id> | veto <id> | pause <target> | set-guardian <address> | set-mode stake | set-params <voting> <timelock> <quorumBps> <deposit> | set-fee-params <denominator> <elasticity> <minBaseFee> <treasury|burn> | set-bulk-lane <to> <0x selector> <maxBytes> <maxGas> <maxTxs> <bodyBlocks> | set-bulk-lane none
+  orange relay --config <relay.json> [--once [--timeout <s>]]
   orange doctor [--rpc 127.0.0.1:8545] [--max-head-age <s>] [--max-finality-lag <blocks>] [--min-peers <n>] [--max-mempool <txs>] [--max-call-ms <ms>]
   orange upgrade --kernel <kernel.elf|kernel.orange> (--key <64 hex> | --key-file <path>) [--rpc 127.0.0.1:8545] [--delay <blocks>] [--required-gates <g,g,...>] [--timeout <s>]
   orange devnet init --dir <dir> --kernel <kernel.elf|kernel.orange> [--validators 4] [--chain-id 1337] [--slot-ms 400] [--epoch-blocks 20] [--dkg-phase-blocks 5] [--upgrade-delay 2] [--host 127.0.0.1] [--p2p-port 30301] [--rpc-port 8545] [--seed <64 hex>] [--governance-key <64 hex>] [--force]
@@ -663,6 +665,18 @@ fn unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Runs the command line; the exit code: 0 but for `orange relay --once`,
+/// which tells more (see [`relay`]).
+///
+/// # Errors
+/// As [`run`]; the caller exits with 2.
+pub fn command(args: &[String]) -> Result<u8, String> {
+    if args.get(1).map(String::as_str) == Some("relay") {
+        return relay::run(args);
+    }
+    run(args).map(|()| 0)
 }
 
 /// Runs the command line. Returns when `--blocks` blocks have been produced
