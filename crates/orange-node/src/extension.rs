@@ -283,9 +283,14 @@ impl<S: Storage> Extension<S> for NodeExtension {
                 ctx.charge(100 + per_32(a3))?;
                 let key = read(ctx, a0, a1)?;
                 let value = read(ctx, a2, a3)?;
-                services.persist_writes.push((key.clone(), value.clone()));
-                let old = services.persisted.insert(key.clone(), value);
-                services.persist_undo.push((key, old));
+                // What is there already is not written to disk again: the
+                // driver sets a proposal both when it comes and when it is
+                // finalized, and one can be megabytes.
+                if services.persisted.get(&key) != Some(&value) {
+                    services.persist_writes.push((key.clone(), value.clone()));
+                    let old = services.persisted.insert(key.clone(), value);
+                    services.persist_undo.push((key, old));
+                }
                 ctx.set(Reg::A0, 0);
             }
             h if h == Handle::PersistGet as u32 => {

@@ -763,6 +763,13 @@ fn a_store_keeps_the_driver_state_across_a_restart() {
         std::fs::read(dir.join(orange_node::store::STATE_FILE)).unwrap(),
         node.persisted_driver_state.clone().unwrap()
     );
+    // The driver set the block's proposal when it made it and again when it
+    // finalized it: the journal has it once (spec 22 §8.1).
+    let journal = std::fs::read(dir.join(orange_node::store::JOURNAL_FILE)).unwrap();
+    let proposals: Vec<_> = node.persisted().into_keys().collect();
+    let proposals = proposals.iter().filter(|k| k.starts_with(b"prop/"));
+    let times = |key: &[u8]| journal.windows(key.len()).filter(|w| *w == key).count();
+    assert_eq!(proposals.map(|k| times(k)).collect::<Vec<_>>(), [1]);
     drop(node);
     // A fresh process over the same directory resumes in the view it left,
     // with its tables (its own proposals among them), and goes on.
