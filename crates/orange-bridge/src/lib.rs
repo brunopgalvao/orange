@@ -25,6 +25,9 @@
 //!   adds on top of both channels: its messages, the addresses of wrapped
 //!   tokens, and the calls of users, owners and relayers.
 //!
+//! - **Messages between orange chains.** [`messages`] holds the messages,
+//!   slots, proofs and calls of spec 26, which `orange relay` carries.
+//!
 //! [`verifier_args`], [`light_client_args`], [`verifier_v2_args`],
 //! [`light_client_v2_args`] and [`InboxConfig`] encode the constructor
 //! arguments of the contracts in `contracts/`.
@@ -32,6 +35,7 @@
 #![forbid(unsafe_code)]
 
 pub mod abi;
+pub mod messages;
 pub mod tokens;
 
 use std::fmt;
