@@ -22,7 +22,7 @@ use orange_abi::chain::consensus::{
 use orange_abi::chain::{
     AheadSigned, BLOCK_GAS_LIMIT, BlockHeader, Certificate, ConsensusMessage, Evidence,
     GenesisParams, LiveSigner, Participation, Proposal, Signature, SignedHash, SignedVote,
-    SigningGuard, SimplexState, SyncRequest, SyncResponse, keys,
+    SigningGuard, SimplexState, SyncParts, SyncRequest, SyncResponse, keys, proposal_hash,
 };
 use orange_abi::codec::Seq;
 use orange_abi::staking::{MAX_DKG, PartialShare, epoch_end, epoch_of, first_view, view_epoch};
@@ -88,6 +88,11 @@ const GUARD_KEY: &[u8] = b"simplex/guard";
 const LIVE_CAP: usize = 256;
 const ZERO: Hash = [0; 32];
 
+/// The hash of `p` (spec 08 §4), which votes sign and parents link to.
+fn hash_of(p: &Proposal) -> Hash {
+    proposal_hash(&state::keccak256, p)
+}
+
 /// The block the host executes for finalized proposal `p`.
 fn block_of(p: Proposal) -> Block {
     let header = BlockHeader {
@@ -136,14 +141,15 @@ fn anchored(p: &Proposal) -> bool {
 }
 
 /// `query::FINALITY_PROOF` (spec 17 §5): the threshold certificate this
-/// node stored for `height` and the encoded proposal it certifies.
+/// node stored for `height` and the hash preimage of the proposal it
+/// certifies, all a light client needs of it.
 pub fn finality_proof(height: u64) -> Option<FinalityProof> {
     let certificate = persist::get_raw(&key(b"bcert/", &[&height.to_le_bytes()]))?;
     let hash = orange_abi::rotation::threshold_certificate(&certificate)?.block_hash;
-    let proposal = persist::get_raw(&key(b"prop/", &[&hash]))?;
+    let proposal = Ctx::proposal(&hash)?;
     Some(FinalityProof {
         certificate,
-        proposal,
+        proposal: proposal.hash_preimage(&state::keccak256).to_vec(),
     })
 }
 
@@ -544,7 +550,7 @@ impl Ctx {
             persist::set(ENTRY_KEY, &certificate);
             self.s.tip_view = head.view;
             self.s.tip_height = head.height;
-            self.s.tip_hash = state::keccak256(&head.to_bytes());
+            self.s.tip_hash = hash_of(&head);
             self.s.tip_timestamp_ms = head.timestamp_ms;
         }
         let view = first_view(epoch);
@@ -632,12 +638,7 @@ impl Ctx {
             ConsensusMessage::Propose {
                 proposal,
                 signature,
-            } => self.signer(
-                KIND_PROPOSE,
-                proposal.view,
-                &state::keccak256(&proposal.to_bytes()),
-                signature,
-            ),
+            } => self.signer(KIND_PROPOSE, proposal.view, &hash_of(proposal), signature),
             ConsensusMessage::Vote {
                 view,
                 hash,
@@ -771,7 +772,7 @@ impl Ctx {
             }
             proposal.dkg = dkg::for_proposal(MAX_PROPOSAL_BYTES - encoded_len(&proposal));
         }
-        let hash = state::keccak256(&proposal.to_bytes());
+        let hash = hash_of(&proposal);
         let Some(signature) = self.sign(KIND_PROPOSE, view, &hash) else {
             return;
         };
@@ -887,7 +888,7 @@ impl Ctx {
                 let Some(set) = self.set_for(view) else {
                     return;
                 };
-                let hash = state::keccak256(&proposal.to_bytes());
+                let hash = hash_of(&proposal);
                 let proposer = leader(view, set.len()) as u32;
                 if self.verify(KIND_PROPOSE, view, &hash, &signature) != Some(proposer) {
                     return;
@@ -1428,7 +1429,7 @@ impl Ctx {
             return;
         }
         if let Some(p) = &proposal
-            && (!names_proposal || p.view != view || state::keccak256(&p.to_bytes()) != hash)
+            && (!names_proposal || p.view != view || hash_of(p) != hash)
         {
             return;
         }
@@ -1776,7 +1777,7 @@ impl Ctx {
     /// never finalized as blocks.
     fn adopt(&mut self, chain: Vec<Proposal>, certificate: &Certificate, threshold: Option<&[u8]>) {
         for p in chain {
-            let hash = state::keccak256(&p.to_bytes());
+            let hash = hash_of(&p);
             Self::store_proposal(&hash, &p);
             if self.is_suffix(&p)
                 || self
@@ -1827,11 +1828,13 @@ impl Ctx {
     fn recover_log(&mut self, from: u64, to: u64) {
         for height in from..=to {
             let h = height.to_le_bytes();
-            let Some(bytes) = state::get_long(&key(LOG_PROPOSAL, &[&h])) else {
+            let Some(p) = state::get_long(&key(LOG_PROPOSAL, &[&h]))
+                .and_then(|bytes| Proposal::from_bytes(&bytes).ok())
+            else {
                 continue;
             };
-            let hash = state::keccak256(&bytes);
-            persist::set_raw(&key(b"prop/", &[&hash]), &bytes);
+            let hash = hash_of(&p);
+            Self::store_proposal(&hash, &p);
             persist::set(&key(b"final/", &[&h]), &hash);
             let certificate = state::get::<Certificate>(&key(LOG_CERTIFICATE, &[&h]));
             if let Some(certificate) = &certificate {
@@ -1846,9 +1849,7 @@ impl Ctx {
             let Some(certificate) = certificate else {
                 continue;
             };
-            if self.s.tip_height < height
-                && let Ok(p) = Proposal::from_bytes(&bytes)
-            {
+            if self.s.tip_height < height {
                 persist::set(TIP_KEY, &certificate);
                 self.s.tip_view = self.s.tip_view.max(p.view);
                 self.s.tip_height = p.height;
@@ -2059,17 +2060,20 @@ impl Ctx {
             return;
         }
         self.s.sync_pending = false;
-        let Ok(response) = SyncResponse::from_bytes(payload) else {
+        let Ok(response) = SyncParts::read(payload, self.params.max_txs as usize) else {
             return;
         };
         let Some(certificate) = response.certificate else {
             return;
         };
-        let proposals = response.proposals.0;
-        let Some(last) = proposals.last() else { return };
-        if certificate.kind != KIND_FINALIZE
-            || state::keccak256(&last.to_bytes()) != certificate.hash
-        {
+        let Some((last, below)) = response.proposals.split_last() else {
+            return;
+        };
+        let Ok(head) = Proposal::from_bytes(last) else {
+            return;
+        };
+        let last = &head;
+        if certificate.kind != KIND_FINALIZE || hash_of(last) != certificate.hash {
             return;
         }
         if !self.verified(
@@ -2083,16 +2087,30 @@ impl Ctx {
         let threshold = !self.is_suffix(last)
             && dkg::certifies(self.chain_id, &response.threshold, last, &certificate.hash);
         let current = self.view_epoch(certificate.view) == self.epoch;
-        let mut parent = self.finalized_hash();
-        let mut height = self.s.finalized_height;
-        for p in &proposals {
-            if p.parent != parent || p.height != height + 1 {
+        // There is one proposal for each height from this node's head to the
+        // batch's, and they are decoded from the top down, each only once the
+        // one above it has the hash the votes vouch for: what they do not
+        // finalize costs one proposal's decoding at most (spec 08 §7a).
+        let height = head.height;
+        if height.checked_sub(below.len() as u64 + 1) != Some(self.s.finalized_height) {
+            return;
+        }
+        let mut proposals = alloc::vec![head.clone()];
+        let mut above = (head.parent, height);
+        for bytes in below.iter().rev() {
+            let Ok(p) = Proposal::from_bytes(bytes) else {
+                return;
+            };
+            if hash_of(&p) != above.0 || p.height + 1 != above.1 {
                 return;
             }
-            parent = state::keccak256(&p.to_bytes());
-            height = p.height;
+            above = (p.parent, p.height);
+            proposals.push(p);
         }
-        let head = last.clone();
+        if above.0 != self.finalized_hash() {
+            return;
+        }
+        proposals.reverse();
         self.adopt(
             proposals,
             &certificate,

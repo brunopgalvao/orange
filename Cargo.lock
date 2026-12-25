@@ -2210,6 +2210,7 @@ dependencies = [
  "orange-vm",
  "p256",
  "proptest",
+ "serde_json",
  "sha2 0.10.9",
 ]
 

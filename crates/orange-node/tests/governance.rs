@@ -38,7 +38,7 @@ use orange_upgrade::{Action, query};
 use orange_vm::status::Termination;
 use support::{
     CHAIN_ID, ETHER, SLOT_MS, STAGE_GAS, Wallet, alice, governance, include, keys, run_until,
-    stage_actions, tiny_kernel, v1, v2,
+    seed_state, stage_actions, tiny_kernel, v1, v2,
 };
 
 const COUNTER_ELF: &[u8] = include_bytes!("fixtures/counter.elf");
@@ -1452,6 +1452,48 @@ fn one_validator_meets_the_bounds_and_the_gas() {
         "nothing executed"
     );
     assert_eq!(gov_status(&mut node).next_id, 17);
+}
+
+/// The voters of a proposal have no bound, since a long vote spans many
+/// validator sets, so past 2 047 of them the list is kept in pieces (spec 15
+/// §7.1), and pruning the proposal finds every vote and every piece. Before,
+/// the host refused the longer list and the vote stayed in state for good.
+#[test]
+fn more_voters_than_one_value_lists_are_all_pruned() {
+    let earlier: Vec<[u8; 32]> = (0..2_047u32).map(|i| keccak256(&i.to_be_bytes())).collect();
+    let full = Seq(earlier.clone()).to_bytes();
+    assert!(full.len() <= modules::MAX_VALUE_LEN);
+    let mut writes = vec![modules::Write {
+        key: gov::keys::voters(1),
+        value: Some(full),
+    }];
+    let vote_by = |id: &[u8; 32]| modules::Write {
+        key: gov::keys::vote(1, id),
+        value: Some(vec![1]),
+    };
+    writes.extend([&earlier[0], &earlier[2_046]].map(vote_by));
+    let mut genesis = staked_with(1, single(4), &[], false);
+    seed_state(&mut genesis, [0x48; 20], writes);
+    let mut node = start(&genesis);
+    let mut v0 = Sender::new(Wallet::from_key(keys(1)[0].clone()));
+    let action = Call::SetGuardian {
+        guardian: [0xAB; 20],
+    }
+    .encode();
+    for call in [submit(GOVERNANCE_ADDRESS, &action), vote(1, true)] {
+        assert_eq!(include(&mut node, &v0.call(&call, 0)).status, 1);
+    }
+    let entries = |node: &Node, key: &[u8]| node.state_scan(key).len();
+    let (list, votes) = (gov::keys::voters(1), b"gov/vote/".as_slice());
+    let stored = orange_abi::pieces::read(&list, |k| node.state_get(k)).unwrap();
+    let listed = Seq::<[u8; 32]>::from_bytes(&stored).unwrap().0;
+    assert_eq!(listed[..2_047], earlier);
+    assert_eq!(listed[2_047..], [orange_node::validator_id(&keys(1)[0])]);
+    assert_eq!((entries(&node, &list), entries(&node, votes)), (2, 3));
+    let expires = view(&mut node, 1).unwrap().proposal.expires_at;
+    reach(&mut node, expires + 1);
+    assert!(view(&mut node, 1).is_none());
+    assert_eq!((entries(&node, &list), entries(&node, votes)), (0, 0));
 }
 
 #[test]

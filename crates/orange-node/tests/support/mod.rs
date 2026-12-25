@@ -7,10 +7,11 @@
 use std::sync::OnceLock;
 
 use k256::ecdsa::SigningKey;
-use orange_abi::Encode;
 use orange_abi::chain::{Allocation, GenesisParams, Receipt, UpgradeParams};
 use orange_abi::codec::Seq;
-use orange_abi::types::Genesis;
+use orange_abi::modules::{ModuleCall, ModuleOutput, Write, capability, status};
+use orange_abi::types::{Genesis, ModuleInstall};
+use orange_abi::{Decode, Encode};
 use orange_host::hash::keccak256;
 use orange_node::{Node, Sim};
 use orange_rlp::{encode_bytes, encode_list, encode_uint};
@@ -67,11 +68,20 @@ impl Wallet {
 
     /// A legacy EIP-155 transaction with gas price zero.
     pub fn tx(&self, nonce: u64, to: [u8; 20], value: u128, gas: u64, data: &[u8]) -> Vec<u8> {
+        self.legacy(nonce, &to, value, gas, data)
+    }
+
+    /// The same, creating a contract from `init`.
+    pub fn create(&self, nonce: u64, gas: u64, init: &[u8]) -> Vec<u8> {
+        self.legacy(nonce, &[], 0, gas, init)
+    }
+
+    fn legacy(&self, nonce: u64, to: &[u8], value: u128, gas: u64, data: &[u8]) -> Vec<u8> {
         let fields = |out: &mut Vec<u8>| {
             encode_uint(u128::from(nonce), out);
             encode_uint(0, out);
             encode_uint(u128::from(gas), out);
-            encode_bytes(&to, out);
+            encode_bytes(to, out);
             encode_uint(value, out);
             encode_bytes(data, out);
         };
@@ -298,4 +308,51 @@ pub fn staking_genesis(validators: &[SigningKey]) -> Genesis {
         params: params.to_bytes(),
         validators: set.to_bytes(),
     }
+}
+
+/// Has `genesis` start with `writes` in chain state, whole keys and all: a
+/// privileged module at `address` whose `init` answers its argument, an
+/// encoded output, makes them as it is installed.
+pub fn seed_state(genesis: &mut Genesis, address: [u8; 20], writes: Vec<Write>) {
+    let init = ModuleOutput {
+        status: status::RETURN,
+        data: vec![],
+        writes: Seq(writes),
+    }
+    .to_bytes();
+    let input = ModuleCall::Init { arg: init.clone() }.to_bytes().len();
+    let mut b = ModuleBuilder::new();
+    let (read, output) = (b.import("input_read"), b.import("output_write"));
+    let li = |rd: Reg, n: usize| Instruction::Li {
+        rd,
+        imm: i64::try_from(n).unwrap(),
+    };
+    let buffer = Instruction::Li {
+        rd: Reg::A0,
+        imm: i64::from(b.layout.stack_base),
+    };
+    b.block(&[
+        buffer,
+        li(Reg::A1, input - init.len()),
+        li(Reg::A2, init.len()),
+        Instruction::Ecall { import: read },
+        buffer,
+        li(Reg::A1, init.len()),
+        Instruction::Ecall { import: output },
+        Instruction::Halt,
+    ]);
+    let code = b.export("main", 0).build();
+    genesis.modules.0.push(ModuleInstall {
+        address,
+        code_hash: keccak256(&code),
+        capabilities: capability::PRIVILEGED,
+        init,
+    });
+    let mut params = GenesisParams::from_bytes(&genesis.params).unwrap();
+    params.allocations.0.push(Allocation {
+        address,
+        code,
+        ..Allocation::default()
+    });
+    genesis.params = params.to_bytes();
 }

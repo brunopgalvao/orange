@@ -1,7 +1,7 @@
 //! The bridge relayer's methods (spec 17 §7) on a one-validator chain that
 //! generates its threshold key: no certificate before the key, then a
-//! certificate with its proposal and `submit` calldata, the proof of an
-//! outbox slot against the anchored state root, the outbox's rejection
+//! certificate with its proposal's hash preimage and `submit` calldata, the
+//! proof of an outbox slot against the anchored state root, the outbox's rejection
 //! text, and the handoffs of a key that rotates every epoch.
 
 mod common;
@@ -13,6 +13,7 @@ use orange_abi::chain::{Allocation, GenesisParams, Validator, ValidatorSet};
 use orange_abi::codec::Seq;
 use orange_abi::staking::{StakingParams, ValidatorKey};
 use orange_abi::types::Genesis;
+use orange_host::hash::keccak256;
 use orange_node::keystore::encryption_key;
 use orange_node::{Node, NodeConfig, validator_id};
 use orange_rpc::Rpc;
@@ -134,6 +135,10 @@ fn a_relayer_gets_certificates_and_outbox_proofs() {
             .len(),
         97
     );
+    // What a relayer submits hashes to the block hash the certificate names.
+    let preimage = parse_hex(proof["proposal"].as_str().unwrap()).unwrap();
+    assert_eq!(preimage.len(), 192);
+    assert_eq!(proof["blockHash"], json!(data(&keccak256(&preimage))));
     assert_eq!(
         parse_hex(proof["signature"].as_str().unwrap())
             .unwrap()

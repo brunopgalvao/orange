@@ -67,6 +67,9 @@ struct InFlight {
     wire: Wire,
 }
 
+/// What a node keeps of its driver over a restart: its tables and its state.
+type DriverRecords = (BTreeMap<Vec<u8>, Vec<u8>>, Option<Vec<u8>>);
+
 /// The simulated network.
 pub struct Sim {
     /// The nodes; validators first, in validator-set order, then observers.
@@ -211,7 +214,27 @@ impl Sim {
         kernel: &[u8],
         genesis: &Genesis,
     ) -> Result<(), NodeError> {
-        self.restart(index, kernel, genesis, true)
+        let old = &self.nodes[index];
+        let records = (old.persisted(), old.persisted_driver_state.clone());
+        self.restart(index, kernel, genesis, records)
+    }
+
+    /// [`Sim::revive`] with the driver's `tables` and `state` as given in
+    /// place of what the node last had: a process that died between writing
+    /// a block to its chain store and writing the driver's records (spec 22
+    /// §5).
+    ///
+    /// # Errors
+    /// Whatever reopening the node reports.
+    pub fn revive_with_records(
+        &mut self,
+        index: usize,
+        kernel: &[u8],
+        genesis: &Genesis,
+        tables: BTreeMap<Vec<u8>, Vec<u8>>,
+        state: Option<Vec<u8>>,
+    ) -> Result<(), NodeError> {
+        self.restart(index, kernel, genesis, (tables, state))
     }
 
     /// Restarts a crashed node with the same key but nothing it persisted,
@@ -225,7 +248,7 @@ impl Sim {
         kernel: &[u8],
         genesis: &Genesis,
     ) -> Result<(), NodeError> {
-        self.restart(index, kernel, genesis, false)
+        self.restart(index, kernel, genesis, (BTreeMap::new(), None))
     }
 
     /// Replaces node `index` by one that starts from `snapshot` (spec 22 §7)
@@ -387,15 +410,10 @@ impl Sim {
         index: usize,
         kernel: &[u8],
         genesis: &Genesis,
-        keep: bool,
+        (persisted, resumed): DriverRecords,
     ) -> Result<(), NodeError> {
         let old = &self.nodes[index];
         let key = self.ids[index];
-        let (persisted, resumed) = if keep {
-            (old.persisted(), old.persisted_driver_state.clone())
-        } else {
-            (BTreeMap::new(), None)
-        };
         let config = NodeConfig {
             now_ms: self.now_ms,
             key: old.services_key(),

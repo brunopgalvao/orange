@@ -1054,12 +1054,15 @@ impl Node {
         let logged = orange_abi::pieces::read(&at(orange_store::snapshot::LOG_PROPOSAL), |key| {
             self.state_get(key)
         });
-        let Some(proposal) = logged.filter(|_| !held) else {
+        let Some(proposal) = logged
+            .filter(|_| !held)
+            .and_then(|b| orange_abi::chain::Proposal::from_bytes(&b).ok())
+        else {
             return;
         };
-        let hash = keccak256(&proposal);
+        let hash = orange_abi::chain::proposal_hash(&keccak256, &proposal);
         let mut writes = vec![
-            ([b"prop/".as_slice(), &hash].concat(), proposal),
+            ([b"prop/".as_slice(), &hash].concat(), proposal.to_bytes()),
             (final_key, hash.to_vec()),
         ];
         writes.extend(

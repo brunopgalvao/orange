@@ -11,7 +11,7 @@ use orange_abi::chain::consensus::{
 };
 use orange_abi::chain::{
     AheadSigned, Allocation, Certificate, ConsensusMessage, Evidence, GenesisParams, Proposal,
-    Signature, SignedHash, SignedVote, SimplexState, SyncResponse, keys,
+    Signature, SignedHash, SignedVote, SimplexState, SyncResponse, keys, proposal_hash,
 };
 use orange_abi::codec::Seq;
 use orange_abi::types::Genesis;
@@ -440,7 +440,7 @@ fn finalize(key: &SigningKey, view: u64, hash: [u8; 32]) -> Vec<u8> {
 }
 
 fn propose(key: &SigningKey, proposal: Proposal) -> Vec<u8> {
-    let hash = keccak256(&proposal.to_bytes());
+    let hash = proposal_hash(&keccak256, &proposal);
     let signature = signed(key, KIND_PROPOSE, proposal.view, hash).signature;
     ConsensusMessage::Propose {
         proposal,
@@ -643,7 +643,7 @@ fn a_laggard_is_answered_once_per_view() {
     assert_ne!(certificate.hash, [0; 32]);
     assert!(certificate.votes.0.len() >= quorum(4));
     assert_eq!(
-        keccak256(&proposal.as_ref().unwrap().to_bytes()),
+        proposal_hash(&keccak256, proposal.as_ref().unwrap()),
         certificate.hash
     );
     // The same peer gets nothing more in this view, whatever stale message it sends.
@@ -740,7 +740,7 @@ fn a_skipped_view_forwards_the_tip_with_the_timeout_certificate() {
         panic!("{sent:?}")
     };
     assert_eq!(tip.hash, simplex(&sim, 0).tip_hash);
-    assert_eq!(keccak256(&proposal.to_bytes()), tip.hash);
+    assert_eq!(proposal_hash(&keccak256, proposal), tip.hash);
     let ConsensusMessage::Certificate {
         certificate: skip,
         proposal: None,
@@ -800,7 +800,7 @@ fn forwarded_certificates_are_checked() {
         timestamp_ms: now,
         ..Proposal::default()
     };
-    let hash = keccak256(&proposal.to_bytes());
+    let hash = proposal_hash(&keccak256, &proposal);
     let forged = Proposal {
         timestamp_ms: now + 1,
         ..proposal.clone()
@@ -866,7 +866,7 @@ fn forwarded_certificates_are_checked() {
     assert!(!holds_proposal(&sim.nodes[0], &hash));
     assert!(!holds_proposal(
         &sim.nodes[0],
-        &keccak256(&forged.to_bytes())
+        &proposal_hash(&keccak256, &forged)
     ));
     // A quorum of timeout votes for a later view moves node 0 straight past it.
     sim.nodes[0]
@@ -1088,7 +1088,7 @@ fn equivocations_inside_certificates_are_detected() {
         timestamp_ms: 10_000 + SLOT_MS,
         ..Proposal::default()
     };
-    let hash = keccak256(&block.to_bytes());
+    let hash = proposal_hash(&keccak256, &block);
     // A proposal two heights ahead makes node 1 ask its sender for the blocks between.
     let ahead = Proposal {
         view: 1,
@@ -1426,7 +1426,7 @@ fn a_finalize_quorum_off_the_finalized_head_finalizes_nothing() {
             timestamp_ms: 10_000 + SLOT_MS,
             ..Proposal::default()
         };
-        let hash = keccak256(&proposal.to_bytes());
+        let hash = proposal_hash(&keccak256, &proposal);
         let proposer = leader(view, 4);
         node.deliver(
             validator_id(&keys[proposer]),
@@ -1545,7 +1545,7 @@ fn a_leader_makes_a_node_store_one_bounded_proposal_per_near_view() {
             txs: Seq(txs),
             ..Proposal::default()
         };
-        let hash = keccak256(&proposal.to_bytes());
+        let hash = proposal_hash(&keccak256, &proposal);
         let by = leader(view, 4);
         node.deliver(from(by), TOPIC, propose(&keys[by], proposal))
             .unwrap();
@@ -1584,7 +1584,7 @@ fn a_leader_makes_a_node_store_one_bounded_proposal_per_near_view() {
     let by = leader(view, 4);
     let now = node.now_ms();
     let (one, two) = (proposal(now), proposal(now + 1));
-    let hash = keccak256(&two.to_bytes());
+    let hash = proposal_hash(&keccak256, &two);
     for p in [one, two.clone()] {
         node.deliver(from(by), TOPIC, propose(&keys[by], p))
             .unwrap();
@@ -1698,7 +1698,7 @@ fn a_held_proposal_gets_its_vote_once_it_can() {
         timestamp_ms: now,
         ..Proposal::default()
     };
-    let h1 = keccak256(&p1.to_bytes());
+    let h1 = proposal_hash(&keccak256, &p1);
     let p2 = Proposal {
         view: 3,
         height: 2,
@@ -1706,7 +1706,7 @@ fn a_held_proposal_gets_its_vote_once_it_can() {
         timestamp_ms: now + 1,
         ..Proposal::default()
     };
-    let h2 = keccak256(&p2.to_bytes());
+    let h2 = proposal_hash(&keccak256, &p2);
     let p3 = Proposal {
         view: 4,
         height: 3,
@@ -1783,7 +1783,7 @@ fn a_leader_behind_the_tip_is_sent_the_tip() {
         timestamp_ms: now,
         ..Proposal::default()
     };
-    let h1 = keccak256(&p1.to_bytes());
+    let h1 = proposal_hash(&keccak256, &p1);
     node.deliver(from(1), TOPIC, propose(&keys[1], p1.clone()))
         .unwrap();
     for i in [1, 2] {
@@ -1892,7 +1892,7 @@ fn a_leader_restarted_after_an_untimely_proposal_does_not_propose_again() {
         timestamp_ms: sim.nodes[0].now_ms() + 1_500,
         ..Proposal::default()
     };
-    let hash = keccak256(&ahead.to_bytes());
+    let hash = proposal_hash(&keccak256, &ahead);
     let late = ConsensusMessage::Certificate {
         certificate: Certificate {
             kind: KIND_VOTE,
@@ -2159,7 +2159,7 @@ fn a_held_vote_that_completes_a_quorum_notarizes() {
         timestamp_ms: now,
         ..Proposal::default()
     };
-    let h1 = keccak256(&p1.to_bytes());
+    let h1 = proposal_hash(&keccak256, &p1);
     let p2 = Proposal {
         view: 3,
         height: 2,
@@ -2167,7 +2167,7 @@ fn a_held_vote_that_completes_a_quorum_notarizes() {
         timestamp_ms: now + 1,
         ..Proposal::default()
     };
-    let h2 = keccak256(&p2.to_bytes());
+    let h2 = proposal_hash(&keccak256, &p2);
     node.deliver(from(1), TOPIC, propose(&keys[1], p1)).unwrap();
     // The proposal of view 3 and two votes for it arrive while node 3 is in view 2.
     node.deliver(from(2), TOPIC, propose(&keys[2], p2)).unwrap();
@@ -2228,7 +2228,7 @@ fn tip_fetching_messages_are_checked_and_bounded() {
         panic!("{sent:?}")
     };
     assert_eq!(certificate.hash, st.tip_hash);
-    assert_eq!(keccak256(&tip.to_bytes()), st.tip_hash);
+    assert_eq!(proposal_hash(&keccak256, tip), st.tip_hash);
     // Once per peer per view: again, or after a stale vote, nothing more.
     sim.nodes[0]
         .deliver(asker, TOPIC, fetch(&keys[2], view).to_bytes())
@@ -2322,7 +2322,7 @@ fn tip_fetching_messages_are_checked_and_bounded() {
     );
     assert!(holds_proposal(
         node,
-        &keccak256(&lacking(v, unknown, st1.tip_height + 2).to_bytes())
+        &proposal_hash(&keccak256, &lacking(v, unknown, st1.tip_height + 2))
     ));
 }
 
@@ -2353,7 +2353,7 @@ fn finalize_big(
             txs: Seq(vec![vec![0xAB; bytes / 8]; 8]),
             ..Proposal::default()
         };
-        let hash = keccak256(&proposal.to_bytes());
+        let hash = proposal_hash(&keccak256, &proposal);
         let leader = &keys[leader(view, keys.len())];
         node.deliver(validator_id(leader), TOPIC, propose(leader, proposal))
             .unwrap();
@@ -2397,7 +2397,7 @@ fn shape(answer: &SyncResponse) -> (Vec<u64>, usize, bool) {
     let proposals = &answer.proposals.0;
     let bytes = proposals.iter().map(|p| p.to_bytes().len()).sum();
     let certified = answer.certificate.as_ref().map(|c| c.hash)
-        == proposals.last().map(|p| keccak256(&p.to_bytes()));
+        == proposals.last().map(|p| proposal_hash(&keccak256, p));
     (
         proposals.iter().map(|p| p.height).collect(),
         bytes,
@@ -2444,6 +2444,85 @@ fn sync_answers_are_cut_back_to_fit_a_frame() {
     assert!(certified);
 }
 
+/// Has `node` ask for blocks, by a proposal far above its tip, and answers it
+/// with `payload`: its finalized height then.
+fn take_answer(node: &mut Node, keys: &[SigningKey], payload: Vec<u8>) -> u64 {
+    use orange_abi::types::Input;
+    let state = node.simplex_state().unwrap();
+    let leader = &keys[leader(state.view, keys.len())];
+    let far = Proposal {
+        view: state.view,
+        height: state.tip_height + 50,
+        ..Proposal::default()
+    };
+    node.deliver(validator_id(leader), TOPIC, propose(leader, far))
+        .unwrap();
+    let state = node.simplex_state().unwrap();
+    assert!(state.sync_pending);
+    let request_id = state.sync_request_id;
+    node.step(Input::Response {
+        request_id,
+        payload,
+    })
+    .unwrap();
+    assert!(!node.simplex_state().unwrap().sync_pending);
+    node.finalized_height().unwrap()
+}
+
+/// A sync answer is decoded no further than it is what the votes finalized
+/// (spec 08 §7a), and every honest one is taken, the longest included.
+/// Before, any peer asked for blocks could answer with a frame of empty
+/// transactions, which took the driver two dozen times its length in memory,
+/// a fault each.
+#[test]
+fn sync_answers_are_decoded_only_as_far_as_the_votes_vouch() {
+    let keys = keys(4);
+    let genesis = genesis(&keys, address(&keys[0]));
+    let open = || {
+        let mut node = Node::open(kernel_module(), &genesis, at(10_000)).unwrap();
+        node.start(None).unwrap();
+        node
+    };
+    let mut ahead = open();
+    // Five blocks of nearly 2 MiB under one certificate, longer than `SYNC_BYTES`.
+    finalize_big(&mut ahead, &keys, 1..=5, (2 << 20) - 4_096, true);
+    let honest = sync_answer(&mut ahead, 1);
+    let (heights, bytes, _) = shape(&honest);
+    assert!(heights == [1, 2, 3, 4, 5] && bytes > SYNC_BYTES);
+    let mut node = open();
+    let empty = |count: usize| Proposal {
+        txs: Seq(vec![Vec::new(); count]),
+        ..Proposal::default()
+    };
+    // A frame of empty transactions in one proposal, and in as many proposals
+    // as fit, of the most transactions a proposal has, under the real votes
+    // and over the real head.
+    let mut one = honest.clone();
+    one.proposals.0 = vec![empty(15 << 20)];
+    assert_eq!(take_answer(&mut node, &keys, one.to_bytes()), 0);
+    let mut many = honest.clone();
+    let head = many.proposals.0.pop().unwrap();
+    many.proposals.0 = vec![empty(8); (13 << 20) / empty(8).to_bytes().len()];
+    many.proposals.0.push(head);
+    // Decoding them all takes over twice this.
+    let budget = std::mem::replace(&mut node.kernel_gas, 1 << 29);
+    assert_eq!(take_answer(&mut node, &keys, many.to_bytes()), 0);
+    node.kernel_gas = budget;
+    // One block short at either end, or one that is not the parent the next names.
+    let changes: [fn(&mut Vec<Proposal>); 4] = [
+        |p| drop(p.remove(0)),
+        |p| drop(p.pop()),
+        |p| p[2].timestamp_ms += 1,
+        |p| p[0] = p[1].clone(),
+    ];
+    for change in changes {
+        let mut other = honest.clone();
+        change(&mut other.proposals.0);
+        assert_eq!(take_answer(&mut node, &keys, other.to_bytes()), 0);
+    }
+    assert_eq!(take_answer(&mut node, &keys, honest.to_bytes()), 5);
+}
+
 /// A node that dies part way through executing a batch finalized under one
 /// certificate comes back at the last block it executed, with that block as
 /// its tip, not the certificate's head under that block's height (spec 08
@@ -2479,7 +2558,7 @@ fn a_restart_inside_a_batch_takes_the_executed_block_as_the_tip() {
         timestamp_ms: third.tip_timestamp_ms + 1,
         ..Proposal::default()
     };
-    let hash = keccak256(&head.to_bytes());
+    let hash = proposal_hash(&keccak256, &head);
     let certificate = Certificate {
         kind: KIND_FINALIZE,
         view: head.view,
@@ -2568,7 +2647,7 @@ fn a_restart_keeps_the_newest_entry_certificate() {
             timestamp_ms: second.tip_timestamp_ms + 1,
             ..Proposal::default()
         };
-        let hash = keccak256(&third.to_bytes());
+        let hash = proposal_hash(&keccak256, &third);
         // It times out of three views before it hears of block 3, or notarizes it.
         let quorum_for = |node: &mut Node, view: u64, hash: [u8; 32]| {
             for key in &keys[..3] {

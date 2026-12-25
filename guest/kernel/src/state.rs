@@ -6,6 +6,7 @@ use orange_abi::chain::consensus::EVIDENCE_PAGE;
 use orange_abi::chain::{
     Account, BlockHeader, Evidence, GenesisParams, Receipt, ValidatorSet, keys,
 };
+use orange_abi::staking::MAX_REGISTERED;
 use orange_abi::types::{Address, Genesis, Hash};
 use orange_abi::{Decode, Encode, pieces};
 use orange_guest::host;
@@ -42,12 +43,15 @@ pub fn get_raw(key: &[u8]) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// Writes a raw value of at most 65 536 bytes. The host stores nothing longer
-/// (spec 05 §4.2) and nothing here says so: a record that can be longer goes
-/// through [`set_long`].
+/// Writes a raw value of at most 65 536 bytes, the most the host stores (spec
+/// 05 §4.2), and traps if the host refuses it: state without a record the
+/// kernel counts on is worse than no block. A trap while a block executes
+/// halts the chain, so nothing a transaction, a proposal or a peer can make
+/// longer than that may come here: it is bounded before it is written, or
+/// goes through [`set_long`] (spec 15 §7.1).
 pub fn set_raw(key: &[u8], value: &[u8]) {
     // SAFETY: valid pointers into our own buffers.
-    unsafe {
+    let status = unsafe {
         host::__orange_import_storage_set(
             key.as_ptr(),
             key.len() as u32,
@@ -55,6 +59,9 @@ pub fn set_raw(key: &[u8], value: &[u8]) {
             value.len() as u32,
         )
     };
+    if status != 0 {
+        orange_guest::trap();
+    }
 }
 
 /// Deletes a value.
@@ -151,9 +158,11 @@ pub fn put_block(header: &BlockHeader, hash: &Hash) {
 
 /// Stores a block's header and its index entries, and makes its hash the
 /// next block's parent. The genesis block's alone leaves the executed
-/// height unset: no block has executed yet (spec 20 §3.1).
+/// height unset: no block has executed yet (spec 20 §3.1). A header holds the
+/// hash of every transaction, so past about two thousand of them it is longer
+/// than one value.
 pub fn put_header(header: &BlockHeader, hash: &Hash) {
-    set(&block_key(header.height), header);
+    set_long(&block_key(header.height), &header.to_bytes());
     set_raw(
         &concat(keys::BLOCK_NUMBER, &header.height.to_be_bytes()),
         hash,
@@ -164,7 +173,8 @@ pub fn put_header(header: &BlockHeader, hash: &Hash) {
 
 /// Block header by height.
 pub fn block_by_number(height: u64) -> Option<BlockHeader> {
-    get(&block_key(height))
+    get_long(&block_key(height))
+        .map(|b| BlockHeader::from_bytes(&b).unwrap_or_else(|_| orange_guest::trap()))
 }
 
 /// The hash of the block at `height`, stored beside its header so that
@@ -270,7 +280,8 @@ pub fn repeats(mut ids: Vec<Hash>) -> bool {
 /// hold the allocations, and the bridge's namespace its state (spec 18 §4.1).
 ///
 /// Traps on a name that is not a chain name (spec 20 §3.4), on a validator
-/// set that lists an id twice (spec 15 §2), and on an account with storage but neither code nor nonce. revm leaves
+/// set that lists an id twice or more than `MAX_REGISTERED` (spec 15 §2), on
+/// code longer than one storage value, and on an account with storage but neither code nor nonce. revm leaves
 /// out EIP-7610, so a CREATE could land on such an account and its slots would
 /// show through the new contract; refusing it here keeps every account with
 /// storage out of a creation's reach (see `evm::commit`).
@@ -285,9 +296,12 @@ pub fn init(genesis: &Genesis) {
     let allocations = core::mem::take(&mut params.allocations.0);
     params.bridge_in = orange_abi::bridge_in::BridgeInParams::default();
     set(b"meta/params", &params);
-    // A validator listed twice would weigh and vote twice (spec 15 §2).
+    // A validator listed twice would weigh and vote twice, and the messages
+    // and records of consensus are bounded for a set of `MAX_REGISTERED`
+    // (spec 15 §2).
     if let Ok(set) = ValidatorSet::from_bytes(&genesis.validators)
-        && repeats(set.validators.0.iter().map(|v| v.id).collect())
+        && (set.validators.0.len() > MAX_REGISTERED
+            || repeats(set.validators.0.iter().map(|v| v.id).collect()))
     {
         orange_guest::trap();
     }

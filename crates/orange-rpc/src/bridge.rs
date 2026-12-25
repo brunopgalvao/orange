@@ -1,6 +1,6 @@
 //! The bridge's methods (spec 17 §7): what a relayer of the orange-to-Ethereum
 //! bridge needs from a node beside the Ethereum methods, a stored threshold
-//! certificate with the proposal it certifies, and the proof of an outbox
+//! certificate with the hash preimage of the proposal it certifies, and the proof of an outbox
 //! slot against the state root of a recent height.
 
 use orange_node::Node;
@@ -15,8 +15,9 @@ fn failed(e: orange_bridge::Error) -> RpcError {
 }
 
 /// `orange_getFinalityProof(height)`: the threshold certificate the node
-/// stored for `height`, the proposal it certifies, and the light client's
-/// `submit` calldata; `null` if the node stored none.
+/// stored for `height`, the 192-byte hash preimage of the proposal it
+/// certifies (spec 08 §4), and the light client's `submit` calldata; `null`
+/// if the node stored none.
 ///
 /// # Errors
 /// Invalid params, or a server error if the node fails or the stored

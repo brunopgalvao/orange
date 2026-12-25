@@ -182,7 +182,8 @@ fn proposal(height: u64, anchor: u64, root: [u8; 32]) -> Vec<u8> {
         txs: orange_abi::codec::Seq(vec![vec![0xC0; 3]]),
         ..Proposal::default()
     }
-    .to_bytes()
+    .hash_preimage(&keccak256)
+    .to_vec()
 }
 
 /// The finality proof of `proposal`: a version-2 certificate naming

@@ -141,6 +141,15 @@ fn a_snapshot_exports_verifies_round_trips_and_refuses_forgeries() {
         snapshot.header.links.0.len() as u64,
         anchoring.height - snapshot.header.height - 1
     );
+    // Every one of them carries a transaction, so that its hash is not that
+    // of its fixed fields alone.
+    let ends = [
+        &snapshot.header.anchor_proposal,
+        &snapshot.header.head_proposal,
+    ];
+    for proposal in ends.into_iter().chain(&snapshot.header.links.0) {
+        assert!(!Proposal::from_bytes(proposal).unwrap().txs.0.is_empty());
+    }
     // The entries are the committed state after the record's height, which
     // holds the record of the epoch before and Bob's balance then, in path
     // order.
@@ -335,6 +344,24 @@ fn a_snapshot_exports_verifies_round_trips_and_refuses_forgeries() {
             s.header.head_proposal = p.to_bytes();
         },
         "do not join the head to the anchoring proposal",
+    );
+    // Another transaction in the head, a link or the anchoring proposal.
+    let swap_tx = |bytes: &mut Vec<u8>| {
+        let mut p = Proposal::from_bytes(bytes).unwrap();
+        p.txs.0[0][3] ^= 1;
+        *bytes = p.to_bytes();
+    };
+    refused(
+        &|s| swap_tx(&mut s.header.head_proposal),
+        "do not join the head to the anchoring proposal",
+    );
+    refused(
+        &|s| swap_tx(&mut s.header.links.0[0]),
+        "do not join the head to the anchoring proposal",
+    );
+    refused(
+        &|s| swap_tx(&mut s.header.anchor_proposal),
+        "is not a quorum of the genesis set for the anchoring proposal",
     );
     refused(
         &|s| s.header.links.0.push(s.header.head_proposal.clone()),

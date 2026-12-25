@@ -240,4 +240,4 @@ Every message leaves one permanent slot on each side, and one more for a `reques
 
 Relayers MUST submit every handoff of the group key (spec 17 §5.3): a light client left behind past its key age can be deceived. `maxTtl` SHOULD be well below the key age, and `minTtl` above the verifier's delay, or a message can expire before its delivery is provable.
 
-`OrangeLightClientV2` takes a whole proposal, and nodes accept transactions of at most 128 KiB (spec 14). While every certified proposal of a chain is larger, no new root of it can be submitted, and its messages neither arrive nor time out.
+The size of a block does not matter here: `OrangeLightClientV2` is given the 192-byte preimage of a proposal's hash (08 §4, 17 §4), never its transactions.
