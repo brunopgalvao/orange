@@ -24,11 +24,15 @@ use std::collections::BTreeMap;
 
 use k256::ecdsa::SigningKey;
 use orange_abi::bridge::{Message, anchor};
+use orange_abi::bulk::{BulkLane, MIN_BODY_BLOCKS};
 use orange_abi::chain::consensus::{
     KIND_PROPOSE, MAX_PROPOSAL_BYTES, TOPIC, leader, signing_preimage,
 };
-use orange_abi::chain::{ConsensusMessage, Proposal, Receipt, Signature, proposal_hash};
+use orange_abi::chain::{
+    ConsensusMessage, GenesisParams, Proposal, Receipt, Signature, proposal_hash,
+};
 use orange_abi::codec::Seq;
+use orange_abi::governance::{Call, GOVERNANCE_ADDRESS};
 use orange_abi::rotation::keys as rotation_keys;
 use orange_abi::rotation::{
     ThresholdEvidence, certificate_bytes, certificate_message, rotation_message,
@@ -98,7 +102,7 @@ fn relay(
 }
 
 /// Four validators with stake whose epoch-0 DKG has adopted a key set, and
-/// `alice`, funded.
+/// `alice`, funded and the governance key.
 fn certifying_chain(epoch_blocks: u64, alice: &SigningKey) -> (Sim, Vec<SigningKey>) {
     certifying_chain_with(epoch_blocks, alice, &NodeConfig::default())
 }
@@ -120,7 +124,10 @@ fn certifying_chain_with(
         max_key_age: MAX_KEY_AGE,
         ..StakingParams::default()
     };
-    let genesis = genesis(&validators, &[address(alice)], SLOT_MS, Some(staking));
+    let mut genesis = genesis(&validators, &[address(alice)], SLOT_MS, Some(staking));
+    let mut params = GenesisParams::from_bytes(&genesis.params).unwrap();
+    params.upgrades.governance = address(alice);
+    genesis.params = params.to_bytes();
     let config = NodeConfig {
         now_ms: 10_000,
         ..template.clone()
@@ -669,6 +676,90 @@ fn a_certified_block_over_128_kib_is_submitted_by_its_preimage() {
         .unwrap()
         .unwrap();
     assert_eq!(root, header.state_root);
+}
+
+/// Uploads that fill the bulk lane (spec 06 §5.2) of 200 blocks, 256 KiB
+/// each, keep no certificate from a light client: it is told of the chain's
+/// progress every few blocks, all the way.
+#[test]
+fn a_light_client_advances_while_the_bulk_lane_is_full() {
+    const FULL: u64 = 200;
+    let alice = key(0x11);
+    let (mut sim, _) = certifying_chain(1_000, &alice);
+    for node in &mut sim.nodes {
+        node.set_backend(orange_host::Backend::Native);
+    }
+    let compressed = status(&mut sim, 0).group_key;
+    let mut eth = Eth::new();
+    let verifier = eth.deploy(
+        DEPLOYER,
+        &init_code("OrangeFinalityVerifierV2"),
+        &verifier_v2_args(CHAIN_ID),
+    );
+    let client = eth.deploy(
+        DEPLOYER,
+        &init_code("OrangeLightClientV2"),
+        &light_client_v2_args(
+            &verifier,
+            0,
+            &group_key(&compressed).unwrap(),
+            1_000,
+            MAX_KEY_AGE,
+            &LIGHT_CLIENT_OWNER,
+        ),
+    );
+    let mut data = vec![1, 2, 3, 4];
+    data.resize(4 + 65_536, 0xAB);
+    let upload = |nonce| tx(&alice, nonce, Some([0x77; 20]), 0, &data, 2_700_000);
+    let lane = BulkLane {
+        to: [0x77; 20],
+        selector: [1, 2, 3, 4],
+        // Of a nonce of two bytes; the first few are shorter.
+        max_bytes: 4 * u32::try_from(upload(1_000).len()).unwrap(),
+        max_gas: 4 * 2_700_000,
+        max_txs: 4,
+        body_blocks: MIN_BODY_BLOCKS,
+    };
+    let set = Call::Submit {
+        target: GOVERNANCE_ADDRESS,
+        data: Call::SetBulkLane { lane }.encode(),
+    }
+    .encode();
+    let set = tx(&alice, 0, Some(GOVERNANCE_ADDRESS), 0, &set, 200_000);
+    assert_eq!(included(&mut sim, &set).status, 1);
+
+    let (mut nonce, mut full, mut told) = (1, 0, Vec::new());
+    while full < FULL {
+        let hashes: Vec<[u8; 32]> = (nonce..nonce + 4)
+            .map(|nonce| sim.submit(0, &upload(nonce)).unwrap())
+            .collect();
+        nonce += 4;
+        let done = sim.run_until(40 * SLOT_MS, |s| {
+            s.nodes[0].receipt(&hashes[3]).unwrap().is_some()
+        });
+        assert!(done.unwrap());
+        let receipts: Vec<Receipt> = hashes
+            .iter()
+            .map(|hash| sim.nodes[0].receipt(hash).unwrap().unwrap())
+            .collect();
+        assert!(receipts.iter().all(|r| r.status == 1));
+        let height = receipts[3].height;
+        full += u64::from(receipts.iter().all(|r| r.height == height));
+        if full < 10 * (told.len() as u64 + 1) {
+            continue;
+        }
+        let certified = sim.run_until(20 * SLOT_MS, |s| {
+            finality_proof(&mut s.nodes[0], height).unwrap().is_some()
+        });
+        assert!(certified.unwrap(), "no certificate over block {height}");
+        let proof = finality_proof(&mut sim.nodes[0], height).unwrap().unwrap();
+        let submission = Submission::new(&proof).unwrap();
+        let accepted = eth.call(RELAYER, client, &submission.calldata());
+        assert!(accepted.success, "{accepted:?}");
+        told.push(submission.anchor_height);
+    }
+    assert_eq!(told.len(), 20);
+    assert!(told.windows(2).all(|w| w[0] < w[1]));
 }
 
 /// The kernel reads and hashes the whole proposal to answer with its

@@ -18,6 +18,7 @@ revm = { version = "43.0.3", default-features = false, features = ["std"] }
 sha2 = { version = "0.10", default-features = false }
 orange-ethlc = { path = "../orange-ethlc", features = ["testing"] }
 orange-fuzz = { path = "../orange-fuzz" }
+orange-host = { path = "../orange-host" }
 orange-recompile = { path = "../orange-recompile" }
 orange-rlp = { path = "../orange-rlp" }
 # The node's JSON-RPC, which a relayer of a live chain reads.

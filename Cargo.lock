@@ -2062,6 +2062,7 @@ dependencies = [
  "orange-bls",
  "orange-ethlc",
  "orange-fuzz",
+ "orange-host",
  "orange-node",
  "orange-recompile",
  "orange-rlp",
