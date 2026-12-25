@@ -53,7 +53,10 @@ fn the_writer() {
         store.seal(version, Some(&header)).unwrap();
         writeln!(out, "\nsealed {version}").unwrap();
         out.flush().unwrap();
-        store.prune(version.saturating_sub(WINDOW)).unwrap();
+        let oldest = version.saturating_sub(WINDOW);
+        store.prune(oldest).unwrap();
+        writeln!(out, "\npruned {oldest}").unwrap();
+        out.flush().unwrap();
         store.set(b"local/finalized", &version.to_be_bytes());
         store.flush().unwrap();
         version += 1;
@@ -68,6 +71,7 @@ fn a_killed_process_loses_no_sealed_block() {
     let mut state: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
     let mut states: BTreeMap<u64, Entries> = BTreeMap::new();
     let mut sealed = None;
+    let mut pruned = 0;
     for round in 0..ROUNDS {
         let mut writer = Command::new(std::env::current_exe().unwrap())
             .args(["the_writer", "--exact", "--nocapture"])
@@ -76,17 +80,30 @@ fn a_killed_process_loses_no_sealed_block() {
             .spawn()
             .unwrap();
         let mut lines = BufReader::new(writer.stdout.take().unwrap()).lines();
-        // A few blocks, or none, and then any moment of the next one.
-        let mut said = |blocks: usize| {
-            let numbers = lines.by_ref().map_while(Result::ok);
-            let numbers = numbers.filter_map(|l| l.strip_prefix("sealed ")?.parse::<u64>().ok());
-            numbers.take(blocks).last()
+        // What it says, up to a number of blocks sealed.
+        let mut listen = |mut blocks: usize| {
+            while blocks > 0
+                && let Some(Ok(line)) = lines.next()
+            {
+                let number = |what| line.strip_prefix(what)?.parse::<u64>().ok();
+                if let Some(version) = number("sealed ") {
+                    sealed = Some(version);
+                    blocks -= 1;
+                }
+                pruned = number("pruned ").unwrap_or(pruned);
+            }
         };
-        let first = said(rng.index(12));
-        std::thread::sleep(Duration::from_micros(rng.below(30_000)));
+        // A few blocks, or none, and then any moment of the next one; every
+        // third time, right after a seal, most often before its prune.
+        listen(rng.index(12));
+        if round % 3 == 0 {
+            listen(1);
+        } else {
+            std::thread::sleep(Duration::from_micros(rng.below(30_000)));
+        }
         writer.kill().unwrap();
         writer.wait().unwrap();
-        sealed = said(usize::MAX).or(first).or(sealed);
+        listen(usize::MAX);
 
         let store = DiskStore::open(&dir).unwrap();
         let Some((oldest, head)) = store.versions() else {
@@ -109,7 +126,10 @@ fn a_killed_process_loses_no_sealed_block() {
             }
             states.insert(version, state.clone().into_iter().collect());
         }
-        assert!(head - oldest <= WINDOW + 1);
+        // Nor does a prune that had returned come undone. The store may hold
+        // more than its window: every kill between a seal and its prune
+        // leaves one version more, until a prune comes through.
+        assert!((pruned..=head.saturating_sub(WINDOW)).contains(&oldest));
         for version in oldest..=head {
             assert_eq!(store.entries_at(version).unwrap(), states[&version]);
             let mut trie = Trie::new();

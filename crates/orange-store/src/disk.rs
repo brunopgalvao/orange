@@ -109,19 +109,17 @@ impl fmt::Display for StoreError {
         match self {
             StoreError::Db(why) => write!(f, "chain store: {why}"),
             StoreError::Format(found) => {
+                let way = if *found < FORMAT {
+                    ": to go on, stop the old host and join from a snapshot into a new data \
+                     directory (--sync-from-peers or --snapshot)"
+                } else {
+                    ""
+                };
                 write!(
                     f,
-                    "chain store: format {found}, this release reads format {FORMAT}; \
-                     the file is left as it was"
-                )?;
-                if *found < FORMAT {
-                    write!(
-                        f,
-                        ": to go on, stop the old host and join from a snapshot into a new \
-                         data directory (--sync-from-peers or --snapshot)"
-                    )?;
-                }
-                Ok(())
+                    "chain store: format {found}, this release reads format {FORMAT}; the file is \
+                     left as it was{way}"
+                )
             }
             StoreError::Corrupt(what) => write!(f, "chain store is corrupt: {what}"),
             #[cfg(any(test, feature = "fault-injection"))]
@@ -2237,6 +2235,29 @@ mod tests {
         s.seal(0, Some(&whole)).unwrap();
         audit(&s);
         assert_eq!(s.trie_at(0).unwrap().get(&[3]), whole.get(&[3]));
+    }
+
+    #[test]
+    fn a_scan_ends_with_its_prefix_in_the_buffer_and_among_the_deleted() {
+        let mut s = DiskStore::open(&scratch("scan")).unwrap();
+        let pair = |k: &[u8], v: &[u8]| (k.to_vec(), v.to_vec());
+        for key in [b"a/1", b"a/2", b"b/1"] {
+            s.set(key, b"0");
+        }
+        s.seal(0, None).unwrap();
+        s.delete(b"a/2");
+        s.delete(b"b/1");
+        s.seal(1, None).unwrap();
+        s.set(b"a/3", b"2");
+        s.set(b"b/2", b"2");
+        s.set(b"local/x", b"2");
+        assert_eq!(s.scan(b"a/"), [pair(b"a/1", b"0"), pair(b"a/3", b"2")]);
+        // As of a version what is buffered shows only where it is the node's.
+        s.set_view(Some(0)).unwrap();
+        assert_eq!(s.scan(b"a/"), [pair(b"a/1", b"0"), pair(b"a/2", b"0")]);
+        assert_eq!(s.scan(b"local/"), [pair(b"local/x", b"2")]);
+        s.set_view(Some(1)).unwrap();
+        assert_eq!(s.scan(b"a/"), [pair(b"a/1", b"0")]);
     }
 
     #[test]
