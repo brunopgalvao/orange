@@ -124,7 +124,9 @@ pub struct Link {
     pub client: Address,
     /// Seconds a root waits.
     pub delay: u64,
-    max_key_age: u64,
+    /// How many key sets one handoff may pass over; `None` if the light
+    /// client could not be read this round, or is paused.
+    max_key_age: Option<u64>,
     key_id: u64,
     previous: u64,
     latest: u64,
@@ -136,8 +138,6 @@ pub struct Link {
     pub closed: bool,
     /// Whether a key handoff is on its way.
     pub rotating: bool,
-    /// Whether the light client could be read, and is not paused.
-    readable: bool,
     /// The key set from which only its owner can help the light client on.
     stuck: Option<u64>,
     /// Roots, the oldest first.
@@ -267,7 +267,7 @@ impl Link {
         remote: &mut Chain,
         now_ms: u64,
     ) -> Result<(), Problem> {
-        (self.live, self.readable) = (false, false);
+        (self.live, self.max_key_age) = (false, None);
         let rotating = std::mem::take(&mut self.rotating);
         self.read_route(host, remote)?;
         let calls = [
@@ -288,14 +288,13 @@ impl Link {
             )));
         };
         (self.key_id, self.previous, self.latest) = (key, previous, latest);
-        self.max_key_age = age;
         if paused != 0 {
             return Err(Problem::operator(format!(
                 "{name}: the light client {} is paused by its owner",
                 hex(&self.client)
             )));
         }
-        (self.readable, self.rotating) = (true, rotating);
+        (self.max_key_age, self.rotating) = (Some(age), rotating);
         // What the client holds is looked at even while its keys cannot
         // follow, and the keys followed whatever it holds.
         self.live = self.stuck != Some(key);
@@ -463,9 +462,9 @@ impl Link {
         now_ms: u64,
         patience_ms: u64,
     ) -> Result<(), Problem> {
-        if !self.readable {
+        let Some(max_key_age) = self.max_key_age else {
             return Ok(());
-        }
+        };
         let active = remote.own("orange_getGroupKey", json!([]))?;
         // Before the first key set there is nothing to follow, and a node
         // that lags answers with an older one.
@@ -496,7 +495,7 @@ impl Link {
             )));
         }
         let to = quantity64(&found["to"]).unwrap_or_default();
-        if to > self.key_id.saturating_add(self.max_key_age) {
+        if to > self.key_id.saturating_add(max_key_age) {
             (self.live, self.stuck) = (false, Some(self.key_id));
             return Err(Problem::operator(format!(
                 "{name}: the light client {} holds key set {}, too old for the handoff to {to}: deploy another",
