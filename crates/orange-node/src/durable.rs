@@ -10,7 +10,7 @@ use std::io;
 use std::path::Path;
 
 /// Writes `path`'s contents, a file's bytes or a directory's entries, to disk.
-fn sync(path: &Path) -> io::Result<()> {
+pub(crate) fn sync(path: &Path) -> io::Result<()> {
     #[cfg(test)]
     tests::note("sync", path);
     File::open(path)?.sync_all()

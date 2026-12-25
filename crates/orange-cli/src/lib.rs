@@ -66,6 +66,9 @@
 //! `orange key generate` and `orange genesis` run the genesis ceremony of a
 //! network of several operators (see [`ceremony`]).
 //!
+//! `orange file` stores a file in the chain's file storage and reads one back
+//! (see [`file`]).
+//!
 //! `orange upgrade` stages and proposes a kernel upgrade through governance
 //! (see [`upgrade`]), and `orange devnet` runs a network of validator
 //! processes on one machine and watches it (see [`devnet`]).
@@ -78,6 +81,7 @@ pub mod client;
 pub mod devnet;
 pub mod doctor;
 pub mod fees;
+pub mod file;
 pub mod gov;
 pub mod modules;
 pub mod relay;
@@ -148,6 +152,7 @@ pub const USAGE: &str = "usage:
   orange snapshot export --data-dir <dir> --out <file> [--epoch <n>] | verify --snapshot <file> --genesis <genesis.json> [--trust-key <id>:<0x 96 bytes> | <0x 96 bytes>] | import --snapshot <file> --data-dir <dir> --kernel <kernel> --genesis <genesis.json> [--trust-key <id>:<0x 96 bytes> | <0x 96 bytes>] | trust-key --rpc <addr,...>
   orange gov  submit <target> <0x calldata> | vote <id> yes|no | execute <id> | veto <id> | pause <target> | set-guardian <address> | set-mode stake | set-params <voting> <timelock> <quorumBps> <deposit> | set-fee-params <denominator> <elasticity> <minBaseFee> <treasury|burn> | set-bulk-lane <to> <0x selector> <maxBytes> <maxGas> <maxTxs> <bodyBlocks> | set-bulk-lane none
   orange relay --config <relay.json> [--once [--timeout <s>]]
+  orange file id --file <path> | put --file <path> --storage <address> --key-file <path> [--rpc 127.0.0.1:8545] [--periods 1] [--auto-renew] [--window 32] [--timeout <s>] | get --id <0x file id> --storage <address> --out <path> [--rpc 127.0.0.1:8545]
   orange doctor [--rpc 127.0.0.1:8545] [--max-head-age <s>] [--max-finality-lag <blocks>] [--min-peers <n>] [--max-mempool <txs>] [--max-call-ms <ms>]
   orange upgrade --kernel <kernel.elf|kernel.orange> (--key <64 hex> | --key-file <path>) [--rpc 127.0.0.1:8545] [--delay <blocks>] [--required-gates <g,g,...>] [--timeout <s>]
   orange devnet init --dir <dir> --kernel <kernel.elf|kernel.orange> [--validators 4] [--chain-id 1337] [--slot-ms 400] [--epoch-blocks 20] [--dkg-phase-blocks 5] [--upgrade-delay 2] [--host 127.0.0.1] [--p2p-port 30301] [--rpc-port 8545] [--seed <64 hex>] [--governance-key <64 hex>] [--force]
@@ -785,7 +790,7 @@ fn discovery(
     Ok((Some(discovery), max_peers))
 }
 
-/// What the commands that run no node print: `key`, `doctor`, `gov` and
+/// What the commands that run no node print, such as `key`, `file` and
 /// `upgrade`. `None` for any other command.
 fn tool_output(command: &str, args: &[String]) -> Option<Result<String, CliError>> {
     Some(
@@ -793,6 +798,7 @@ fn tool_output(command: &str, args: &[String]) -> Option<Result<String, CliError
             "key" => key_command(args),
             "genesis" => ceremony::run(args),
             "doctor" => doctor::run(args),
+            "file" => file::run(args),
             "gov" => gov::parse(args.get(2..).unwrap_or(&[])).map(|call| gov::describe(&call)),
             "upgrade" => upgrade::run(args),
             "snapshot" => snapshot::run(args),

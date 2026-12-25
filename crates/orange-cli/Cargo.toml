@@ -31,6 +31,8 @@ orange-ethlc = { path = "../orange-ethlc", features = ["testing"] }
 revm = { version = "43.0.3", default-features = false, features = ["std"] }
 sha2 = { version = "0.10", default-features = false }
 orange-trie = { path = "../orange-trie" }
+orange-bls = { path = "../orange-bls" }
+orange-eth = { path = "../orange-eth" }
 orange-scratch = { path = "../orange-scratch" }
 orange-fuzz = { path = "../orange-fuzz" }
 orange-rpc = { path = "../orange-rpc" }

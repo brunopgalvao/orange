@@ -3,7 +3,7 @@
 //! in two steps and read back; budgets, prepaid time and allowances pay for
 //! them to the second; owners sign for others to send; a pause stops the
 //! clock of uploads; and the gas of a full chunk is pinned. `FileIds` agrees
-//! with the vectors of spec 24 §6. `file_storage_random.rs` compares random
+//! with the vectors of spec 24 §6.1. `file_storage_random.rs` compares random
 //! runs with a model.
 
 #[path = "support/files.rs"]
