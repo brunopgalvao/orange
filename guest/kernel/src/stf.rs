@@ -17,6 +17,7 @@ use orange_abi::types::{
 use orange_abi::{Decode, Encode};
 use orange_eth::{MAX_TX_GAS, header, mpt};
 
+use crate::bulk::{self, Share};
 use crate::evm::{self, BlockFields, Message};
 use crate::trace::Tracing;
 use crate::tx::{self, Signed, decode_signed};
@@ -134,12 +135,14 @@ pub fn validate(args: &ValidateArgs) -> ValidateResult {
     }
 }
 
-/// Selects candidates that validate in sequence and fit the block gas limit.
+/// Selects candidates that validate in sequence and fit the block gas limit
+/// and, those of the bulk lane, its share.
 pub fn build(args: &BuildArgs) -> Block {
     let max = usize::try_from(args.limits.max_txs).unwrap_or(usize::MAX);
     let mut accounts: BTreeMap<Address, Account> = BTreeMap::new();
     let mut selected = Vec::new();
     let mut gas = 0u64;
+    let mut share = Share::whole();
     let base_fee = fees::next_base_fee();
     for raw in &args.candidates.0 {
         if selected.len() >= max {
@@ -151,6 +154,9 @@ pub fn build(args: &BuildArgs) -> Block {
         if gas + s.tx.gas_limit > BLOCK_GAS_LIMIT {
             continue;
         }
+        let Some(used) = share.asks(&s, raw.len()) else {
+            continue;
+        };
         let account = accounts
             .entry(s.from)
             .or_insert_with(|| state::account(&s.from));
@@ -160,6 +166,7 @@ pub fn build(args: &BuildArgs) -> Block {
         account.nonce += 1;
         account.balance -= s.tx.max_cost().unwrap_or(0);
         gas += s.tx.gas_limit;
+        share.ran(used);
         selected.push(raw.clone());
     }
     let header = BlockHeader {
@@ -235,8 +242,9 @@ pub fn has_run(tx_hash: &Hash) -> bool {
     state::receipt(tx_hash).is_some_and(|r| r.gas_used > 0)
 }
 
-/// Runs one transaction of `block` at `index`, after `cumulative` gas; `None`
-/// if it cannot run, in which case nothing changed. With `trace`, the
+/// Runs one transaction of `block` at `index`, after `cumulative` gas and
+/// what is left of the bulk lane's `share`; `None` if it cannot run, in which
+/// case nothing changed. With `trace`, the
 /// transaction runs traced and its trace comes with the receipt.
 fn run_tx(
     raw: &[u8],
@@ -244,9 +252,12 @@ fn run_tx(
     block: BlockFields,
     index: u32,
     cumulative: u64,
+    share: &mut Share,
     trace: Option<Tracing>,
 ) -> Option<(Receipt, Option<TxTrace>)> {
+    share.next();
     let s = decode_signed(raw, chain_id).ok()?;
+    let used = share.asks(&s, raw.len())?;
     if well_formed(&s, block.base_fee).is_err()
         || approved(&s).is_err()
         || cumulative + s.tx.gas_limit > BLOCK_GAS_LIMIT
@@ -283,6 +294,7 @@ fn run_tx(
     if outcome.status == call_status::INVALID {
         return None;
     }
+    share.ran(used);
     // The EVM credited the beneficiary the priority fee and nobody the base
     // fee; a treasury, if the parameters name one, gets the base fee now.
     fees::route_base_fee(block, outcome.gas_used);
@@ -413,6 +425,8 @@ fn execute_with(args: &ExecuteArgs, mut traced: Option<&mut Traced>) -> Option<E
     ));
     record_participation(&args.block.participation, height);
     crate::modules::begin_block(height, template.timestamp_ms);
+    // The lane as the block before left it (spec 06 §5.2).
+    let mut share = Share::whole();
     let mut receipts = Vec::new();
     let mut tx_hashes = Vec::new();
     let mut cumulative = 0u64;
@@ -436,7 +450,8 @@ fn execute_with(args: &ExecuteArgs, mut traced: Option<&mut Traced>) -> Option<E
                 log_offset,
             });
         let traces = tracing.is_some();
-        let (receipt, trace) = match run_tx(raw, chain_id, block, index, cumulative, tracing) {
+        let ran = run_tx(raw, chain_id, block, index, cumulative, &mut share, tracing);
+        let (receipt, trace) = match ran {
             Some(ran) => ran,
             None if state::has_receipt(&hash) => continue,
             None => (failed(height, index, cumulative), None),
@@ -456,6 +471,7 @@ fn execute_with(args: &ExecuteArgs, mut traced: Option<&mut Traced>) -> Option<E
         log_offset += receipt.logs.0.len() as u32;
         state::put_receipt(&hash, &receipt);
         state::put_transaction(&hash, raw);
+        share.list(&hash);
         let bloom = header::receipt_bloom(&receipt, state::keccak256);
         header::accrue(&mut logs_bloom, &bloom);
         envelopes.push(header::receipt_envelope(&receipt, &bloom));
@@ -493,6 +509,7 @@ fn execute_with(args: &ExecuteArgs, mut traced: Option<&mut Traced>) -> Option<E
     // distributes it (spec 15 §10.2).
     fees::sweep();
     crate::staking::end_block(height);
+    share.end_block(height);
     let state_root = state::commit();
     let header = BlockHeader {
         height,
@@ -775,6 +792,7 @@ pub fn query(args: &QueryArgs) -> QueryResult {
             Ok(height) => found(crate::driver::finality_proof(height)),
             Err(_) => bad_params(),
         },
+        orange_abi::bulk::query::BULK_LANE => found(bulk::lane()),
         orange_abi::fees::query::FEES => found(Some(fees::status())),
         _ => crate::staking::query(method, &args.params)
             .or_else(|| crate::rotation::query(method, &args.params))

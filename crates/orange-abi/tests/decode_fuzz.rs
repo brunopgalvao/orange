@@ -258,6 +258,7 @@ fn calldata_decoders_accept_only_canonical_calls() {
                 s::SET_MODE,
                 s::SET_PARAMS,
                 s::SET_FEE_PARAMS,
+                s::SET_BULK_LANE,
                 s::SUBMIT_CALL,
                 s::REJECT,
             ],

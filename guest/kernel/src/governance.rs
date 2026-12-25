@@ -515,9 +515,10 @@ fn track_of(target: &Address, data: &[u8], switch: bool) -> Option<Track> {
             Some(Action::Cancel { .. }) => Some(Track::Fast),
             Some(_) => None,
             None => match Call::decode(data)? {
-                Call::SetGuardian { .. } | Call::SetParams { .. } | Call::SetFeeParams { .. } => {
-                    Some(Track::Normal)
-                }
+                Call::SetGuardian { .. }
+                | Call::SetParams { .. }
+                | Call::SetFeeParams { .. }
+                | Call::SetBulkLane { .. } => Some(Track::Normal),
                 Call::SetMode { .. } if switch => Some(Track::Normal),
                 Call::Reject { .. } if !switch => Some(Track::Fast),
                 _ => None,
@@ -587,6 +588,10 @@ fn apply_action(
                 // The fee market's parameters, from the next block on (spec 23 §5).
                 Call::SetFeeParams { params } => {
                     crate::fees::set_params(&params).then(|| vec![gov::fee_params_log(&params)])
+                }
+                // The bulk lane, from the next block on (spec 06 §5.2).
+                Call::SetBulkLane { lane } => {
+                    crate::bulk::set_lane(lane).map(|lane| vec![gov::bulk_lane_log(&lane)])
                 }
                 // Withdraws a normal-track proposal before it executes, its
                 // deposit returned, as a veto does.
@@ -745,6 +750,7 @@ fn call_allowed(call: &Call, s: &Signed, height: u64) -> bool {
         | Call::SetMode { .. }
         | Call::SetParams { .. }
         | Call::SetFeeParams { .. }
+        | Call::SetBulkLane { .. }
         | Call::Reject { .. } => false,
     }
 }
@@ -1236,6 +1242,7 @@ fn apply_call(call: Call, s: &Signed, block: BlockFields, called: &mut u64) -> O
         | Call::SetMode { .. }
         | Call::SetParams { .. }
         | Call::SetFeeParams { .. }
+        | Call::SetBulkLane { .. }
         | Call::Reject { .. } => None,
     }
 }

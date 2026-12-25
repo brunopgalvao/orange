@@ -13,6 +13,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::bulk::BulkLane;
 use crate::chain::Log;
 use crate::codec::{Decode, DecodeError, Decoder, Encode, Encoder, Seq};
 use crate::fees::FeeParams;
@@ -142,6 +143,8 @@ pub mod selector {
     pub const SET_PARAMS: [u8; 4] = [0x94, 0xbc, 0x43, 0xb4];
     /// `setFeeParams(uint64,uint64,uint64,address)`.
     pub const SET_FEE_PARAMS: [u8; 4] = [0x92, 0x10, 0x6b, 0x6c];
+    /// `setBulkLane(address,bytes4,uint32,uint64,uint32,uint32)`.
+    pub const SET_BULK_LANE: [u8; 4] = [0x3b, 0x98, 0x92, 0x7e];
     /// `submitCall(address,uint256,uint64,bytes)`.
     pub const SUBMIT_CALL: [u8; 4] = [0x0d, 0xfe, 0x20, 0x64];
     /// `reject(uint64)`.
@@ -207,6 +210,13 @@ pub mod event {
         0xcc, 0x7e, 0x28, 0xc1, 0x18, 0xac, 0xfb, 0x02, 0xd3, 0x64, 0x8a, 0xe5, 0xd9, 0x95, 0xa8,
         0x16, 0x6f, 0x73, 0x41, 0x3d, 0xfa, 0x1e, 0x90, 0xdb, 0xee, 0x1a, 0x24, 0xff, 0x2e, 0xfe,
         0xb4, 0xd8,
+    ];
+    /// `BulkLaneSet(address to, bytes4 selector, uint32 maxBytes, uint64 maxGas, uint32 maxTxs, uint32 bodyBlocks)`
+    /// (spec 06 §5.2).
+    pub const BULK_LANE_SET: Hash = [
+        0xba, 0x03, 0x26, 0x05, 0x95, 0x25, 0xae, 0xa6, 0x4b, 0xab, 0xda, 0xd4, 0x53, 0xd6, 0x2e,
+        0x57, 0x03, 0xb0, 0x1e, 0x82, 0x47, 0x1b, 0x1f, 0xa0, 0x42, 0x9b, 0x50, 0x3b, 0x10, 0xbf,
+        0xe1, 0x98,
     ];
     /// `CallExecuted(uint64 indexed id, address indexed target, bool success, uint64 gasUsed, bytes output)`.
     pub const CALL_EXECUTED: Hash = [
@@ -687,6 +697,12 @@ pub enum Call {
         /// The new parameters.
         params: FeeParams,
     },
+    /// Sets the bulk lane, or removes it with a zero `to` (an action, spec
+    /// 06 §5.2).
+    SetBulkLane {
+        /// The new lane.
+        lane: BulkLane,
+    },
 }
 
 /// A 32-byte big-endian ABI word holding `value`.
@@ -705,6 +721,21 @@ pub fn address_word(address: &Address) -> Hash {
     w
 }
 
+/// The words of a lane, as `setBulkLane` takes them and `BulkLaneSet` logs them.
+fn lane_words(lane: &BulkLane) -> Vec<u8> {
+    let mut selector = [0; 32];
+    selector[..4].copy_from_slice(&lane.selector);
+    [
+        address_word(&lane.to),
+        selector,
+        word(u128::from(lane.max_bytes)),
+        word(u128::from(lane.max_gas)),
+        word(u128::from(lane.max_txs)),
+        word(u128::from(lane.body_blocks)),
+    ]
+    .concat()
+}
+
 /// The value of an ABI word of an unsigned type `bytes` wide, if every
 /// higher byte is zero, as a canonical encoding requires.
 fn uint(w: &[u8], bytes: usize) -> Option<u128> {
@@ -718,6 +749,16 @@ fn uint(w: &[u8], bytes: usize) -> Option<u128> {
 
 fn u64_of(w: &[u8]) -> Option<u64> {
     uint(w, 8).and_then(|v| u64::try_from(v).ok())
+}
+
+fn u32_of(w: &[u8]) -> Option<u32> {
+    uint(w, 4).and_then(|v| u32::try_from(v).ok())
+}
+
+/// The value of a `bytes4` word, whose other bytes are zero.
+fn bytes4_of(w: &[u8]) -> Option<[u8; 4]> {
+    let (value, rest) = w.split_first_chunk()?;
+    rest.iter().all(|b| *b == 0).then_some(*value)
 }
 
 fn address_of(w: &[u8]) -> Option<Address> {
@@ -824,6 +865,10 @@ impl Call {
                 out.extend_from_slice(&word(u128::from(params.min_base_fee)));
                 out.extend_from_slice(&address_word(&params.treasury));
             }
+            Call::SetBulkLane { lane } => {
+                out.extend_from_slice(&selector::SET_BULK_LANE);
+                out.extend_from_slice(&lane_words(lane));
+            }
         }
         out
     }
@@ -892,6 +937,16 @@ impl Call {
                     elasticity: u64_of(w(1))?,
                     min_base_fee: u64_of(w(2))?,
                     treasury: address_of(w(3))?,
+                },
+            }),
+            selector::SET_BULK_LANE if body.len() == 192 => Some(Call::SetBulkLane {
+                lane: BulkLane {
+                    to: address_of(w(0))?,
+                    selector: bytes4_of(w(1))?,
+                    max_bytes: u32_of(w(2))?,
+                    max_gas: u64_of(w(3))?,
+                    max_txs: u32_of(w(4))?,
+                    body_blocks: u32_of(w(5))?,
                 },
             }),
             _ => None,
@@ -1146,6 +1201,12 @@ pub fn fee_params_log(p: &FeeParams) -> Log {
     log(vec![event::FEE_PARAMS_SET], data)
 }
 
+/// The log of `setBulkLane` (spec 06 §5.2).
+#[must_use]
+pub fn bulk_lane_log(lane: &BulkLane) -> Log {
+    log(vec![event::BULK_LANE_SET], lane_words(lane))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1321,6 +1382,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn calls_encode_canonically() {
         let calls = [
             Call::Submit {
@@ -1377,6 +1439,16 @@ mod tests {
                     elasticity: 2,
                     min_base_fee: u64::MAX,
                     treasury: [0x7; 20],
+                },
+            },
+            Call::SetBulkLane {
+                lane: BulkLane {
+                    to: [0x51; 20],
+                    selector: [1, 2, 3, 4],
+                    max_bytes: u32::MAX,
+                    max_gas: u64::MAX,
+                    max_txs: 8,
+                    body_blocks: 1_024,
                 },
             },
         ];
@@ -1516,6 +1588,24 @@ mod tests {
         ] {
             let mut v = fees.clone();
             v[at] = byte;
+            bad.push(v);
+        }
+        let lane = Call::SetBulkLane {
+            lane: BulkLane::default(),
+        }
+        .encode();
+        assert_eq!(lane.len(), 4 + 192);
+        bad.push(lane[..4 + 160].to_vec());
+        for at in [
+            4 + 11,
+            4 + 32 + 4,
+            4 + 64 + 27,
+            4 + 96 + 23,
+            4 + 128 + 27,
+            4 + 160 + 27,
+        ] {
+            let mut v = lane.clone();
+            v[at] = 1;
             bad.push(v);
         }
         let call = Call::SubmitCall {
@@ -1926,6 +2016,29 @@ mod tests {
             [word(5), word(6), word(7), address_word(&[8; 20])].concat()
         );
         assert_eq!(l.topics.0, vec![event::FEE_PARAMS_SET]);
+        let l = bulk_lane_log(&BulkLane {
+            to: [9; 20],
+            selector: [1, 2, 3, 4],
+            max_bytes: 5,
+            max_gas: 6,
+            max_txs: 7,
+            body_blocks: 8,
+        });
+        let mut selector = [0; 32];
+        selector[..4].copy_from_slice(&[1, 2, 3, 4]);
+        assert_eq!(
+            l.data,
+            [
+                address_word(&[9; 20]),
+                selector,
+                word(5),
+                word(6),
+                word(7),
+                word(8)
+            ]
+            .concat()
+        );
+        assert_eq!(l.topics.0, vec![event::BULK_LANE_SET]);
         let l = call_executed_log(3, &[4; 20], true, 21_000, &[5; 40]);
         assert_eq!(
             l.topics.0,
