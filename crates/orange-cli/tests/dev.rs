@@ -1386,3 +1386,75 @@ fn genesis_admission() {
         );
     }
 }
+
+/// The `ancestor` of a genesis file (spec 20 §3.7): both fields or none of
+/// it, nothing else, and a genesis time with it.
+#[test]
+fn genesis_ancestor() {
+    let ancestor = |json: &str| {
+        parse_genesis(json).map(|g| GenesisParams::from_bytes(&g.params).unwrap().ancestor)
+    };
+    let with = |ancestor: &str| {
+        format!(r#"{{"chainId": 1, "timestamp": 1800000000, "ancestor": {ancestor}}}"#)
+    };
+    let hash = format!("0x{}", "a7".repeat(32));
+    assert_eq!(
+        ancestor(r#"{"chainId": 1}"#),
+        Ok(orange_abi::chain::Ancestor::default())
+    );
+    for (number, expected) in [
+        ("\"0x2a\"", 42),
+        ("\"42\"", 42),
+        ("42", 42),
+        ("0", 0),
+        ("\"0x7fffffffffffffff\"", (1 << 63) - 1),
+    ] {
+        let found = ancestor(&with(&format!(
+            r#"{{"number": {number}, "hash": "{hash}"}}"#
+        )));
+        let expected = orange_abi::chain::Ancestor {
+            number: expected,
+            hash: [0xA7; 32],
+        };
+        assert_eq!(found, Ok(expected), "{number}");
+    }
+    let shape = "genesis: ancestor must be an object with \"number\" and \"hash\"";
+    let number =
+        "genesis: ancestor needs the number of its block, a number or a decimal or 0x hex string";
+    let named = "genesis: ancestor needs the hash of its block, 0x hex of 32 bytes, not zero";
+    let zero = format!("0x{}", "0".repeat(64));
+    for (bad, why) in [
+        ("null".to_owned(), shape),
+        ("42".to_owned(), shape),
+        ("{}".to_owned(), number),
+        (format!(r#"{{"hash": "{hash}"}}"#), number),
+        (format!(r#"{{"number": -1, "hash": "{hash}"}}"#), number),
+        (
+            format!(r#"{{"number": "0x10000000000000000", "hash": "{hash}"}}"#),
+            number,
+        ),
+        (r#"{"number": "0x2a"}"#.to_owned(), named),
+        (r#"{"number": "0x2a", "hash": 7}"#.to_owned(), named),
+        (r#"{"number": "0x2a", "hash": "0xa7"}"#.to_owned(), named),
+        (format!(r#"{{"number": "0x2a", "hash": "{zero}"}}"#), named),
+        (format!(r#"{{"number": "0x0", "hash": "{zero}"}}"#), named),
+        (
+            format!(r#"{{"number": "0x8000000000000000", "hash": "{hash}"}}"#),
+            "genesis: the ancestor's number must be below 2^63",
+        ),
+        (
+            format!(r#"{{"number": "0x2a", "hash": "{hash}", "time": 5}}"#),
+            "genesis: ancestor has a field \"time\"; it has \"number\" and \"hash\"",
+        ),
+    ] {
+        assert_eq!(ancestor(&with(&bad)), Err(why.to_owned()), "{bad}");
+    }
+    let untimed = format!(r#"{{"chainId": 1, "ancestor": {{"number": 42, "hash": "{hash}"}}}}"#);
+    assert_eq!(
+        ancestor(&untimed),
+        Err(
+            "genesis: a chain with an ancestor needs a timestamp, later than the ancestor's block"
+                .to_owned()
+        )
+    );
+}

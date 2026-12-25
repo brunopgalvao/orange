@@ -694,7 +694,7 @@ fn a_fresh_node_imports_a_snapshot_serves_it_and_syncs_forward() {
             .unwrap()
             .unwrap()
             .parent_hash,
-        orange_eth::header::block_hash(&head_hash, keccak256)
+        orange_eth::header::block_hash(&head_hash, 0, keccak256)
     );
     // Reopened over the imported store, it resumes there.
     let (persisted, resumed, now) = (

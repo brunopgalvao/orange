@@ -285,7 +285,7 @@ fn transfers_make_blocks() {
     assert_eq!(genesis.state_root, node.genesis_state_root());
     assert_eq!(genesis.gas_used, 0);
     assert!(genesis.tx_hashes.0.is_empty());
-    let genesis_hash = orange_eth::header::block_hash(&genesis, keccak256);
+    let genesis_hash = orange_eth::header::block_hash(&genesis, 0, keccak256);
     assert_eq!(node.block_by_hash(&genesis_hash).unwrap(), Some(genesis));
     let header = node.block_by_number(1).unwrap().expect("block 1");
     assert_eq!(header.height, 1);
@@ -298,7 +298,7 @@ fn transfers_make_blocks() {
     // The block hash is that of the block's Ethereum header (spec 20 §3.1).
     assert_eq!(
         block_hash,
-        orange_eth::header::block_hash(&header, keccak256)
+        orange_eth::header::block_hash(&header, 0, keccak256)
     );
     assert_ne!(block_hash, keccak256(&header.to_bytes()));
     assert_eq!(node.block_by_hash(&block_hash).unwrap(), Some(header));

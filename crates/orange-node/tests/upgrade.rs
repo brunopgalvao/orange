@@ -194,7 +194,7 @@ fn a_node_switches_kernels_at_the_activation_height() {
     let after = node.block_by_number(h + 1).unwrap().unwrap();
     assert_eq!(
         after.parent_hash,
-        orange_eth::header::block_hash(&at_h, keccak256)
+        orange_eth::header::block_hash(&at_h, 0, keccak256)
     );
     assert!(node.finalized.contains(&h) && node.finalized.contains(&(h + 2)));
     assert_eq!(
@@ -298,7 +298,7 @@ fn a_switch_that_cannot_complete_halts_the_node() {
     let parent = node.block_by_number(h).unwrap().unwrap();
     let header = BlockHeader {
         height: h + 1,
-        parent_hash: orange_eth::header::block_hash(&parent, keccak256),
+        parent_hash: orange_eth::header::block_hash(&parent, 0, keccak256),
         timestamp_ms: parent.timestamp_ms + SLOT_MS,
         ..BlockHeader::default()
     };
@@ -396,7 +396,7 @@ fn the_reference_migrate_accepts_only_its_predecessor_at_the_activation_height()
     let parent = node.block_by_number(h - 1).unwrap().unwrap();
     let header = BlockHeader {
         height: h,
-        parent_hash: orange_eth::header::block_hash(&parent, keccak256),
+        parent_hash: orange_eth::header::block_hash(&parent, 0, keccak256),
         timestamp_ms: parent.timestamp_ms + SLOT_MS,
         ..BlockHeader::default()
     };

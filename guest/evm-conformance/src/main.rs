@@ -97,6 +97,7 @@ fn run(case: Case, accelerated: bool) -> Outcome {
     let env = Env {
         chain_id: env.chain_id,
         number: env.number,
+        base: 0,
         timestamp: env.timestamp,
         gas_limit: env.gas_limit,
         basefee: env.base_fee,

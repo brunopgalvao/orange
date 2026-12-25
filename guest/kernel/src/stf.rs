@@ -400,6 +400,7 @@ fn execute_with(args: &ExecuteArgs, mut traced: Option<&mut Traced>) -> Option<E
     // block is written.
     let block = BlockFields {
         number: height,
+        base: state::ancestor().base(),
         timestamp: template.timestamp_ms / 1000,
         base_fee: fees::next_base_fee(),
         beneficiary: fees::beneficiary(),
@@ -507,7 +508,7 @@ fn execute_with(args: &ExecuteArgs, mut traced: Option<&mut Traced>) -> Option<E
         base_fee: block.base_fee,
         beneficiary: block.beneficiary,
     };
-    let block_hash = header::block_hash(&header, state::keccak256);
+    let block_hash = header::block_hash(&header, block.base, state::keccak256);
     state::put_block(&header, &block_hash);
     if let Some(receipt) = system {
         let hash = state::keccak256(&orange_abi::chain::system_receipt_preimage(&block_hash));
@@ -554,12 +555,15 @@ fn trace_block(request: TraceBlockRequest) -> QueryResult {
 /// the state root; it records no transactions, uses no gas, starts the base
 /// fee at the floor the genesis parameters set (spec 23 §3) and names the
 /// zero address as beneficiary, as no fee is paid at genesis. Its hash is
-/// block 1's parent and, with the chain id, the chain's identity.
+/// block 1's parent and, with the chain id, the chain's identity; its own
+/// parent is the ancestor's block, or the zero hash without one.
 pub fn genesis() {
+    let ancestor = state::ancestor();
     let state_root = state::commit();
     let header = BlockHeader {
         height: 0,
-        parent_hash: [0; 32],
+        // The last block of the chain this one continues (spec 20 §3.7).
+        parent_hash: ancestor.hash,
         // The genesis time the parameters set, zero without one (spec 20 §3.4).
         timestamp_ms: state::params().genesis_time_ms(),
         state_root,
@@ -572,7 +576,7 @@ pub fn genesis() {
         base_fee: fees::params().min_base_fee,
         beneficiary: [0; 20],
     };
-    let hash = header::block_hash(&header, state::keccak256);
+    let hash = header::block_hash(&header, ancestor.base(), state::keccak256);
     state::put_header(&header, &hash);
 }
 
@@ -604,7 +608,7 @@ fn bad_params() -> QueryResult {
 }
 
 /// Runs a call against the head state without keeping its effects. The EVM
-/// sees the head block (its number, timestamp and base fee), as `eth_call`
+/// sees the head block (its Ethereum number, timestamp and base fee), as `eth_call`
 /// at `latest` does, and the message pays nothing (spec 23 §3). A message
 /// with an access list runs as an EIP-2930 transaction, the only way the EVM
 /// charges and warms one, and one with an authorization list as an EIP-7702
@@ -621,6 +625,7 @@ fn call_with(request: CallRequest, config: Option<TraceConfig>) -> (CallResult, 
     let timestamp = state::block_by_number(height).map_or(0, |h| h.timestamp_ms / 1000);
     let block = BlockFields {
         number: height,
+        base: state::ancestor().base(),
         timestamp,
         base_fee: fees::head_base_fee(),
         beneficiary: fees::beneficiary(),

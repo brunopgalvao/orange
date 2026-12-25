@@ -317,6 +317,8 @@ pub struct Node {
     /// parameters in force, the next block's base fee and the reward pool,
     /// read at open and after every executed block.
     fees: FeeStatus,
+    /// See [`Node::base`].
+    base: u64,
     /// Telemetry (spec 11); consensus-ignored.
     pub(crate) telemetry: orange_metrics::NodeMetrics,
     /// Kernel switchover and feature-gate state (`crate::upgrade`).
@@ -411,6 +413,7 @@ impl Node {
             driver_retention: DRIVER_RETENTION,
             opened_at: 0,
             fees: FeeStatus::default(),
+            base: 0,
             telemetry: orange_metrics::NodeMetrics::new(),
             upgrades: Upgrades::new(active_gates),
             store: None,
@@ -435,6 +438,7 @@ impl Node {
             // The genesis state is version 0; each executed block seals its height.
             node.exec.state_mut().base_mut().set_kernel(kernel);
             node.exec.state_mut().base_mut().seal_genesis(committed)?;
+            node.read_base();
             node.refresh_fees()?;
         } else {
             node.resume()?;
@@ -493,6 +497,7 @@ impl Node {
             self.kernel = stored;
             self.exec.state_mut().base_mut().set_kernel(stored);
         }
+        self.read_base();
         // The fee market as the state at the head has it (spec 23 §7), for
         // admission, the pool's take and the price of a gate signal, which
         // the bookkeeping below prepares, before the next block executes.
@@ -948,6 +953,24 @@ impl Node {
     #[must_use]
     pub fn fee_status(&self) -> &FeeStatus {
         &self.fees
+    }
+
+    /// What the chain's Ethereum block numbers are ahead of its heights
+    /// (spec 20 §3.7): 0 on a chain without an ancestor. Everything in this
+    /// crate counts heights; only a block's hash and what Ethereum tools are
+    /// answered use this. Genesis fixes it, so it is read once, at open.
+    #[must_use]
+    pub fn base(&self) -> u64 {
+        self.base
+    }
+
+    /// Reads [`Node::base`] from the ancestor's record in chain state.
+    fn read_base(&mut self) {
+        self.base = self
+            .state_get(orange_abi::chain::keys::ANCESTOR)
+            .and_then(|b| orange_abi::chain::Ancestor::from_bytes(&b).ok())
+            .unwrap_or_default()
+            .base();
     }
 
     /// Reads the fee market from the kernel; see [`Node::fee_status`]. A
@@ -1428,7 +1451,7 @@ impl Node {
         let stored = self
             .block_by_number(height)?
             .ok_or(NodeError::Decode("stored header"))?;
-        let block_hash = orange_eth::header::block_hash(&stored, keccak256);
+        let block_hash = orange_eth::header::block_hash(&stored, self.base, keccak256);
         for hash in &carried {
             self.pool.remove(hash);
         }
@@ -1630,9 +1653,15 @@ impl Node {
     /// state, empty for a chain without one.
     #[must_use]
     pub fn chain_name(&self) -> String {
+        String::from_utf8_lossy(&self.params().name).into_owned()
+    }
+
+    /// The genesis parameters as chain state holds them: without the
+    /// allocations, the bridge and the ancestor (spec 20 §3.7).
+    #[must_use]
+    pub fn params(&self) -> orange_abi::chain::GenesisParams {
         self.state_get(b"meta/params")
             .and_then(|b| orange_abi::chain::GenesisParams::from_bytes(&b).ok())
-            .map(|p| String::from_utf8_lossy(&p.name).into_owned())
             .unwrap_or_default()
     }
 

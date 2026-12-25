@@ -74,9 +74,11 @@ pub struct Header {
 impl Header {
     /// The header of an orange block (spec 20 §3.1): the record's fields where it
     /// has them, the constants of a chain with no ommers, withdrawals, blobs,
-    /// beacon chain or requests elsewhere, and the timestamp in seconds.
+    /// beacon chain or requests elsewhere, and the timestamp in seconds. Its
+    /// number is the height plus `base`, the chain's
+    /// [`Ancestor::base`](orange_abi::chain::Ancestor::base) (spec 20 §3.7).
     #[must_use]
-    pub fn of(block: &BlockHeader) -> Header {
+    pub fn of(block: &BlockHeader, base: u64) -> Header {
         Header {
             parent_hash: block.parent_hash,
             ommers_hash: EMPTY_OMMERS_HASH,
@@ -86,7 +88,7 @@ impl Header {
             receipts_root: block.receipts_root,
             logs_bloom: block.logs_bloom.as_slice().try_into().unwrap_or([0; 256]),
             difficulty: 0,
-            number: block.height,
+            number: base + block.height,
             gas_limit: block.gas_limit,
             gas_used: block.gas_used,
             timestamp: block.timestamp_ms / 1000,
@@ -138,10 +140,11 @@ impl Header {
     }
 }
 
-/// The hash of an orange block: that of its Ethereum header (spec 20 §3.1).
+/// The hash of an orange block: that of its Ethereum header (spec 20 §3.1)
+/// on a chain whose block numbers are `base` ahead of its heights.
 #[must_use]
-pub fn block_hash(block: &BlockHeader, keccak: fn(&[u8]) -> [u8; 32]) -> [u8; 32] {
-    Header::of(block).hash(keccak)
+pub fn block_hash(block: &BlockHeader, base: u64, keccak: fn(&[u8]) -> [u8; 32]) -> [u8; 32] {
+    Header::of(block, base).hash(keccak)
 }
 
 /// Appends a log's RLP encoding, `[address, [topics], data]`.

@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use orange_abi::chain::consensus::EVIDENCE_PAGE;
 use orange_abi::chain::{
-    Account, BlockHeader, Evidence, GenesisParams, Receipt, ValidatorSet, keys,
+    Account, Ancestor, BlockHeader, Evidence, GenesisParams, Receipt, ValidatorSet, keys,
 };
 use orange_abi::staking::MAX_REGISTERED;
 use orange_abi::types::{Address, Genesis, Hash};
@@ -137,6 +137,12 @@ pub fn set_account(address: &Address, account: &Account) {
 /// Chain id.
 pub fn chain_id() -> u64 {
     get(keys::CHAIN_ID).unwrap_or(0)
+}
+
+/// The chain this one continues (spec 20 §3.7), none by default. A block
+/// reads it once and hands its base on in `evm::BlockFields`.
+pub fn ancestor() -> Ancestor {
+    get(keys::ANCESTOR).unwrap_or_default()
 }
 
 /// Last executed height, or `None` before the first block.
@@ -275,11 +281,13 @@ pub fn repeats(mut ids: Vec<Hash>) -> bool {
 }
 
 /// Applies genesis: chain id, parameters, and the allocated accounts with
-/// their code and storage. The stored parameters leave the allocations and
-/// the bridge out: the driver reads them on every step, the accounts already
-/// hold the allocations, and the bridge's namespace its state (spec 18 §4.1).
+/// their code and storage. The stored parameters leave the allocations, the
+/// bridge and the ancestor out: the driver reads them on every step, the
+/// accounts already hold the allocations, the bridge's namespace its state
+/// (spec 18 §4.1), and the ancestor has a record of its own (spec 20 §3.7).
 ///
-/// Traps on a name that is not a chain name (spec 20 §3.4), on a validator
+/// Traps on a name that is not a chain name (spec 20 §3.4), on an ancestor
+/// whose number is 2^63 or more or comes without a hash (spec 20 §3.7), on a validator
 /// set that lists an id twice or more than `MAX_REGISTERED` (spec 15 §2), on
 /// code longer than one storage value, and on an account with storage but neither code nor nonce. revm leaves
 /// out EIP-7610, so a CREATE could land on such an account and its slots would
@@ -292,6 +300,13 @@ pub fn init(genesis: &Genesis) {
     // A name, when there is one, is a chain name (spec 20 §3.4).
     if !orange_abi::chain::valid_chain_name(&params.name) {
         orange_guest::trap();
+    }
+    let ancestor = core::mem::take(&mut params.ancestor);
+    if !ancestor.valid() {
+        orange_guest::trap();
+    }
+    if ancestor != Ancestor::default() {
+        set(keys::ANCESTOR, &ancestor);
     }
     let allocations = core::mem::take(&mut params.allocations.0);
     params.bridge_in = orange_abi::bridge_in::BridgeInParams::default();

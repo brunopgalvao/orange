@@ -238,7 +238,7 @@ fn executes(receipt: &Receipt, raw: &[u8], id: u64, height: u64) -> bool {
 fn execution_receipt(node: &mut Node, id: u64, e: &Execution) -> Result<Value, RpcError> {
     let header = node.block_by_number(e.height)?.unwrap_or_default();
     if e.system {
-        let block_hash = orange_eth::header::block_hash(&header, keccak256);
+        let block_hash = orange_eth::header::block_hash(&header, node.base(), keccak256);
         return Ok(json!(data(&keccak256(&system_receipt_preimage(
             &block_hash
         )))));

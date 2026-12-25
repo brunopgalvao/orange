@@ -14,7 +14,7 @@ use common::{Fields, SLOT_MS, Wallet, calldata, counter_initcode, created_addres
 use orange_host::hash::keccak256;
 use orange_rpc::Rpc;
 use orange_rpc::http::{Handshake, Limits, Request, Server, bind, read_request, serve};
-use orange_rpc::methods::data;
+use orange_rpc::methods::{data, quantity};
 use orange_rpc::subscriptions::{
     BLOCKS_PER_TURN, LOG_BYTES_PER_TURN, LOG_MATCHES_PER_TURN, PENDING_MS, READ_RETRY_MS,
 };
@@ -1430,7 +1430,7 @@ fn a_logs_subscription_refuses_blocks_that_make_no_sense() {
         assert_eq!(answer["error"], refused, "{filter}: {answer}");
     }
     let block = rpc.node_mut().block_by_number(1).unwrap().unwrap();
-    let hash = data(&orange_eth::header::block_hash(&block, keccak256));
+    let hash = data(&orange_eth::header::block_hash(&block, 0, keccak256));
     rpc.max_log_range = 1;
     for filter in [
         json!({ "fromBlock": "0x0", "toBlock": "latest" }),
@@ -1442,5 +1442,53 @@ fn a_logs_subscription_refuses_blocks_that_make_no_sense() {
         let body = request(1, "eth_subscribe", &json!(["logs", filter]));
         let answer = ask(s, &mut rpc, &mut client, &body);
         assert!(answer["result"].is_string(), "{answer}");
+    }
+}
+
+/// The heads and logs announced on a chain that continues another carry
+/// block numbers, ahead of its heights (spec 20 §3.7).
+#[test]
+fn subscriptions_count_from_the_ancestor() {
+    let alice = Wallet::new(1);
+    let ancestor = orange_abi::chain::Ancestor {
+        number: 41_999,
+        hash: [4; 32],
+    };
+    let mut rpc = Rpc::new(common::node_after(&alice, ancestor));
+    let listener = bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::start(listener, Limits::default());
+    let s = &server;
+    let (mut heads, _) = subscribed(s, &mut rpc, addr, "newHeads");
+    let (mut logs, _) = subscribed(s, &mut rpc, addr, "logs");
+    // A range that ends before this chain begins is refused, as for
+    // `eth_getLogs`; one from here on is a block number.
+    let mut other = Client::connect(addr, "");
+    opened(s, &mut rpc, &mut other);
+    let filter = json!({ "fromBlock": "0x1", "toBlock": "latest" });
+    let body = request(1, "eth_subscribe", &json!(["logs", filter]));
+    let refused = ask(s, &mut rpc, &mut other, &body);
+    assert_eq!(
+        refused["error"]["message"],
+        "block 1 is before this chain's genesis, block 42000"
+    );
+    let filter = json!({ "fromBlock": quantity(42_001), "toBlock": "latest" });
+    let body = request(1, "eth_subscribe", &json!(["logs", filter]));
+    assert!(ask(s, &mut rpc, &mut other, &body)["result"].is_string());
+
+    let genesis = rpc.handle(&request(
+        1,
+        "eth_getBlockByNumber",
+        &json!(["earliest", false]),
+    ));
+    send_raw(&mut rpc, &large_log(&alice, 0, 32));
+    mine(&mut rpc);
+    let head = message(s, &mut rpc, &mut heads)["params"]["result"].clone();
+    assert_eq!(head["number"], quantity(42_001));
+    assert_eq!(head["parentHash"], genesis["result"]["hash"]);
+    for client in [&mut logs, &mut other] {
+        let log = message(s, &mut rpc, client)["params"]["result"].clone();
+        assert_eq!(log["blockNumber"], quantity(42_001));
+        assert_eq!(log["blockHash"], head["hash"]);
     }
 }

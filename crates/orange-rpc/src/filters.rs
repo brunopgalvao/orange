@@ -26,7 +26,8 @@ pub const MAX_FILTERS: usize = 1024;
 /// What a filter reports.
 #[derive(Debug)]
 enum Kind {
-    /// Logs that match, within the filter's numeric block bounds.
+    /// Logs that match, within the filter's numeric block bounds, which are
+    /// block numbers and may lie before the genesis block.
     Logs {
         filter: Filter,
         from: Option<u64>,
@@ -67,7 +68,7 @@ impl Default for Filters {
     }
 }
 
-/// A numeric block bound of a filter range: a tag that moves with the head
+/// A numeric block bound of a filter range, a block number: a tag that moves with the head
 /// bounds nothing.
 pub(crate) fn bound(tag: Option<&str>) -> Result<Option<u64>, RpcError> {
     match tag {
@@ -99,7 +100,7 @@ impl Rpc {
                 self.max_filters
             )));
         }
-        let next = self.block_number()? + 1;
+        let next = self.head()? + 1;
         let filters = &mut self.filters;
         filters.count += 1;
         let mut preimage = filters.seed.to_be_bytes().to_vec();
@@ -181,17 +182,20 @@ impl Rpc {
 
     fn changes(&mut self, installed: &mut Installed) -> Result<Vec<Value>, RpcError> {
         let start = installed.next;
-        let head = self.block_number()?;
+        let head = self.head()?;
         let end = head.min(start.saturating_add(self.max_log_range.saturating_sub(1)));
         // The first height the next poll reports, once this one succeeds.
         let mut next = start.max(end + 1);
         let out = match &mut installed.kind {
             Kind::Logs { filter, from, to } => {
-                let lo = start.max(from.unwrap_or(0));
-                let hi = end.min(to.unwrap_or(u64::MAX));
+                let base = self.node().base();
+                let lo = (base + start).max(from.unwrap_or(0));
+                let hi = (base + end).min(to.unwrap_or(u64::MAX));
                 if matches!(filter.blocks, Blocks::Hash(_)) || lo > hi {
                     Vec::new()
                 } else {
+                    // Both are at least `base + start`: heights again.
+                    let (lo, hi) = (lo - base, hi - base);
                     let (logs, _, last) = self.scan_logs(filter, lo, hi)?;
                     // A scan cut short at `max_logs` or `max_response_bytes`
                     // leaves the rest to the next poll.

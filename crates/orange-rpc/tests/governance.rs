@@ -9,7 +9,7 @@ use common::{
 };
 use orange_abi::Encode;
 use orange_abi::chain::{
-    Allocation, BlockHeader, GenesisParams, UpgradeParams, Validator, ValidatorSet,
+    Allocation, Ancestor, BlockHeader, GenesisParams, UpgradeParams, Validator, ValidatorSet,
 };
 use orange_abi::codec::Seq;
 use orange_abi::governance::{Call, GOVERNANCE_ADDRESS, GOVERNANCE_GAS, GovernanceParams, mode};
@@ -17,7 +17,7 @@ use orange_abi::types::{Block, Effect, Genesis};
 use orange_host::hash::keccak256;
 use orange_node::{Node, NodeConfig, validator_id};
 use orange_rpc::Rpc;
-use orange_rpc::methods::data;
+use orange_rpc::methods::{data, quantity};
 use serde_json::{Value, json};
 
 const GAS: u64 = 200_000;
@@ -25,6 +25,11 @@ const GAS: u64 = 200_000;
 /// A chain under the stake track whose one validator is the node's key,
 /// with `alice` as the governance key, so the guardian, and funded.
 fn stake_node(alice: &Wallet) -> Node {
+    stake_node_after(alice, Ancestor::default())
+}
+
+/// [`stake_node`] on a chain that continues `ancestor`.
+fn stake_node_after(alice: &Wallet, ancestor: Ancestor) -> Node {
     let key = node_key();
     let params = GenesisParams {
         slot_ms: SLOT_MS,
@@ -46,6 +51,7 @@ fn stake_node(alice: &Wallet) -> Node {
             quorum_bps: 5_000,
             deposit: ETHER,
         },
+        ancestor,
         ..GenesisParams::default()
     };
     let set = ValidatorSet {
@@ -358,10 +364,24 @@ fn send(rpc: &mut Rpc, from: &Wallet, nonce: u64, value: u128, call: &Call) -> V
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
 fn a_fast_track_execution_logs_in_the_system_receipt() {
+    fast_track_execution(Ancestor::default());
+}
+
+/// The same where block numbers are ahead of heights (spec 20 §3.7): the
+/// proposal names the height it executed at, and the receipt the block.
+#[test]
+fn a_system_receipt_names_its_block_on_a_chain_with_an_ancestor() {
+    fast_track_execution(Ancestor {
+        number: 8_999,
+        hash: [5; 32],
+    });
+}
+
+#[allow(clippy::too_many_lines)]
+fn fast_track_execution(ancestor: Ancestor) {
     let alice = Wallet::new(1);
-    let mut rpc = Rpc::new(stake_node(&alice));
+    let mut rpc = Rpc::new(stake_node_after(&alice, ancestor));
     let mut now = 1_000;
     let mut tick = |rpc: &mut Rpc| {
         now += SLOT_MS;
@@ -422,6 +442,7 @@ fn a_fast_track_execution_logs_in_the_system_receipt() {
     let receipt = ok(&mut rpc, "eth_getTransactionReceipt", json!([vote]));
     let block = receipt["blockNumber"].clone();
     let block_hash = receipt["blockHash"].clone();
+    assert!(number(&block) > u128::from(ancestor.base()));
     assert_eq!(receipt["logs"].as_array().unwrap().len(), 1);
     // `ProposalExecuted(2)` is in the block's system receipt, after the
     // vote's `Voted`, where `eth_getLogs` finds it.
@@ -526,7 +547,7 @@ fn a_fast_track_execution_logs_in_the_system_receipt() {
         json!({
             "id": "0x2",
             "status": "executed",
-            "executedAt": block,
+            "executedAt": quantity(number(&block) - u128::from(ancestor.base())),
             "atEndOfBlock": true,
             "transactionHash": data(&hash),
         })

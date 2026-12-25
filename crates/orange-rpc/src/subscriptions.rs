@@ -204,7 +204,7 @@ impl Subscriptions {
                 "too many subscriptions on this connection, the limit is {max}"
             )));
         }
-        let next = rpc.block_number()? + 1;
+        let next = rpc.head()? + 1;
         if matches!(kind, Kind::Pending) && self.pool.is_none() {
             self.pool = Some(Look {
                 seen: pool_hashes(rpc),
@@ -294,7 +294,7 @@ impl Subscriptions {
     /// their sockets are closed.
     #[allow(clippy::too_many_lines)]
     fn blocks(&mut self, rpc: &mut Rpc) {
-        let Ok(head) = rpc.block_number() else { return };
+        let Ok(head) = rpc.head() else { return };
         let unread = std::mem::take(&mut self.unread);
         let mut spent = 0;
         let mut written = 0;
@@ -399,7 +399,7 @@ impl Subscriptions {
         if look.at.elapsed() < Duration::from_millis(PENDING_MS) {
             return;
         }
-        let Ok(head) = rpc.block_number() else { return };
+        let Ok(head) = rpc.head() else { return };
         let last = head.min(look.next.saturating_add(BLOCKS_PER_TURN - 1));
         let mut candidates = Vec::new();
         let mut next = look.next;
