@@ -181,6 +181,12 @@ impl Endpoint {
         &self.urls[self.at]
     }
 
+    /// Its place in the list, and how many there are.
+    #[must_use]
+    pub fn place(&self) -> (usize, usize) {
+        (self.at, self.urls.len())
+    }
+
     /// Asks the next node from now on.
     pub fn rotate(&mut self) {
         self.at = (self.at + 1) % self.urls.len();

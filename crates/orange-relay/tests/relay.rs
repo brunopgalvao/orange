@@ -486,6 +486,33 @@ fn a_callback_that_asks_for_too_much_does_not_hold_up_the_refund() {
 }
 
 #[test]
+fn transfers_that_wait_for_a_limit_together_all_arrive() {
+    let mut w = World::new(0);
+    let mut first = w.relayer(0, w.config());
+    let mut second = w.relayer(1, w.config());
+    // The window takes one of them at a time, and many a day.
+    let vault = w.contracts[1].vault;
+    let mut args = vec![num(CHAIN_A), Abi::address(&w.contracts[1].far_native)];
+    args.extend([LIMIT, LIMIT / 10, 10 * LIMIT].map(Abi::uint));
+    let lower = "lowerLimits(uint64,address,uint128,uint128,uint128)";
+    w.as_owner(1, vault, &abi::call(lower, &args));
+    let mut s = transfer(&w, 0, NATIVE, RECIPIENT, LIMIT * 9 / 100);
+    s.deadline = w.now() + 19 * 86_400;
+    let sent: Vec<_> = (0..5).map(|_| w.send(0, &s)).collect();
+    let mut lines = String::new();
+    let mut hours = 0;
+    while !sent.iter().all(|m| w.delivered(m)) {
+        assert!(hours < 18 * 24, "{lines}");
+        lines += &w.work(&mut [&mut first, &mut second], 8).1;
+        w.pass(3 * 3_600);
+        hours += 3;
+    }
+    let reverted = lines.matches("reverted, not done: message").count();
+    // All at first; after that at most one of each relayer at a time.
+    assert!(reverted <= 2 * 4 + 5, "{reverted}: {lines}");
+}
+
+#[test]
 fn a_node_that_goes_away_before_a_delivery_only_delays_it() {
     let mut w = World::new(0);
     let mut r = w.relayer(0, w.config());
@@ -988,8 +1015,8 @@ fn logs_a_node_refuses_are_asked_for_in_parts_and_then_left() {
     let mut r = w.relayer(0, w.config());
     let (_, lines) = w.settle(&mut r);
     assert!(refused.get() >= 5 && lines.contains("too much"), "{lines}");
-    // What lies before a block that is refused is left for now.
-    assert!(!w.delivered(&m), "{lines}");
+    // What lies before a block that is refused is not hidden by it.
+    assert!(w.delivered(&m), "{lines}");
     let new = w.send(0, &w.draft(0, b""));
     w.settle(&mut r);
     assert!(w.delivered(&new));
@@ -999,9 +1026,8 @@ fn logs_a_node_refuses_are_asked_for_in_parts_and_then_left() {
     s.deadline = w.now() + 7_200;
     let late = w.send(0, &s);
     w.pass(3_600);
-    w.settle(&mut r);
-    assert!(w.delivered(&late));
-    assert_eq!(w.status(&m), 3);
+    let (step, lines) = w.settle(&mut r);
+    assert!(w.delivered(&late) && !step.unread, "{lines}");
 }
 
 /// Answers `method` on chain `side` with an error, for as long as told.
@@ -1032,15 +1058,25 @@ fn a_node_that_promises_too_much_is_paid_for_a_few_times() {
         lies.then(|| Some(json!(["0x9000", "0x11170"][side])))
     });
     let reverted = |lines: &str| lines.matches("reverted, not done: message").count();
-    // Twice as long apart each time, and never a fourth time.
-    for (seconds, paid) in [(0, 1), (60, 0), (65, 1), (180, 0), (65, 1), (3_600, 0)] {
-        w.pass(seconds);
+    // Each costs a part of what a delivery can: after two minutes at first,
+    // then less and less often, and no more once they cost as much as three
+    // whole ones.
+    let mut minutes = Vec::new();
+    for minute in 0..150 {
         let (step, lines) = w.settle(&mut r);
-        assert_eq!((reverted(&lines), step.open), (paid, 1), "{lines}");
+        assert_eq!(step.open, 1);
+        if reverted(&lines) != 0 {
+            minutes.push(minute);
+        }
+        w.pass(59);
     }
+    let waits: Vec<_> = minutes.windows(2).map(|m| m[1] - m[0]).collect();
+    assert!((4..=12).contains(&minutes.len()), "{minutes:?}");
+    assert!(waits[0] <= 3 && waits[waits.len() - 1] >= 7, "{waits:?}");
+    assert!(minutes[minutes.len() - 1] < 100, "{minutes:?}");
     // The refund must go out: after an attempt with too little it is given
     // what it needs, whatever the node says.
-    w.pass(2 * 3_600);
+    w.pass(3_600);
     let (step, lines) = w.settle(&mut r);
     assert!(
         lines.contains("intrinsic gas too low") && step.open == 1,
@@ -1539,7 +1575,9 @@ fn a_forged_root_is_reported_whether_messages_wait_or_not() {
             w.work(&mut [&mut r], 1);
             forge(&w, at, latest, None);
             let m = waits.then(|| w.send(0, &w.draft(0, b"")));
-            let (steps, lines) = w.work(&mut [&mut r], 8);
+            // One above the head is known as forged once a later block is
+            // there, ten seconds on.
+            let (steps, lines) = w.work(&mut [&mut r], 20);
             assert!(has(&steps[0], forged), "{at} {latest:?}: {lines}");
             assert!(steps[0].problems.iter().any(|p| p.operator));
             assert!(m.is_none_or(|m| !w.delivered(&m)), "nothing rests on it");
@@ -1548,12 +1586,81 @@ fn a_forged_root_is_reported_whether_messages_wait_or_not() {
             let (step, lines) = w.settle(&mut r);
             assert!(!has(&step, "never had"), "{lines}");
         }
-        // One node alone is not believed.
+        // One node is enough if it is the only one.
+        let mut config = w.config();
+        for chain in &mut config.chains {
+            chain.rpc.truncate(1);
+        }
+        let mut r = w.relayer(0, config);
+        w.work(&mut [&mut r], 1);
+        forge(&w, 1 << 40, Some(1 << 40), None);
+        let (steps, lines) = w.work(&mut [&mut r], 20);
+        assert!(has(&steps[0], forged), "{lines}");
+        w.set_hook(None);
+        // Of several, one alone is not believed.
         let mut r = w.relayer(0, w.config());
         w.work(&mut [&mut r], 1);
         forge(&w, head, Some(head), Some("http://one"));
         let (_, lines) = w.work(&mut [&mut r], 12);
         assert!(!lines.contains("have the guardian"), "{lines}");
+    }
+}
+
+#[test]
+fn nodes_that_catch_up_do_not_make_a_root_forged() {
+    // Both of them, or the first alone.
+    for alone in [false, true] {
+        let mut w = World::new(0);
+        let status = |w: &World| {
+            let height = w.ask(0, "orange_status", json!([]))["height"].clone();
+            orange_relay::rpc::quantity64(&height).unwrap()
+        };
+        let old = status(&w);
+        w.tick(400);
+        // Another relayer had the client take a root they do not know yet.
+        let m = w.send(0, &w.draft(0, b""));
+        let mut other = w.relayer(1, w.config());
+        w.settle(&mut other);
+        assert!(w.delivered(&m));
+        // Their heads move on, but stay behind.
+        let head = Rc::new(Cell::new(old));
+        let at = Rc::clone(&head);
+        let rpc = Rc::clone(&w.rpcs[0]);
+        w.set_hook(Some(Box::new(move |side, url, call, pass| {
+            if side != 0 || (alone && url != "http://one") {
+                return Some(pass());
+            }
+            let asked = call["params"][0].as_str().unwrap_or_default().to_owned();
+            let height = orange_relay::rpc::quantity64(&json!(asked));
+            match call["method"].as_str().unwrap() {
+                "orange_status" => {
+                    let mut answer = pass();
+                    answer["result"]["height"] = json!(format!("{:#x}", at.get()));
+                    Some(answer)
+                }
+                "eth_getBlockByNumber" if asked == "latest" => {
+                    let mut call = call.clone();
+                    call["params"][0] = json!(format!("{:#x}", at.get()));
+                    Some(rpc.borrow_mut().handle(&call))
+                }
+                "eth_getBlockByNumber" if height.is_some_and(|h| h > at.get()) => {
+                    Some(json!({"id": call["id"], "result": null}))
+                }
+                _ => Some(pass()),
+            }
+        })));
+        let mut r = w.relayer(0, w.config());
+        let mut lines = String::new();
+        for _ in 0..30 {
+            lines += &w.work(&mut [&mut r], 1).1;
+            head.set(head.get() + 10);
+        }
+        assert!(alone || head.get() + 60 < status(&w));
+        assert!(alone || lines.contains("its head is more than"), "{lines}");
+        assert!(!lines.contains("never had"), "{lines}");
+        w.set_hook(None);
+        let (step, lines) = w.settle(&mut r);
+        assert_eq!((step.open, step.problems), (0, vec![]), "{lines}");
     }
 }
 

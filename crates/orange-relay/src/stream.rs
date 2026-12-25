@@ -3,6 +3,7 @@
 //! in few bytes each.
 
 use std::collections::BTreeMap;
+use std::fmt::Write;
 
 use orange_abi::types::{Address, Hash};
 use orange_bridge::messages::{Message, sent_topic};
@@ -21,6 +22,9 @@ const REQUESTS: usize = 4;
 /// how long old ones are left alone after them.
 const TRIES: u32 = 5;
 const PAUSE_MS: u64 = 3_600_000;
+
+/// The parts in which the cost of a reverted transaction is counted.
+pub const WHOLE: u32 = 4;
 
 /// What a message waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,7 +65,8 @@ pub struct Entry {
     pub next_ms: u64,
     /// Attempts refused in a row.
     pub failures: u32,
-    /// Transactions for it that reverted.
+    /// What transactions for it that reverted have cost, in [`WHOLE`]ths of
+    /// the most that one can.
     pub paid: u32,
     /// Whether the last of them did, so that the next look tells whether
     /// another relayer was faster.
@@ -104,15 +109,15 @@ impl Entry {
     }
 
     /// Puts it off after a transaction for it reverted although the node had
-    /// said it would go through: two minutes, twice as long each time, at
-    /// most a day.
+    /// said it would go through: two minutes, twice as long for each whole
+    /// one it has cost, at most a day.
     pub fn wait_after_revert(&mut self, now_ms: u64) {
-        let doubled = 120_000 << self.paid.saturating_sub(1).min(10);
+        let doubled = 120_000 << (self.paid.saturating_sub(1) / WHOLE).min(10);
         self.next_ms = now_ms + doubled.min(86_400_000);
     }
 
     /// Lets a delivery wait no longer than the `left` seconds to its
-    /// deadline, and as long once `most` transactions for it reverted.
+    /// deadline, and as long once those that reverted have cost `most`.
     pub fn wait_for_deadline(&mut self, now_ms: u64, left: u64, most: u32) {
         let end = now_ms.saturating_add(left.saturating_mul(1_000));
         self.next_ms = if self.paid >= most {
@@ -150,8 +155,10 @@ pub struct Stream {
     span: u64,
     /// Attempts in a row that failed at new blocks, and at old ones.
     tries: [u32; 2],
-    /// When old blocks are read again, after a node refused them.
+    /// When old blocks are read again, after nodes refused them.
     old_from_ms: u64,
+    /// Whether the last old blocks were passed over because they were refused.
+    refused: bool,
 }
 
 impl Default for Stream {
@@ -165,6 +172,7 @@ impl Default for Stream {
             span: MAX_SPAN,
             tries: [0; 2],
             old_from_ms: 0,
+            refused: false,
         }
     }
 }
@@ -199,7 +207,7 @@ impl Stream {
         }
         if sent < self.high.0 {
             let e = format!("counts {sent} messages, fewer than were seen");
-            return Err(self.failed(src, (true, true), &e, now_ms));
+            return Err(self.failed(src, None, Some(&BTreeMap::new()), &e, now_ms));
         }
         for _ in 0..REQUESTS {
             let read = self.read.unwrap_or((next, next));
@@ -215,6 +223,7 @@ impl Stream {
             } else {
                 break;
             };
+            let old = (!newer).then_some(from);
             let found = match logs(src, from, to - 1, None)? {
                 Ok(found) => found,
                 Err(_) if self.span > 1 => {
@@ -223,7 +232,7 @@ impl Stream {
                 }
                 // No block holds so many messages that a node refuses its
                 // logs: it may not keep them, or be asked too much.
-                Err(e) => return Err(self.failed(src, (newer, false), &e.message, now_ms)),
+                Err(e) => return Err(self.failed(src, old, None, &e.message, now_ms)),
             };
             self.span = (self.span * 2).min(MAX_SPAN);
             let last = if to == next { Some(sent) } else { None };
@@ -250,11 +259,12 @@ impl Stream {
             };
             if !whole {
                 let why = "do not show every message";
-                return Err(self.failed(src, (newer, true), why, now_ms));
+                return Err(self.failed(src, old, Some(&seen), why, now_ms));
             }
             if before != (self.low.0, self.high.0) || to == next {
                 self.tries[usize::from(!newer)] = 0;
             }
+            self.refused &= newer;
             self.read = Some(if newer { (read.0, to) } else { (from, read.1) });
         }
         Ok(())
@@ -294,36 +304,52 @@ impl Stream {
         whole
     }
 
-    /// Blocks could not be read, `newer` ones or old ones: the next node is
-    /// asked, and if some message was `missed`, from where the last one that
-    /// was seen leaves off. New blocks that keep failing are left to be read
-    /// as old ones, and those are left alone for an hour.
+    /// Blocks could not be read, the `old` ones from a block on or new ones:
+    /// refused, or with some message missing among those `seen`. The next
+    /// node is asked, for the latter from where the last message known leaves
+    /// off. New blocks that keep failing are left to be read as old ones.
+    /// Those are passed over, so that they do not hide what is older, and all
+    /// is read again in an hour; but a node that refuses one after the other
+    /// keeps none of them, and is left alone for as long.
     fn failed(
         &mut self,
         src: &mut Chain,
-        (newer, missed): (bool, bool),
+        old: Option<u64>,
+        seen: Option<&BTreeMap<u64, u64>>,
         why: &str,
         now_ms: u64,
     ) -> Problem {
-        let e = format!("{}: the logs of {} {why}", src.config.name, src.node.url());
+        let mut e = format!("{}: the logs of {} {why}", src.config.name, src.node.url());
         src.node.rotate();
         let read = self.read.unwrap_or_default();
-        self.read = Some(match (missed, newer) {
-            (false, _) => read,
-            (true, true) => (read.0, self.high.1.max(read.0).min(read.1)),
-            (true, false) => (self.low.1.min(read.1).max(read.0), read.1),
+        self.read = Some(match (seen, old) {
+            (None, _) => read,
+            (_, None) => (read.0, self.high.1.max(read.0).min(read.1)),
+            (_, Some(_)) => (self.low.1.min(read.1).max(read.0), read.1),
         });
-        let tries = &mut self.tries[usize::from(!newer)];
+        let tries = &mut self.tries[usize::from(old.is_some())];
         *tries += 1;
-        if *tries >= TRIES {
-            *tries = 0;
-            if newer {
-                // From the head, with the next answer.
-                self.read = None;
-            } else {
-                self.old_from_ms = now_ms + PAUSE_MS;
-            }
+        if *tries < TRIES {
+            return e.into();
         }
+        *tries = 0;
+        let Some(from) = old else {
+            // From the head, with the next answer.
+            self.read = None;
+            return e.into();
+        };
+        if seen.is_none() && self.refused {
+            self.old_from_ms = now_ms + PAUSE_MS;
+            return e.into();
+        }
+        self.refused = seen.is_none();
+        let lowest = seen.and_then(|seen| seen.range(..self.low.0).next());
+        // What is missing later on is looked for from here on, not in the
+        // blocks passed over.
+        self.low = (lowest.map_or(self.low.0, |(nonce, _)| *nonce), from);
+        self.read = Some((from, read.1));
+        self.again_ms.get_or_insert(now_ms + PAUSE_MS);
+        let _ = write!(e, "; blocks from {from} on are passed over for an hour");
         e.into()
     }
 
@@ -358,7 +384,8 @@ impl Stream {
     }
 
     /// Drops messages beyond [`MAX_ENTRIES`]; whether there were any. First
-    /// go those that failed most, then those of whoever has the most.
+    /// go those that failed most, then those of whoever has the most; and
+    /// last those paid for in vain, of which it must be known how often.
     fn bound(&mut self) -> bool {
         let excess = self.entries.len().saturating_sub(MAX_ENTRIES);
         if excess == 0 {
@@ -368,7 +395,8 @@ impl Stream {
         for e in self.entries.values() {
             *of.entry(e.sender).or_default() += 1;
         }
-        let worth = |(id, e): (&Hash, &Entry)| (e.failures, of[&e.sender], e.nonce, *id);
+        let worth =
+            |(id, e): (&Hash, &Entry)| (e.paid == 0, e.failures, of[&e.sender], e.nonce, *id);
         let mut all: Vec<_> = self.entries.iter().map(worth).collect();
         all.sort_unstable_by(|a, b| b.cmp(a));
         for (.., id) in &all[..excess] {
@@ -433,7 +461,6 @@ mod tests {
     use crate::rpc::Transport;
 
     /// A messenger as a node tells of it.
-    #[derive(Default)]
     struct Ledger {
         /// Its messages, each with its block.
         sent: Vec<(u64, Message)>,
@@ -443,6 +470,20 @@ mod tests {
         uncounted: u64,
         /// Requests for logs.
         asked: u32,
+        /// Blocks whose logs it refuses.
+        refused: std::ops::RangeInclusive<u64>,
+    }
+
+    impl Default for Ledger {
+        fn default() -> Ledger {
+            Ledger {
+                sent: Vec::new(),
+                hidden: BTreeSet::new(),
+                uncounted: 0,
+                asked: 0,
+                refused: u64::MAX..=u64::MAX,
+            }
+        }
     }
 
     struct Node(Rc<RefCell<Ledger>>);
@@ -460,6 +501,10 @@ mod tests {
                 l.asked += 1;
                 let at = |name: &str| quantity64(&call["params"][0][name]).unwrap();
                 let range = at("fromBlock")..=at("toBlock");
+                if range.start() <= l.refused.end() && l.refused.start() <= range.end() {
+                    let error = json!({"message": "no"});
+                    return Ok(json!([{"id": call["id"], "error": error}]).to_string());
+                }
                 let shown = l.sent.iter();
                 let shown =
                     shown.filter(|(b, m)| range.contains(b) && !l.hidden.contains(&m.nonce));
@@ -525,16 +570,15 @@ mod tests {
     fn a_message_that_a_node_leaves_out_is_missed_and_found() {
         let (ledger, mut src) = sent(500);
         let mut s = Stream::default();
-        // An old one: what lies before it waits.
+        // An old one: what lies before it is read all the same.
         ledger.borrow_mut().hidden = [260].into();
-        let mut failed = 0;
-        for _ in 0..20 {
-            failed += u32::from(s.scan(&mut src, DST, 0).is_err());
-        }
-        assert_eq!(failed, TRIES);
+        let failed = failures(&mut s, &mut src);
+        assert_eq!(failed.len(), TRIES as usize);
+        assert!(failed[4].contains("are passed over for an hour"));
+        assert!(!failed[3].contains("passed over"));
         assert!(s.unread(&src) && !s.reading(&src, 0));
-        assert!(s.reading(&src, PAUSE_MS));
-        assert!(!nonces(&s).contains(&260) && nonces(&s).contains(&500));
+        let known: Vec<_> = ours(1..=500).into_iter().filter(|n| *n != 260).collect();
+        assert_eq!(nonces(&s), known);
         // An hour later the node may have mended.
         ledger.borrow_mut().hidden.clear();
         for _ in 0..3 {
@@ -585,6 +629,46 @@ mod tests {
         assert!(e.text.contains("fewer than were seen"), "{}", e.text);
     }
 
+    /// Why scans failed in many rounds at one time.
+    fn failures(s: &mut Stream, src: &mut Chain) -> Vec<String> {
+        let rounds = 0..60;
+        rounds
+            .filter_map(|_| s.scan(src, DST, 0).err().map(|e| e.text))
+            .collect()
+    }
+
+    #[test]
+    fn a_log_that_is_nowhere_hides_nothing_older() {
+        // More than one request before the missing one, and one after it; the
+        // first message of all is missing too.
+        let (ledger, mut src) = sent(400);
+        ledger.borrow_mut().hidden = [1, 200].into();
+        let mut s = Stream::default();
+        assert_eq!(failures(&mut s, &mut src).len(), 2 * TRIES as usize);
+        let known: Vec<_> = ours(2..=400).into_iter().filter(|n| *n != 200).collect();
+        assert_eq!(nonces(&s), known);
+        assert!(s.unread(&src) && !s.reading(&src, 0));
+    }
+
+    #[test]
+    fn blocks_that_are_refused_are_passed_over_but_not_for_ever() {
+        let (ledger, mut src) = sent(20);
+        ledger.borrow_mut().refused = 1_200..=1_200;
+        let mut s = Stream::default();
+        // Refused, and then the number in it is missing.
+        assert_eq!(failures(&mut s, &mut src).len(), 2 * TRIES as usize);
+        let known: Vec<_> = ours(1..=20).into_iter().filter(|n| *n != 12).collect();
+        assert_eq!(nonces(&s), known);
+        assert!(s.unread(&src) && !s.reading(&src, 0));
+        // Those before a height that no node keeps are left alone.
+        ledger.borrow_mut().refused = 0..=1_200;
+        let mut s = Stream::default();
+        assert_eq!(failures(&mut s, &mut src).len(), 2 * TRIES as usize);
+        assert_eq!(nonces(&s), ours(13..=20));
+        assert!(s.unread(&src) && !s.reading(&src, 0));
+        assert!(s.reading(&src, PAUSE_MS));
+    }
+
     #[test]
     fn what_a_full_table_drops_is_found_again() {
         let (ledger, mut src) = sent(40);
@@ -594,6 +678,10 @@ mod tests {
         let find = |s: &Stream, n: u64| s.entries.iter().find(|e| e.1.nonce == n).map(|e| *e.0);
         let failed = find(&s, 20).unwrap();
         s.entries.get_mut(&failed).unwrap().failures = 3;
+        // One that was paid for in vain more than once stays known.
+        let paid = find(&s, 19).unwrap();
+        let entry = s.entries.get_mut(&paid).unwrap();
+        (entry.failures, entry.paid) = (9, 8);
         // A flood of one sender fills the table.
         let id = |n: usize| {
             let mut id = [0xFF; 32];
@@ -611,6 +699,7 @@ mod tests {
         // It takes the new ones for one that failed and one of the flood.
         assert_eq!(s.entries.len(), MAX_ENTRIES);
         assert_eq!(find(&s, 20), None);
+        assert_eq!(s.entries[&paid].paid, 8);
         assert!(find(&s, 41).is_some() && find(&s, 43).is_some());
         assert_eq!(
             s.entries.values().filter(|e| e.nonce == 0).count(),

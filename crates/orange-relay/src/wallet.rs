@@ -219,8 +219,8 @@ struct Pending<T> {
 pub enum End {
     /// It ran.
     Done,
-    /// It reverted.
-    Reverted,
+    /// It reverted, with so much gas used.
+    Reverted(u64),
     /// Its nonce was used, and the node knows no receipt of it.
     Replaced,
 }
@@ -442,10 +442,14 @@ impl<T: Clone> Wallet<T> {
                 .filter_map(Result::ok)
                 // One that used no gas did not run: the block holds it all
                 // the same (spec 20 §3.2), and another took its nonce.
-                .filter(|r| quantity64(&r["gasUsed"]).is_some_and(|gas| gas != 0))
-                .find_map(|r| quantity64(&r["status"]))
-                .map_or(End::Replaced, |s| {
-                    if s == 1 { End::Done } else { End::Reverted }
+                .filter_map(|r| quantity64(&r["status"]).zip(quantity64(&r["gasUsed"])))
+                .find(|(_, gas)| *gas != 0)
+                .map_or(End::Replaced, |(status, gas)| {
+                    if status == 1 {
+                        End::Done
+                    } else {
+                        End::Reverted(gas)
+                    }
                 });
             self.ended.push((self.pending.remove(0).purpose, end));
         }
@@ -700,7 +704,7 @@ mod tests {
         (account.borrow_mut().latest, account.borrow_mut().status) = (1, Some((1, 9)));
         assert_eq!(sync(&mut w, &mut node, 40), [(1, End::Done)]);
         (account.borrow_mut().latest, account.borrow_mut().status) = (2, Some((0, 9)));
-        assert_eq!(sync(&mut w, &mut node, 40), [(2, End::Reverted)]);
+        assert_eq!(sync(&mut w, &mut node, 40), [(2, End::Reverted(9))]);
         // Another program with the same key took the nonce.
         send(&mut w, &mut node, 3).unwrap();
         (account.borrow_mut().latest, account.borrow_mut().status) = (3, None);

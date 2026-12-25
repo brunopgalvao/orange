@@ -27,17 +27,30 @@ const VERIFY_GAS: u64 = 500_000;
 /// time, and at most.
 const RETRY_MS: u64 = 30_000;
 const MAX_RETRY_MS: u64 = 3_600_000;
-/// Rounds in which a root of the light client must look forged, asking
-/// another node each time, before it is said to be.
-const DOUBTS: u32 = 3;
+/// Rounds in which a root of the light client must look forged, and nodes of
+/// each chain that must say so, before it is said to be.
+const DOUBTS: usize = 3;
+/// How long to look for so many nodes if others do not answer or lag.
+const DOUBT_MS: u64 = 300_000;
+/// How far two chains' clocks may be apart.
+const SKEW_MS: u64 = 10_000;
 /// Most roots compared with the remote's in one round.
 const MAX_COMPARED: usize = 256;
 /// Blocks looked at again for them, as the node asked may have lagged.
 const MARGIN: u64 = 256;
-/// Heights that a remote's node may lag behind what its chain certified.
-const FAR_AHEAD: u64 = 256;
 /// How long a root that was submitted may take to show.
 const SETTLE_MS: u64 = 10_000;
+
+/// A root of the light client that some node speaks against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Doubt {
+    height: u64,
+    since_ms: u64,
+    /// Rounds in which a node did.
+    rounds: usize,
+    /// The nodes asked in them, of the client's chain and of the remote.
+    nodes: [BTreeSet<usize>; 2],
+}
 
 /// A message that waits for a proof of the remote's state.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,7 +148,7 @@ pub struct Link {
     compared: (u64, u64),
     /// A height whose root in the client is not the remote's, and in how
     /// many rounds it was not.
-    doubted: Option<(u64, u32)>,
+    doubted: Option<Doubt>,
 }
 
 fn num(v: u64) -> Abi {
@@ -281,7 +294,7 @@ impl Link {
         self.live = true;
         // What the client holds is looked at even while its keys cannot
         // follow, and the keys followed whatever it holds.
-        let honest = self.compare(host, remote);
+        let honest = self.compare(host, remote, now_ms);
         let followed = self.follow_keys(host, remote, now_ms, patience_ms);
         if honest.as_ref().is_err_and(|e| e.operator) {
             self.live = false;
@@ -292,9 +305,14 @@ impl Link {
     /// Compares the roots that the client was given since the last time with
     /// the remote's own, whoever submitted them: one the remote never had
     /// means that its keys, or the client, are in wrong hands.
-    fn compare(&mut self, host: &mut Chain, remote: &mut Chain) -> Result<(), Problem> {
+    fn compare(
+        &mut self,
+        host: &mut Chain,
+        remote: &mut Chain,
+        now_ms: u64,
+    ) -> Result<(), Problem> {
         let (latest, block) = (self.latest, host.head());
-        let doubted = self.doubted.map(|(height, _)| height);
+        let doubted = self.doubted.as_ref().map(|d| d.height);
         if doubted.is_none() && (latest == self.compared.0 || latest == 0) {
             self.compared = (latest, block);
             return Ok(());
@@ -334,7 +352,6 @@ impl Link {
         for ((height, held), theirs) in heights.iter().zip(held.chunks(2)).zip(theirs) {
             let gone = held[0][..] == [0; 32] || word(&held[1], 0) != Some(0);
             let same = theirs.is_some_and(|root| held[0][..] == root);
-            // One the remote's node does not have yet may be ahead of it.
             if !gone && !same {
                 wrong = wrong.or(Some((*height, theirs.is_none())));
             }
@@ -343,30 +360,47 @@ impl Link {
             (self.compared, self.doubted) = ((latest, block), None);
             return Ok(());
         };
-        let rounds = match self.doubted {
-            Some((doubted, rounds)) if doubted == height => rounds,
-            _ => 0,
-        };
-        if ahead && height <= remote.height.saturating_add(FAR_AHEAD) {
-            // No node has spoken against it: this is not a round that counts.
-            self.doubted = Some((height, rounds));
+        let seen_ms = now_ms.max(host.time.saturating_mul(1_000));
+        let mut doubt = self.doubted.take().filter(|d| d.height == height);
+        let doubt = doubt.get_or_insert_with(|| Doubt {
+            height,
+            since_ms: seen_ms,
+            rounds: 0,
+            nodes: Default::default(),
+        });
+        // A root is of a block that was there when the client held it. A node
+        // without that block says nothing until its own head is later.
+        let later = remote.time.saturating_mul(1_000) >= doubt.since_ms.saturating_add(SKEW_MS);
+        if ahead && (height <= remote.height || !later) {
             if height <= remote.height {
                 // This node ought to have the header.
-                remote.node.rotate();
+                remote.turn(now_ms);
             }
+            self.doubted = Some(doubt.clone());
             return Ok(());
         }
-        let rounds = rounds.saturating_add(1);
-        self.doubted = Some((height, rounds));
-        host.node.rotate();
-        remote.node.rotate();
+        doubt.rounds += 1;
+        let mut enough = true;
+        for (nodes, chain) in doubt.nodes.iter_mut().zip([&mut *host, &mut *remote]) {
+            let (at, all) = chain.node.place();
+            nodes.insert(at);
+            enough &= nodes.len() >= DOUBTS.min(all);
+            chain.turn(now_ms);
+        }
+        enough |= now_ms.saturating_sub(doubt.since_ms) >= DOUBT_MS;
+        let sure = doubt.rounds >= DOUBTS && enough;
+        let (say, of) = (doubt.nodes[1].len(), remote.node.place().1);
+        self.doubted = Some(doubt.clone());
         let e = format!(
             "{}: the light client {} holds a root of height {height} that the chain never had",
             host.config.name,
             hex(&self.client)
         );
-        Err(if rounds >= DOUBTS {
-            Problem::operator(format!("{e}: have the guardian suspend the verifier"))
+        Err(if sure {
+            Problem::operator(format!(
+                "{e}: have the guardian suspend the verifier (so say {say} of {of} nodes of {})",
+                remote.config.name
+            ))
         } else {
             format!("{e}, as one node says: asking others").into()
         })
@@ -861,37 +895,83 @@ mod tests {
     #[test]
     fn only_nodes_that_speak_against_a_root_are_counted() {
         let mut host = chain_of(Box::new(Client));
-        let mut link = Link {
+        let start = || Link {
             latest: 5,
             ..Link::default()
         };
-        let urls = vec!["http://one".to_owned(), "http://two".to_owned()];
-        // The head is below the root: no node has to have it, and none is
-        // left for that.
-        let node = Script(|_| Ok(Value::Null));
-        let mut remote = chain(node.0);
-        remote.node = Endpoint::new(Box::new(node), urls);
-        for _ in 0..DOUBTS {
-            assert_eq!(link.compare(&mut host, &mut remote), Ok(()));
-            assert_eq!(remote.node.url(), "http://one");
+        // Two nodes of the remote that answer with what `script` says.
+        let remote = |script| {
+            let mut remote = chain(script);
+            let urls = ["http://one", "http://two"].map(str::to_owned);
+            remote.node = Endpoint::new(Box::new(Script(script)), urls.to_vec());
+            remote
+        };
+        let none = |_: &str| Ok(Value::Null);
+        // A head below the root that is no later than the root was seen: the
+        // node has yet to get there, however far it is.
+        let mut link = start();
+        let mut behind = remote(none);
+        (behind.time, behind.height) = (109, 1);
+        for _ in 0..5 {
+            let said = link.compare(&mut host, &mut behind, 100_000);
+            assert_eq!((said, behind.node.place().0), (Ok(()), 0));
         }
-        // A node whose head is above it ought to: another is asked.
-        remote.height = 5;
-        for other in ["http://two", "http://one", "http://two"] {
-            assert_eq!(link.compare(&mut host, &mut remote), Ok(()));
-            assert_eq!(remote.node.url(), other);
+        // A node whose head is above it ought to have it: another is asked.
+        behind.height = 5;
+        for other in [1, 0, 1] {
+            let said = link.compare(&mut host, &mut behind, 109_000);
+            assert_eq!((said, behind.node.place().0), (Ok(()), other));
         }
-        // None of these rounds helps a node that lies now.
-        let mut remote = chain(|_| Ok(json!({"stateRoot": hex(&[8; 32])})));
-        remote.height = 5;
+        // None of these rounds helps nodes that lie now, one after the other.
+        let mut lying = remote(|_| Ok(json!({"stateRoot": hex(&[8; 32])})));
+        (lying.time, lying.height) = (109, 5);
         for round in 1..=DOUBTS {
-            let e = link.compare(&mut host, &mut remote).unwrap_err();
+            let e = link.compare(&mut host, &mut lying, 109_000).unwrap_err();
             assert_eq!(e.operator, round == DOUBTS, "{round}: {}", e.text);
         }
         // One that shows the root clears it.
-        let mut remote = chain(|_| Ok(json!({"stateRoot": hex(&[9; 32])})));
-        assert_eq!(link.compare(&mut host, &mut remote), Ok(()));
+        let mut honest = remote(|_| Ok(json!({"stateRoot": hex(&[9; 32])})));
+        assert_eq!(link.compare(&mut host, &mut honest, 109_000), Ok(()));
         assert_eq!((link.doubted, link.compared.0), (None, 5));
+
+        // Later than the root was seen, and still without its block: no
+        // such block was there.
+        let mut link = start();
+        let mut later = remote(none);
+        later.time = 109;
+        assert_eq!(link.compare(&mut host, &mut later, 100_000), Ok(()));
+        later.time = 110;
+        for round in 1..=DOUBTS {
+            let e = link.compare(&mut host, &mut later, 111_000).unwrap_err();
+            assert_eq!(e.operator, round == DOUBTS, "{round}: {}", e.text);
+        }
+        // The host's clock counts if it is ahead of this machine's.
+        let mut link = start();
+        host.time = 101;
+        assert_eq!(link.compare(&mut host, &mut later, 0), Ok(()));
+        assert_eq!(link.compare(&mut host, &mut later, 100_000), Ok(()));
+        host.time = 0;
+
+        // The same node again and again is one node, until no other has
+        // answered for minutes.
+        let mut link = start();
+        for _ in 0..9 {
+            let e = link.compare(&mut host, &mut lying, 109_000).unwrap_err();
+            assert!(!e.operator);
+            lying.node.rotate();
+        }
+        let e = link
+            .compare(&mut host, &mut lying, 109_000 + DOUBT_MS)
+            .unwrap_err();
+        assert!(
+            e.operator && e.text.contains("say 1 of 2 nodes of north"),
+            "{}",
+            e.text
+        );
+        // With an old head it is `stale` that asks another.
+        assert_eq!(lying.node.place().0, 1);
+        assert!(lying.stale(109_000 + DOUBT_MS).is_some());
+        assert_eq!(lying.node.place().0, 0);
     }
 
     /// A messenger whose route leads to a verifier of sixes.

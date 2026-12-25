@@ -191,10 +191,21 @@ impl Chain {
         Ok(())
     }
 
+    fn is_stale(&self, now_ms: u64) -> bool {
+        now_ms.saturating_sub(self.time.saturating_mul(1_000)) > STALE_MS
+    }
+
+    /// Asks another node from now on, unless [`Chain::stale`] will at the
+    /// end of the round: both would pass over every second node.
+    pub fn turn(&mut self, now_ms: u64) {
+        if !self.is_stale(now_ms) {
+            self.node.rotate();
+        }
+    }
+
     /// Says so if the head is old, and asks another node next time.
     pub fn stale(&mut self, now_ms: u64) -> Option<Problem> {
-        let age = now_ms.saturating_sub(self.time.saturating_mul(1_000));
-        (age > STALE_MS).then(|| {
+        self.is_stale(now_ms).then(|| {
             let url = self.node.url().to_owned();
             self.node.rotate();
             format!("{url}: its head is more than {} s old", STALE_MS / 1_000).into()

@@ -11,7 +11,7 @@ use crate::chain::{Chain, Job, Problem};
 use crate::config::{ChainConfig, Config, Confirm, MAX_TX_GAS};
 use crate::link::{Held, Link, Want, explain, refusal, retry_at};
 use crate::rpc::{Endpoint, RpcError, Transport, hex};
-use crate::stream::{Entry, Phase, Stream, message};
+use crate::stream::{Entry, Phase, Stream, WHOLE, message};
 use crate::wallet::{Class, DAY_MS, End, Refused, Shares, Signer};
 
 /// Most messages looked at in one round.
@@ -19,8 +19,11 @@ const LOOKS: usize = 512;
 /// Most transactions of one key on their way before no more deliveries are
 /// sent, and before no more ends of messages are.
 const MAX_IN_FLIGHT: [usize; 2] = [16, 24];
-/// Reverted transactions after which a delivery is not paid for again.
-const MAX_PAID: u32 = 3;
+/// What reverted transactions may have cost, in [`WHOLE`]ths of the most gas
+/// a delivery can need, before it is not paid for again: a recipient that
+/// burns all it is given gets three, while one that found a limit used up by
+/// another transfer, which costs little, gets up to twelve.
+const MAX_PAID: u32 = 3 * WHOLE;
 /// What a delivery takes at most beside its recipient's share (spec 26 §8.1).
 const DELIVERY_GAS: u64 = 500_000;
 /// The part of what deliveries may cost in a day, and of what the ends of
@@ -85,6 +88,11 @@ fn short(id: &Hash) -> String {
     hex(&id[..8])
 }
 
+/// The most gas a delivery can need whose sender promised `dst_gas`.
+fn promised(dst_gas: u32) -> u64 {
+    u64::from(dst_gas) * 64 / 63 + DELIVERY_GAS
+}
+
 /// The gas limits to send with, the best first, given what the node estimated
 /// for a call with `length` bytes of data, which is not believed any more once
 /// it `failed`.
@@ -107,7 +115,7 @@ fn gas_limits(
         Err(e) => return Err(explain(&e.data, &e.message)),
     };
     if phase == Phase::Deliver {
-        let promised = u64::from(dst_gas) * 64 / 63 + DELIVERY_GAS;
+        let promised = promised(dst_gas);
         let needed = estimate.unwrap_or(promised);
         if needed > max {
             return Err(format!("needs {needed} gas, more than maxMessageGas"));
@@ -350,20 +358,27 @@ impl Relayer {
         };
         self.lines.push(match end {
             End::Done => format!("{name}: {what}"),
-            End::Reverted => format!("{name}: reverted, not done: {what}"),
+            End::Reverted(_) => format!("{name}: reverted, not done: {what}"),
             End::Replaced => format!("{name}: outcome unknown, looking again: {what}"),
         });
         match end {
             End::Done => self.holds[i] /= 2,
             // Roots and clocks collide only with other relayers'.
-            End::Reverted if id.is_none() => self.give_way(i),
+            End::Reverted(_) if id.is_none() => self.give_way(i),
             _ => {}
         }
         let mut entries = self.streams.iter_mut().map(|s| &mut s.entries);
         if let Some(entry) = id.and_then(|id| entries.find_map(|e| e.get_mut(&id))) {
             entry.next_ms = now_ms;
-            if end == End::Reverted {
-                entry.paid = entry.paid.saturating_add(1);
+            if let End::Reverted(gas) = end {
+                let parts = match job {
+                    Job::Deliver(_) => {
+                        let part = promised(entry.dst_gas).div_ceil(u64::from(WHOLE));
+                        u32::try_from(gas.div_ceil(part)).unwrap_or(WHOLE)
+                    }
+                    _ => WHOLE,
+                };
+                entry.paid = entry.paid.saturating_add(parts.clamp(1, WHOLE));
                 entry.raced = true;
             }
         }
@@ -574,7 +589,17 @@ impl Relayer {
             if held.usable_ms.is_none() {
                 continue;
             }
-            let dst_gas = self.streams[source].entries[&want.id].dst_gas;
+            let entries = &self.streams[source].entries;
+            let (dst_gas, paid) = (entries[&want.id].dst_gas, entries[&want.id].paid);
+            // Of those that reverted, one at a time: what it takes of a limit
+            // shows in the estimate of the next.
+            let again = |j: &Job| matches!(j, Job::Deliver(id) if entries.get(id).is_some_and(|e| e.paid != 0));
+            if want.phase == Phase::Deliver
+                && paid != 0
+                && self.chains[host].wallet.in_flight().any(again)
+            {
+                continue;
+            }
             if want.phase == Phase::Deliver && dst_gas >= too_dear {
                 continue;
             }
