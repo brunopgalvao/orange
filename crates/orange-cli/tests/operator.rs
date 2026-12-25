@@ -57,7 +57,9 @@ fn key(i: u8) -> SigningKey {
 impl Chain {
     /// A chain whose governance account is `key(1)`, with `more` in its
     /// genesis; the keys 1 to 4 and 6 and the validator's, 5, have ether, and
-    /// key 7 has sent much before.
+    /// key 7 has sent much before. A slot leaves a slow build time to make a
+    /// block: a node that is behind makes one between any two blocks it
+    /// searches for a log, and each search then doubles the chain.
     fn start(name: &str, more: &str) -> Chain {
         let dir = Scratch::dir("operator", name);
         let keys = [key(1), key(2), key(3), key(4), dev_key(), key(6), key(7)];
@@ -67,7 +69,7 @@ impl Chain {
         }
         let rich = |k: &SigningKey| format!("\"{}\": \"{}\"", data(&address(k)), 10u128.pow(20));
         let genesis = format!(
-            r#"{{"chainId": 1337, "slotMs": 50, "maxTxs": 64, "governance": "{}", {more} "alloc": {{{}, "{}": {{"balance": "1", "nonce": "0x3e9"}}}}}}"#,
+            r#"{{"chainId": 1337, "slotMs": 250, "maxTxs": 64, "governance": "{}", {more} "alloc": {{{}, "{}": {{"balance": "1", "nonce": "0x3e9"}}}}}}"#,
             data(&address(&key(1))),
             keys[..6].iter().map(rich).collect::<Vec<_>>().join(", "),
             data(&address(&keys[6])),
@@ -790,7 +792,7 @@ fn a_module_and_the_lane_go_through_a_vote() {
     let chain = Chain::start(
         "stake",
         &format!(
-            r#""governanceMode": "stake", "votingBlocks": 100, "timelockBlocks": 40, "quorumBps": 5000,
+            r#""governanceMode": "stake", "votingBlocks": 40, "timelockBlocks": 10, "quorumBps": 5000,
             "modules": [{{"address": "0x{0}", "code": "{1}", "init": "0x{0}"}}],"#,
             "57".repeat(20),
             data(&code),
