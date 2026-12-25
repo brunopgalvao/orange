@@ -5,6 +5,7 @@
 use alloc::vec::Vec;
 
 use crate::codec::{Decode, DecodeError, Decoder, Encode, Encoder, Seq};
+use crate::files::Keccak;
 use crate::types::{Address, Hash};
 
 macro_rules! record {
@@ -580,8 +581,8 @@ record! {
 }
 
 record! {
-    /// What a leader proposes in a view. The proposal hash is `keccak256` of
-    /// this encoding; it is what votes name and what parents link to.
+    /// What a leader proposes in a view. Its hash, [`proposal_hash`], is what
+    /// votes name and what parents link to.
     Proposal {
         /// View the proposal was made in.
         view: u64,
@@ -605,6 +606,42 @@ record! {
         /// most [`crate::staking::MAX_DKG`].
         dkg: Seq<Vec<u8>>,
     }
+}
+
+/// Length of a proposal's hash preimage ([`Proposal::hash_preimage`]).
+pub const PROPOSAL_PREIMAGE_LENGTH: usize = 192;
+
+impl Proposal {
+    /// What the proposal hash is the `keccak256` of (spec 08 §4): the fixed
+    /// fields before `txs`, 96 bytes as encoded, then the `keccak256` of
+    /// each encoded list, `txs`, `evidence` and `dkg`. Its length does not
+    /// depend on what the proposal carries, so a light client is given these
+    /// 192 bytes in place of the proposal (spec 17 §4).
+    #[must_use]
+    pub fn hash_preimage(&self, keccak: Keccak<'_>) -> [u8; PROPOSAL_PREIMAGE_LENGTH] {
+        let mut e = Encoder::new();
+        self.view.encode(&mut e);
+        self.height.encode(&mut e);
+        self.parent.encode(&mut e);
+        self.timestamp_ms.encode(&mut e);
+        self.anchor_height.encode(&mut e);
+        self.anchor_root.encode(&mut e);
+        e.put(&keccak(&self.txs.to_bytes()));
+        e.put(&keccak(&self.evidence.to_bytes()));
+        e.put(&keccak(&self.dkg.to_bytes()));
+        let mut out = [0; PROPOSAL_PREIMAGE_LENGTH];
+        out.copy_from_slice(&e.finish());
+        out
+    }
+}
+
+/// The hash of `proposal` (spec 08 §4): `keccak256` of
+/// [`Proposal::hash_preimage`], and not of its encoding. Everything that
+/// hashes a proposal calls this, or hashes the preimage where that is all
+/// it holds.
+#[must_use]
+pub fn proposal_hash(keccak: Keccak<'_>, proposal: &Proposal) -> Hash {
+    keccak(&proposal.hash_preimage(keccak))
 }
 
 /// A recoverable secp256k1 signature: `r || s || recovery id`.
@@ -1050,13 +1087,24 @@ pub mod consensus {
         const PARTIALS: usize = 2 + crate::staking::MAX_REGISTERED
             * crate::staking::SHARES_PER_MEMBER as usize
             * (8 + 4 + 1 + 48);
+        /// The longest DKG envelope, a confirmation: the tag and the
+        /// envelope's length, its epoch, kind and signature, and in its body
+        /// the key set, a point per share of the threshold, and a public
+        /// share per share, each list with its length.
+        #[allow(clippy::cast_possible_truncation)]
+        const CONFIRMATION: usize = {
+            let shares =
+                crate::staking::MAX_REGISTERED * crate::staking::SHARES_PER_MEMBER as usize;
+            let threshold = shares * 2 / 3 + 1;
+            let body = 3 + threshold * 96 + 2 + shares * (1 + 96);
+            1 + 3 + 8 + 1 + 3 + body + 65
+        };
         match tag {
             0 => 1 + MAX_PROPOSAL_BYTES + 65,
             1 | 2 => VOTE,
             3 => 1 + CERTIFICATE + 1 + MAX_PROPOSAL_BYTES,
             4 => VOTE + PARTIALS,
-            // Evidence can hold a proposal, in under a KiB of its own.
-            5 => MAX_PROPOSAL_BYTES + (1 << 10),
+            5 => CONFIRMATION,
             6 => 1 + 8 + 65,
             _ => 0,
         }
@@ -1583,11 +1631,63 @@ mod tests {
         });
     }
 
+    /// The hash covers the 96 bytes of fixed fields as encoded and each list
+    /// by its own hash (spec 08 §4), so the preimage has one length, and no
+    /// field can change without changing it.
+    #[test]
+    fn a_proposal_is_hashed_by_a_short_preimage() {
+        // Not keccak256, but it tells inputs apart by content and length.
+        let hash = |bytes: &[u8]| -> Hash {
+            let mut out = [0u8; 32];
+            out[..8].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+            for (i, b) in bytes.iter().enumerate() {
+                let at = 8 + i % 24;
+                out[at] = out[at].rotate_left(3) ^ b;
+            }
+            out
+        };
+        let proposal = Proposal {
+            view: 1,
+            height: 2,
+            parent: [3; 32],
+            timestamp_ms: 4,
+            anchor_height: 5,
+            anchor_root: [6; 32],
+            txs: Seq(vec![vec![7; 300], vec![8]]),
+            evidence: Seq(vec![Evidence::default()]),
+            dkg: Seq(vec![vec![9; 200]]),
+        };
+        let preimage = proposal.hash_preimage(&hash);
+        assert_eq!(preimage.len(), PROPOSAL_PREIMAGE_LENGTH);
+        assert_eq!(preimage[..96], proposal.to_bytes()[..96]);
+        assert_eq!(preimage[96..128], hash(&proposal.txs.to_bytes()));
+        assert_eq!(preimage[128..160], hash(&proposal.evidence.to_bytes()));
+        assert_eq!(preimage[160..], hash(&proposal.dkg.to_bytes()));
+        assert_eq!(proposal_hash(&hash, &proposal), hash(&preimage));
+        assert_ne!(proposal_hash(&hash, &proposal), hash(&proposal.to_bytes()));
+        let changes: [fn(&mut Proposal); 9] = [
+            |p| p.view += 1,
+            |p| p.height += 1,
+            |p| p.parent[0] ^= 1,
+            |p| p.timestamp_ms += 1,
+            |p| p.anchor_height += 1,
+            |p| p.anchor_root[31] ^= 1,
+            |p| p.txs.0.swap(0, 1),
+            |p| p.evidence.0.clear(),
+            |p| p.dkg.0.push(vec![]),
+        ];
+        for change in changes {
+            let mut other = proposal.clone();
+            change(&mut other);
+            assert_ne!(other.hash_preimage(&hash), preimage);
+        }
+    }
+
     /// Every kind's bound is the length of its longest honest message (spec
-    /// 08 §4), the envelope's aside, which leaves room around a proposal.
+    /// 08 §4), for an envelope a confirmation of the largest key set.
     #[test]
     fn message_bounds_fit_the_longest_honest_messages() {
-        use crate::staking::{MAX_REGISTERED, PartialShare};
+        use crate::staking::{DkgEnvelope, KeySetVote, MAX_REGISTERED, PartialShare};
         use consensus::{MAX_PROPOSAL_BYTES, max_message_bytes};
         let (view, hash, signature) = (u64::MAX, [9; 32], Signature([9; 65]));
         let mut proposal = Proposal::default();
@@ -1609,6 +1709,12 @@ mod tests {
             };
             4 * MAX_REGISTERED
         ];
+        let equal = [(1, true); MAX_REGISTERED];
+        let (shares, threshold) = crate::staking::stake_shares(&equal);
+        let vote = KeySetVote {
+            key_set: vec![0; 96 * threshold as usize],
+            public_shares: Seq(vec![vec![0; 96]; shares.iter().sum::<u32>() as usize]),
+        };
         let longest = [
             ConsensusMessage::Propose {
                 proposal: proposal.clone(),
@@ -1639,13 +1745,22 @@ mod tests {
                 signature,
                 partials: Seq(partials),
             },
+            ConsensusMessage::Dkg {
+                envelope: DkgEnvelope {
+                    epoch: view,
+                    kind: crate::staking::envelope::CONFIRM,
+                    body: vote.to_bytes(),
+                    signature,
+                }
+                .to_bytes(),
+            },
             ConsensusMessage::Fetch { view, signature },
         ];
         for m in longest {
             let bytes = m.to_bytes();
             assert_eq!(bytes.len(), max_message_bytes(bytes[0]), "{}", bytes[0]);
         }
-        assert_eq!(max_message_bytes(5), MAX_PROPOSAL_BYTES + 1_024);
+        assert_eq!(max_message_bytes(5), 164_982);
         assert_eq!(max_message_bytes(7), 0);
     }
 }

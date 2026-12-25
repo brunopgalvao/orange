@@ -6,6 +6,7 @@
 
 use alloc::vec::Vec;
 
+use crate::chain::PROPOSAL_PREIMAGE_LENGTH;
 use crate::codec::{Decode, DecodeError, Decoder, Encode, Encoder, Seq};
 use crate::staking::{G1_LENGTH, G2_LENGTH, PartialShare};
 use crate::types::Hash;
@@ -63,11 +64,6 @@ pub const MAX_REPORT: usize = 1 << 17;
 /// Most threshold evidence records one query answer holds.
 pub const MAX_EVIDENCE_QUERY: usize = 64;
 
-/// Bytes of threshold evidence after which a query answer takes no further
-/// record: one record can be as long as a proposal, and a page of 64 that
-/// long would not fit a query's gas.
-pub const MAX_EVIDENCE_QUERY_BYTES: usize = 1 << 20;
-
 /// Kinds of threshold misbehaviour (spec 15 §5.1).
 pub mod offence {
     /// A partial signature over a proposal whose anchor root is not the
@@ -107,8 +103,7 @@ pub mod keys {
 pub mod query {
     /// `(u64 from) -> Handoff`: the handoff out of key set `from`; status 1 if none.
     pub const HANDOFF: &str = "handoff";
-    /// `(u64 first) -> vec<ThresholdEvidence>`: the records from `first`, at most 64
-    /// and none after the one that takes them past [`MAX_EVIDENCE_QUERY_BYTES`](super::MAX_EVIDENCE_QUERY_BYTES).
+    /// `(u64 first) -> vec<ThresholdEvidence>`: the records from `first`, at most 64.
     pub const THRESHOLD_EVIDENCE: &str = "threshold_evidence";
 }
 
@@ -277,15 +272,16 @@ record! {
         index: u32,
         /// The compressed partial signature (48 bytes).
         signature: Vec<u8>,
-        /// For a proposal (`ANCHOR`, `STALE_KEY`) the encoded proposal; for
+        /// For a proposal (`ANCHOR`, `STALE_KEY`) its 192-byte hash preimage
+        /// ([`Proposal::hash_preimage`](crate::chain::Proposal::hash_preimage)); for
         /// `ROTATION` the target key set (big-endian u64) and its claimed
         /// group key (96 bytes).
         subject: Vec<u8>,
     }
 }
 
-/// The fields of an encoded proposal that threshold evidence reads, at their
-/// fixed offsets (spec 08 §4): height, anchor height, anchor root.
+/// The fields of a proposal's hash preimage that threshold evidence reads, at
+/// their fixed offsets (spec 08 §4): height, anchor height, anchor root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Anchored {
     /// The proposal's height.
@@ -315,10 +311,10 @@ impl ThresholdEvidence {
     }
 
     /// The anchor fields of a proposal subject; `None` for a rotation or a
-    /// subject shorter than a proposal's fixed prefix.
+    /// subject that is not as long as a hash preimage.
     #[must_use]
     pub fn anchored(&self) -> Option<Anchored> {
-        if self.kind == offence::ROTATION || self.subject.len() < 96 {
+        if self.kind == offence::ROTATION || self.subject.len() != PROPOSAL_PREIMAGE_LENGTH {
             return None;
         }
         Some(Anchored {
@@ -407,10 +403,7 @@ mod tests {
             (HANDOFF_EPOCHS, REPORT_GAS, MAX_REPORT),
             (1, 150_000, 131_072)
         );
-        assert_eq!(
-            (MAX_EVIDENCE_QUERY, MAX_EVIDENCE_QUERY_BYTES),
-            (64, 1_048_576)
-        );
+        assert_eq!(MAX_EVIDENCE_QUERY, 64);
         for key in [
             keys::ADOPTED,
             keys::ACTIVATED,
@@ -464,7 +457,7 @@ mod tests {
 
     #[test]
     fn evidence_subjects() {
-        let mut proposal = vec![0u8; 120];
+        let mut proposal = vec![0u8; 192];
         proposal[8..16].copy_from_slice(&9u64.to_le_bytes());
         proposal[56..64].copy_from_slice(&7u64.to_le_bytes());
         proposal[64..96].copy_from_slice(&[5; 32]);
@@ -487,19 +480,22 @@ mod tests {
         assert_eq!(anchor.rotation(), None);
         assert_eq!(
             anchor.message(1337, &fake_keccak),
-            Some(certificate_message(1337, 2, 9, &[120; 32]))
+            Some(certificate_message(1337, 2, 9, &[192; 32]))
         );
         let stale = ThresholdEvidence {
             kind: offence::STALE_KEY,
             ..anchor.clone()
         };
         assert!(stale.message(1, &fake_keccak).is_some());
-        let short = ThresholdEvidence {
-            subject: vec![0; 95],
-            ..anchor.clone()
-        };
-        assert_eq!(short.anchored(), None);
-        assert_eq!(short.message(1, &fake_keccak), None);
+        // Only a hash preimage is a proposal subject, not a proposal.
+        for length in [0, 95, 96, 191, 193, 4_096] {
+            let other = ThresholdEvidence {
+                subject: vec![0; length],
+                ..anchor.clone()
+            };
+            assert_eq!(other.anchored(), None);
+            assert_eq!(other.message(1, &fake_keccak), None);
+        }
         let bad_signature = ThresholdEvidence {
             signature: vec![1; 47],
             ..anchor.clone()

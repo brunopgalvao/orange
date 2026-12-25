@@ -51,7 +51,18 @@ struct Proposal { view: u64, height: u64, parent: [32], timestamp_ms: u64, ancho
 struct PartialShare { key_set: u64, index: u32, signature: bytes }
 ```
 
-The *proposal hash* is `keccak256` of the encoded `Proposal`. The fields before `txs` have fixed sizes, so the *anchor* (`anchor_height`, `anchor_root`) is at bytes 56 to 95 of every encoded proposal, where a contract reads it without decoding the rest (spec 17 §4). An anchor of height 0 with a zero root is *none*. Signatures are recoverable secp256k1 signatures (`r ‖ s ‖ recovery id`) over `keccak256(kind ‖ chain_id ‖ view ‖ hash)` with every integer little-endian and `kind` one byte: 0 for a proposal, 1 for a vote, 2 for a finalize vote, 3 for a DKG envelope (15 §6.2, where `view` is the epoch), 4 for a `Fetch` (signed over its `view` and the zero hash). The identity message of §2 is a vote (`kind` 1) in view 0 on the zero hash. Signing is deterministic (RFC 6979), so a node that signs the same message twice produces the same bytes.
+The *proposal hash* is `keccak256` of the proposal's *hash preimage*, always 192 bytes:
+
+```
+preimage = first 96 bytes of the encoded Proposal ‖ keccak256(enc(txs)) ‖ keccak256(enc(evidence)) ‖ keccak256(enc(dkg))
+hash     = keccak256(preimage)
+```
+
+with `enc` the canonical encoding (06 §2) of the list, its count included. The fields before `txs` have fixed sizes and fill those 96 bytes, so the *anchor* (`anchor_height`, `anchor_root`) is at bytes 56 to 95 of the preimage, as of the encoded proposal, where a contract reads it without decoding anything (spec 17 §4). The hash covers every field, and whoever holds the preimage can check it without the transactions: a light client is given the preimage alone, whatever the block's size, and threshold evidence holds it in place of the proposal (15 §5.1). Everything that hashes a proposal hashes it so: votes and certificates, parents, the tables and the block log's recovery (§7), snapshots (22 §7.2), evidence and finality proofs. `orange_abi::chain::proposal_hash` is the one function for it.
+
+**The hash changed on 2026-12-25.** Before, it was `keccak256` of the whole encoded proposal. Validators sign the hash, so the two do not mix: a node with the new hash refuses every proposal, vote and certificate made with the old one, and data directories, snapshots and finality proofs from before are of no use to it. No chain was live, so there is no switch between the two; a chain has the new hash from its genesis.
+
+An anchor of height 0 with a zero root is *none*. Signatures are recoverable secp256k1 signatures (`r ‖ s ‖ recovery id`) over `keccak256(kind ‖ chain_id ‖ view ‖ hash)` with every integer little-endian and `kind` one byte: 0 for a proposal, 1 for a vote, 2 for a finalize vote, 3 for a DKG envelope (15 §6.2, where `view` is the epoch), 4 for a `Fetch` (signed over its `view` and the zero hash). The identity message of §2 is a vote (`kind` 1) in view 0 on the zero hash. Signing is deterministic (RFC 6979), so a node that signs the same message twice produces the same bytes.
 
 `FinalizeShare` is a finalize vote that also carries the voter's threshold partial signatures, one per share it holds (§6a): its `view`, `hash` and `signature` are exactly a `Finalize`'s, and receivers treat it as one. `Dkg` carries a DKG envelope (15 §6.2): a DKG message, a confirmation, a handoff or threshold evidence for leaders to put in proposals, or a rotation share that nodes only gather (15 §6.6).
 
@@ -63,7 +74,7 @@ A message longer than the longest an honest node sends of its kind is dropped be
 | `Vote`, `Finalize` | 106 |
 | `Certificate` | `MAX_PROPOSAL_BYTES` + 17 709 |
 | `FinalizeShare` | 62 572 |
-| `Dkg` | `MAX_PROPOSAL_BYTES` + 1 024 (evidence can hold a proposal, 15 §5.1) |
+| `Dkg` | 164 982 (a confirmation of a key set of 1 024 shares and threshold 683, 15 §6.2; evidence, which holds a hash preimage and no longer a proposal, is short) |
 | `Fetch` | 74 |
 
 A message whose signature does not recover to a validator is dropped. A `Propose` must be signed by the leader of its view; one for view 0 is dropped. `Certificate` and `Fetch` are checked as §5a says.

@@ -630,7 +630,7 @@ pub fn inspect(chain_id: u64, partial: &PartialShare, p: &Proposal, hash: &Hash)
         key_set: partial.key_set,
         index: partial.index,
         signature: partial.signature.clone(),
-        subject: p.to_bytes(),
+        subject: p.hash_preimage(&state::keccak256).to_vec(),
     };
     if known(&evidence)
         || !first_inspection(partial, hash)
@@ -814,9 +814,9 @@ pub fn pool_prune(executed: u64) {
 
 /// The envelopes a proposal with `room` bytes left carries: the first
 /// `MAX_DKG` of the pool, leaving out each that no longer fits (spec 08 §5),
-/// evidence after all others. Evidence holds the whole proposal its offender
-/// signed, which can be as long as this one, while the run's messages have
-/// bounded lengths and a deadline.
+/// evidence after all others. A shareholder can make a piece of evidence
+/// against itself with each of its shares, as many as a proposal has places
+/// for, while the run's messages have a deadline.
 pub fn for_proposal(mut room: usize) -> Seq<Vec<u8>> {
     let mut chosen = Vec::new();
     let mut pool = pool();
