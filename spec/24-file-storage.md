@@ -50,7 +50,7 @@ A proof has at most 8 hashes. Because `length` fixes the shape of the tree, a pr
 
 ### 3.1 Installation
 
-The module is installed (16 §4) with capabilities 0 and an `init` argument of exactly 20 bytes, not all zero: the address of its gateway. Any other argument makes `Init` revert, so the install fails. Nothing changes the gateway afterwards, and a module cannot be replaced at its address (16 §5.7), so a gateway that may need new code SHOULD be a proxy.
+The module is installed (16 §4) with capabilities 0 and an `init` argument of exactly 20 bytes, not all zero: the address of its gateway. Any other argument makes `Init` revert, so the install fails. Nothing changes the gateway afterwards, and a module cannot be replaced at its address (16 §5.7), so a gateway that may need new code SHOULD be a proxy. §5.14 has the commands.
 
 ### 3.2 Calls
 
@@ -330,13 +330,41 @@ The proof, the proxy and the contract's own slots cost about 109 000 gas more th
 orange file id  --file photo.jpg
 orange file put --file photo.jpg --storage <the proxy> --key-file key [--rpc 127.0.0.1:8545] [--periods 1] [--auto-renew] [--window 32] [--timeout 3600]
 orange file get --id <id> --storage <the proxy> --out copy.jpg [--rpc 127.0.0.1:8545]
+orange file renew   --id <id> --days 90 --storage <the proxy> --key-file key
+orange file remove  --id <id> --storage <the proxy> --key-file key
+orange file release --id <id> --owner <address> --storage <the proxy> --key-file key
 ```
 
 - `put` requests the file for the key's account, sends the chunks that `status` says are missing, at most `--window` at a time, and confirms. It keeps no notes: what is left to do it reads from the chain, so the same command, run again after a crash or with another node, goes on where the last one stopped, and does nothing once the file is stored. It waits for what the account still has in the pool, takes "txpool is full" as a reason to wait, and sends chunks again at a higher price when none ran for 20 seconds.
 - Its transactions are in nonce order, so whatever the account sends after an upload waits for the lane too. Use an account that sends nothing else.
 - `get` asks for the chunks one by one and writes the file only if the id computed from them is the one asked for, so it needs no trust in the node.
 - The key is read from a file and is in no message; `--key`, which other commands take, is refused, because arguments are visible to every user of the machine.
-- It does not renew, remove or release, and it holds the whole file in memory, 16 MiB at most.
+- `renew` pays at the price of the day for as many periods as it takes for the account's file to end `--days` from now or later, 335 at most, and for none if it does. `remove` gives the account's file up. `release` clears the hold of `--owner` once §5.6 allows it, and names the time before that. Run again, each finds nothing left to do and sends nothing.
+- A node that has answered once and then goes away, such as for a restart, is waited for until `--timeout`, by default an hour. If the answer to a transaction got lost, the same transaction is sent again, and its receipt looked for, so none runs twice. A node that never answered is an error at once.
+- It holds the whole file in memory, 16 MiB at most.
+
+### 5.14 Bringing it up on a chain that runs
+
+One file of settings says what is meant. Amounts are wei; `admin` is the governance address and `ledger` none unless named, and `codeHash`, the module's, may be left out.
+
+```json
+{"chainId": 1337, "module": "0x5151515151515151515151515151515151515151",
+ "beneficiary": "0x…", "guardian": "0x…",
+ "price": 3, "capacity": 68719476736, "depositBase": 1000, "depositPerChunk": 10,
+ "lane": {"maxBytes": 278528, "maxGas": 11000000, "maxTxs": 8, "bodyBlocks": 1024}}
+```
+
+```sh
+orange file deploy --settings files.json --key-file any.key          # the contract and its proxy
+orange gov install --code file-store.elf --address <module> --init <the proxy> --key-file gov.key --chain-id 1337
+orange gov set-bulk-lane <the proxy> 0xbc0ff2f6 278528 11000000 8 1024 --key-file gov.key --chain-id 1337
+orange file check --settings files.json --storage <the proxy> --code file-store.elf
+```
+
+- `deploy` can be run by any account, since the contracts obey the settings and not whoever pays for them. It prints the commands after it. It keeps no notes: run again, it looks through what the account has created (so an account of more than 1 000 transactions is refused), takes what is right and creates the rest. It sends nothing if the chain is another, the module's address is taken, or the account has deployed file storage with other settings.
+- 13 §9.11 describes `orange gov` when it sends. Under the stake track the two calls open proposals, which validators check, vote on and execute.
+- `check` sends nothing and needs no key. It compares the code of the proxy and of the contract behind it, the admin, the beneficiary, the guardian, the price and the limits, changes that were announced, the module's code hash, its capabilities and gateway, and the lane. A line is `ok`, `waiting` (an open proposal does exactly this), `missing` or `WRONG`; the command succeeds without the last two, so a validator can run it before it votes. It trusts the node it asks: a validator asks its own.
+- **The proxy's creation is checked too.** The code of a contract does not tell what its constructor wrote: another constructor could return the code of `FileStorageProxy` and leave an allowance or a hold behind in the storage. So the latest `Upgraded` log of the proxy has to be of a transaction that created it with the constructor of this release and a call of `initialize`. A node that joined from a snapshot may not have that log, and the check then says `missing`.
 
 ## 6. Tests
 
@@ -374,7 +402,7 @@ Commit ead4f3d and the tests, load 3 to 6. A repeat of the 400 ms run gave media
 - **Memory.** A validator takes 28 MiB with no uploads, 300 to 500 MiB within 300 blocks of a full lane, and up to 970 MiB when it has been full for 3 600: the driver's tables hold the proposals of 1 024 heights (22 §8.1).
 - **Driver journal.** 274 MiB of tables took 0.10 s to rewrite at once on the internal SSD and 0.63 to 0.77 s on an external one, during which the driver sent nothing; written in steps (22 §8.1), a sync takes 4 ms at the median and 10 and 96 ms at p99. Recording a proposal once instead of twice halved what the journal grows by.
 - **Failures.** Each validator killed in turn under eight uploads of 6 MiB: 6 to 8 blocks in the 5 s without it, never more than 2.1 s without a block, caught up 1.5 to 2.7 s after its start. The lane narrowed to one chunk, widened, removed (10 chunks a block then, as many as the block's gas holds) and set again with uploads waiting; all eight files were stored and read from every node. A node with nothing but the genesis joined from a peer's snapshot in 27 s while four more went up, and served all twelve.
-- **A full disk.** A validator whose volume of 120 MiB ran full stopped at its last block and said why on every try, a dozen times a second, while the other three went on; it did not exit, and nothing but its height shows it in `/status`. With more room, and started again, it was level after 40 s with 210 blocks to fetch and served every file.
+- **A full disk.** A validator whose volume of 120 MiB ran full stopped at its last block while the other three went on. It did not exit: `writeAlert` in `/status` and `orange doctor` gave the reason and the way out (11 §6.1), and its log named the error five times in 150 s, the last time with a count of 1 285. Started again without more room, it said the same. With more room, and started again, it was level after 48 s and served every file, with `writeAlert` `null`.
 - **Months.** With the validators' clocks moved on: half an upload released after a day, the warning and the end of a file without a budget, its renewal in the week of grace, its release after the second end, and a budget that kept another file for 74 days with nobody online, all under a full lane. `release` of 200 chunks took 1 218 203 gas.
 
 ## 7. Rationale (non-normative)

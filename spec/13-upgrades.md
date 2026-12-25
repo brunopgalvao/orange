@@ -428,3 +428,22 @@ A `vote(id, true)` transaction with no other calldata uses 71 860 gas: its intri
 - The deposit is returned or burned, never paid to voters or to anyone who executes; nothing pays for governance beyond the proposer's interest.
 - Staged code is bounded by the block gas limit alone: under the stake track any validator stages any number of code hashes, each up to 7.5 MiB, at the calldata's gas, which costs the base fee of the chain (23), nothing on a chain whose floor is zero; uploads kept per stager (§3) stop interference, not volume, and nothing deletes a chunk. A bound per account is a later change.
 - The only way back from the stake track is a kernel upgrade, which the stake track itself must pass.
+
+### 9.11 The command `orange gov`
+
+`orange gov` prints the address, the calldata and the gas of any governance call, for a wallet to send. With `--key-file` and `--chain-id` it sends the four that do no harm when repeated:
+
+```sh
+orange gov install --code <module.elf|module.orange> --address <address> [--init 0x…] [--hooks] [--code-hash 0x…] --key-file <key> --chain-id <id>
+orange gov set-bulk-lane <to> <selector> <maxBytes> <maxGas> <maxTxs> <bodyBlocks> --key-file <key> --chain-id <id>
+orange gov vote <id> yes|no --key-file <key> --chain-id <id>
+orange gov execute <id> --key-file <key> --chain-id <id>
+orange gov install … --check [--rpc <own node>]     # needs no key
+```
+
+- Each looks at the chain first. If what it is for is in force, proposed, voted or executed, it says so and sends nothing. The same command after a crash goes on where the last one stopped.
+- `install` recompiles an ELF, stages the code from the sender's account and submits the install (16 §4.2). Under the key track the module is then installed; under the stake track a proposal is open, whose id it prints. Before it sends anything it refuses a module whose code hash is not `--code-hash`, one of more than 65 536 bytes, one that imports a host function whose gate is not active (§8), an address that is taken, and another open proposal for that address or that code. No query shows staged chunks, so a run that stopped between staging and proposing stages them again.
+- `install … --check` compares what is installed with what was meant: the code hash, and the capabilities and `init` of the call that made the install. If nothing is installed, it says whether an open proposal would do exactly this. It fails if something is missing or differs, so it can be run before a vote.
+- `vote` prints what the proposal does, and moves a vote that was cast the other way. `execute` names the height from which a proposal can be executed if it is too early.
+- The key track takes the governance key, the stake track a validator's key, whose account the node uses too, for the signals of §8.2: a call whose nonce a signal took is sent again.
+- The key comes from a file and is in no message.
