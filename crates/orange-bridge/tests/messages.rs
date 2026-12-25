@@ -9,7 +9,6 @@
 
 mod support;
 
-use orange_abi::Encode;
 use orange_abi::chain::Proposal;
 use orange_bridge::abi::{self, Value};
 use orange_bridge::{group_key, light_client_v2_args, verifier_v2_args};
