@@ -538,6 +538,29 @@ fn wave(nets: &[Net; 2], from: usize, sent: &mut Vec<Sent>) {
     add(&lost, true, true);
 }
 
+/// Prints what each relayer of the long run did.
+fn summary(dir: &Path) {
+    for n in 0..2 {
+        let log = std::fs::read_to_string(dir.join(format!("relay-{n}.log"))).unwrap();
+        let done = |line: &&str| !line.contains("reverted, not done");
+        let count = |what: &str| {
+            log.lines()
+                .filter(done)
+                .filter(|l| l.contains(what))
+                .count()
+        };
+        eprintln!(
+            "relayer {n}: {} roots, {} key sets, {} delivered, {} timed out, {} confirmed, {} reverted",
+            count("submitted"),
+            count("moved to key set"),
+            count("delivered"),
+            count("timed out"),
+            count("confirmed"),
+            log.matches("reverted, not done").count(),
+        );
+    }
+}
+
 /// The long form: about fourteen minutes in a debug build, whose nodes take
 /// seconds for a full block.
 #[test]
@@ -640,25 +663,7 @@ fn two_relayers_through_full_blocks_and_restarts() {
     assert_eq!(held(0, nets[0].contracts.far_token), Some(280));
     let refunded = nets.each_ref().map(|n| n.balance(&n.contracts.app));
     assert_eq!(refunded, apps.map(|before| before + 4 * 333));
-    for n in 0..2 {
-        let log = std::fs::read_to_string(dir.join(format!("relay-{n}.log"))).unwrap();
-        let done = |line: &&str| !line.contains("reverted, not done");
-        let count = |what: &str| {
-            log.lines()
-                .filter(done)
-                .filter(|l| l.contains(what))
-                .count()
-        };
-        eprintln!(
-            "relayer {n}: {} roots, {} key sets, {} delivered, {} timed out, {} confirmed, {} reverted",
-            count("submitted"),
-            count("moved to key set"),
-            count("delivered"),
-            count("timed out"),
-            count("confirmed"),
-            log.matches("reverted, not done").count(),
-        );
-    }
+    summary(&dir);
 }
 
 /// Writes a file that only its owner can read, as a key must be.
