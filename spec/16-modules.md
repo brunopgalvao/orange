@@ -28,7 +28,7 @@ struct Write       { key: bytes, value: option<bytes> }
 
 - `Init` runs once, when the module is installed (§4), with the install's `init` argument.
 - `BeginBlock` and `EndBlock` run in every block for a module with the `HOOKS` capability (§7).
-- `Call` is a message call from the EVM (§5). `context.address` is the native contract's address, `caller` the EVM caller (`msg.sender`), `value` the wei the call carries (`msg.value`), `height` and `timestamp` (seconds) those of the block, `is_static` whether the call is static. `data` is the calldata. `pending` lists the writes earlier native calls of the same transaction made to this namespace and that still stand (§5.4), oldest first; a later entry for a key overrides an earlier one.
+- `Call` is a message call from the EVM (§5). `context.address` is the native contract's address, `caller` the EVM caller (`msg.sender`), `value` the wei the call carries (`msg.value`), `height` and `timestamp` (seconds) those of the block (the height, not `NUMBER`, on a chain that continues another, 20 §3.7), `is_static` whether the call is static. `data` is the calldata. `pending` lists the writes earlier native calls of the same transaction made to this namespace and that still stand (§5.4), oldest first; a later entry for a key overrides an earlier one.
 - `Query` serves the `module_query` query method (§4.3); `data` is passed through.
 
 Tags 5 (`Epoch`) and 6 (`Migrate`) are reserved for the remaining entries of ADR 0009. This kernel version never sends them; a module receiving an unknown tag SHOULD trap.

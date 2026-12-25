@@ -70,6 +70,7 @@ The genesis file sets the chain id, slot time, accounts, validators and optional
 - **Validators.** A `validators` entry is an id, which weighs 1, or `{"id": "0x<id>", "weight": "<gwei>"}`. The weight is the validator's stake in gwei: votes count by it, and with staking on it is bonded at genesis on top of the `alloc` balances (spec 15 §2).
 - **Kernel modules.** A `modules` array installs modules at genesis (spec 16 §4.1). Each module's address becomes a native contract that Solidity calls like any other.
 - **Fees.** Without a `fees` object, the base fee stays zero. With one, for example `{"denominator": 125, "elasticity": 2, "minBaseFee": "1000000000"}`, the chain runs the fee market of spec 23. The base fee is burned, or paid to a `treasury` address.
+- **A chain it continues.** `"ancestor": {"number": "0x4c4b40", "hash": "0x…"}` names the last block of an older chain (spec 20 §3.7). Ethereum tools then see the genesis block as the next one, 5 000 001 here, with that block as its parent; `NUMBER` and `BLOCKHASH` agree. It needs a `timestamp`, later than that block's. `orange_status` gives the `base` by which block numbers are ahead of the heights that `orange_*` methods, `/status` and the metrics count in.
 - **Governance.** A `governance` address acts alone under the key track, the right setting for development. `"governanceMode": "stake"`, or `orange gov set-mode stake` later, hands decisions to the validators for good. `orange gov` prints the calldata of every governance call.
 
 ## Run several validators
