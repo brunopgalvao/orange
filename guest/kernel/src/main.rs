@@ -7,6 +7,7 @@
 extern crate alloc;
 
 mod bridge;
+mod bulk;
 mod dkg;
 mod driver;
 mod evm;

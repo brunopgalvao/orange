@@ -4,7 +4,8 @@ use alloc::vec::Vec;
 
 use orange_abi::chain::consensus::EVIDENCE_PAGE;
 use orange_abi::chain::{
-    Account, Ancestor, BlockHeader, Evidence, GenesisParams, Receipt, ValidatorSet, keys,
+    Account, Ancestor, BlockHeader, Evidence, GenesisParams, RECEIPT_HEIGHT_AT, Receipt,
+    ValidatorSet, keys,
 };
 use orange_abi::staking::MAX_REGISTERED;
 use orange_abi::types::{Address, Genesis, Hash};
@@ -204,9 +205,16 @@ pub fn put_receipt(hash: &Hash, receipt: &Receipt) {
     set_long(&concat(keys::RECEIPT, hash), &receipt.to_bytes());
 }
 
-/// Stores a raw transaction.
+/// Stores a raw transaction, or the stub of one whose body was deleted. The
+/// record under a hash is only ever replaced by itself, or a stub by the
+/// whole transaction, which is longer.
 pub fn put_transaction(tx_hash: &Hash, raw: &[u8]) {
     set_long(&concat(keys::TX_RAW, tx_hash), raw);
+}
+
+/// Deletes a raw transaction, with all its pieces.
+pub fn delete_transaction(tx_hash: &Hash) {
+    delete_long(&concat(keys::TX_RAW, tx_hash));
 }
 
 /// The encoded receipt stored under `tx_hash`. A receipt can hold two
@@ -229,7 +237,27 @@ pub fn has_receipt(tx_hash: &Hash) -> bool {
     get_raw(&concat(keys::RECEIPT, tx_hash)).is_some()
 }
 
-/// Raw transaction by hash.
+/// The height of the block the receipt under `tx_hash` is of, read without
+/// the rest of the receipt, which can be megabytes of logs.
+pub fn receipt_height(tx_hash: &Hash) -> Option<u64> {
+    let key = concat(keys::RECEIPT, tx_hash);
+    let mut head = [0u8; RECEIPT_HEIGHT_AT + 8];
+    // SAFETY: valid pointers into our own buffers; the host writes at most
+    // `head.len()` bytes.
+    let len = unsafe {
+        host::__orange_import_storage_get(
+            key.as_ptr(),
+            key.len() as u32,
+            head.as_mut_ptr(),
+            head.len() as u32,
+        )
+    };
+    (len != u64::from(u32::MAX)).then(|| {
+        u64::from_bytes(&head[RECEIPT_HEIGHT_AT..]).unwrap_or_else(|_| orange_guest::trap())
+    })
+}
+
+/// Raw transaction by hash, or its stub once its body was cut (spec 06 §5.2).
 pub fn transaction(tx_hash: &Hash) -> Option<Vec<u8>> {
     get_long(&concat(keys::TX_RAW, tx_hash))
 }
