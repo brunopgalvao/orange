@@ -3155,6 +3155,268 @@ fn a_key_hands_off_only_once_its_shareholders_sign_and_only_to_the_newest_key() 
     assert_agreement(&sim);
 }
 
+/// The heights from `from` to `to` that `node` stored no threshold
+/// certificate for.
+fn uncertified(node: &Node, from: u64, to: u64) -> Vec<u64> {
+    (from..=to)
+        .filter(|h| bls_certificate(node, *h).is_none())
+        .collect()
+}
+
+/// Shares round down (spec 15 §6.8): with stakes of 1.3, 1, 1 and 1 the
+/// validators hold 4, 3, 3 and 3 of 13 shares against a threshold of 11, so
+/// any three of them finalize a block and only all four certify it. The
+/// partials of the fourth arrive once the block is final, and count all the
+/// same (spec 08 §6a), at an epoch's last block too.
+#[test]
+fn partials_that_arrive_after_finalization_still_certify() {
+    let keys = keys(4);
+    let kernel = kernel_module();
+    let weights = [13 * STAKE / 10, STAKE, STAKE, STAKE];
+    let genesis = genesis(&keys, &[0, 1, 2, 3], &weights, &staking(24, 4));
+    let mut sim = Sim::new(kernel, &genesis, &keys, 0, &at(10_000), 20).unwrap();
+    let done = sim
+        .run_until(80 * SLOT_MS, |s| adopted(s, &[0, 1, 2, 3], 0))
+        .unwrap();
+    assert!(done, "{:?}", sim.finalized_heights().unwrap());
+    let record = key_set(&sim.nodes[0], 0).unwrap();
+    assert_eq!((record.threshold(), record.shareholders.0.len()), (11, 13));
+    let from = height_of(&sim.nodes[0], rotation::keys::ACTIVATED, 0).unwrap() + 2;
+    let end = from.div_ceil(24) * 24;
+    let past = sim
+        .run_until(120 * SLOT_MS, |s| {
+            s.nodes
+                .iter_mut()
+                .all(|n| n.finalized_height().unwrap() >= end + 4)
+        })
+        .unwrap();
+    assert!(past, "{:?}", sim.finalized_heights().unwrap());
+    // The last votes for the last of these blocks are in.
+    sim.advance(5 * sim.latency_ms).unwrap();
+    for (i, node) in sim.nodes.iter().enumerate() {
+        assert_eq!(uncertified(node, from, end + 3), [0u64; 0], "node {i}");
+        for h in from..=end + 3 {
+            assert!(verifies(node, &bls_certificate(node, h).unwrap()), "{h}");
+        }
+    }
+    assert_agreement(&sim);
+}
+
+/// A node that was down over a handoff and two epoch ends gets a threshold
+/// certificate for every block it missed that its peers have one for (spec
+/// 08 §7a): also below a batch's end that has none, and under a key set its
+/// chain state makes active only within the batch.
+#[test]
+fn a_node_that_catches_up_gets_the_certificates_it_missed() {
+    let keys = keys(4);
+    let kernel = kernel_module();
+    let genesis = genesis(&keys, &[0, 1, 2, 3], &[STAKE; 4], &staking(24, 4));
+    let mut sim = Sim::new(kernel, &genesis, &keys, 0, &at(10_000), 20).unwrap();
+    let done = sim
+        .run_until(80 * SLOT_MS, |s| adopted(s, &[0, 1, 2, 3], 0))
+        .unwrap();
+    assert!(done, "{:?}", sim.finalized_heights().unwrap());
+    sim.crash(3);
+    let from = sim.nodes[3].finalized_height().unwrap() + 1;
+    let on = sim
+        .run_until(400 * SLOT_MS, |s| {
+            handoff(&mut s.nodes[0], 0).is_some()
+                && s.nodes[0].finalized_height().unwrap() >= from + 56
+        })
+        .unwrap();
+    assert!(on, "{:?}", sim.finalized_heights().unwrap());
+    let to = sim.nodes[0].finalized_height().unwrap();
+    // The first batch ends at a block no peer has a threshold certificate for.
+    let top = from + 15;
+    assert!(top < 24, "a batch ends at an epoch's last block");
+    for i in 0..3 {
+        sim.crash(i);
+        let (mut tables, state) = (
+            sim.nodes[i].persisted(),
+            sim.nodes[i].persisted_driver_state.clone(),
+        );
+        let key = [b"bcert/".as_slice(), &top.to_le_bytes()].concat();
+        assert!(tables.remove(&key).is_some());
+        // Nor the partials to make it from again.
+        tables.retain(|k, _| !k.starts_with(b"part/"));
+        sim.revive_with_records(i, kernel, &genesis, tables, state)
+            .unwrap();
+    }
+    sim.revive(3, kernel, &genesis).unwrap();
+    let back = sim
+        .run_until(80 * SLOT_MS, |s| {
+            s.nodes[3].finalized_height().unwrap() >= to + 2
+        })
+        .unwrap();
+    assert!(back, "{:?}", sim.finalized_heights().unwrap());
+    let peers: Vec<Vec<u64>> = (0..3)
+        .map(|i| uncertified(&sim.nodes[i], from, to))
+        .collect();
+    let handoff_at = height_of(&sim.nodes[0], rotation::keys::REPLACED, 0).unwrap();
+    assert!((from..to).contains(&handoff_at));
+    assert!(peers.iter().all(|p| *p == [top]), "{peers:?}");
+    let missing = uncertified(&sim.nodes[3], from, to);
+    let lost: Vec<u64> = missing
+        .into_iter()
+        .filter(|h| peers.iter().any(|p| !p.contains(h)))
+        .collect();
+    assert_eq!(
+        lost, [0u64; 0],
+        "handoff at {handoff_at}, peers lack {peers:?}"
+    );
+    for h in from..=to {
+        let Some(certificate) = bls_certificate(&sim.nodes[3], h) else {
+            continue;
+        };
+        assert!(verifies(&sim.nodes[3], &certificate));
+        // Under the key set its peers' is under: a light client that has not
+        // followed the handoff yet can use no other.
+        if let Some(theirs) = bls_certificate(&sim.nodes[0], h) {
+            assert_eq!(key_id_of(&certificate), key_id_of(&theirs), "block {h}");
+        }
+    }
+    assert_agreement(&sim);
+}
+
+/// Validator `key`'s finalize vote for the block `node` finalized at
+/// `height`, with `partials` or, without any given, its genuine ones.
+fn late_vote(
+    node: &Node,
+    key: &SigningKey,
+    height: u64,
+    partials: Option<Vec<PartialShare>>,
+) -> Vec<u8> {
+    let hash = finalized_hash(node, height);
+    let bytes = &node.persisted()[&[b"prop/".as_slice(), &hash].concat()];
+    let view = Proposal::from_bytes(bytes).unwrap().view;
+    let message = certificate_message_v2(CHAIN_ID, 0, height, &hash);
+    ConsensusMessage::FinalizeShare {
+        view,
+        hash,
+        signature: signed(key, KIND_FINALIZE, view, hash),
+        partials: Seq(partials.unwrap_or_else(|| partials_of(node, key, 0, &message))),
+    }
+    .to_bytes()
+}
+
+/// Late partials count when their voter delivers them, and one attempt to
+/// combine is all a voter can cause per block (spec 08 §6a).
+#[test]
+fn a_voter_has_its_late_partials_combined_once() {
+    // Shares 4, 3, 3 and 3 against a threshold of 11; validator 3 stops once the key is
+    // made, so no block gets a certificate until this test sends its votes.
+    let keys = keys(4);
+    let kernel = kernel_module();
+    let weights = [13 * STAKE / 10, STAKE, STAKE, STAKE];
+    let genesis = genesis(&keys, &[0, 1, 2, 3], &weights, &staking(24, 4));
+    let mut sim = Sim::new(kernel, &genesis, &keys, 0, &at(10_000), 20).unwrap();
+    let done = sim
+        .run_until(80 * SLOT_MS, |s| adopted(s, &[0, 1, 2, 3], 0))
+        .unwrap();
+    assert!(done, "{:?}", sim.finalized_heights().unwrap());
+    sim.crash(3);
+    let past = sim
+        .run_until(400 * SLOT_MS, |s| {
+            s.nodes[0].finalized_height().unwrap() >= 26
+        })
+        .unwrap();
+    assert!(past, "{:?}", sim.finalized_heights().unwrap());
+    sim.advance(5 * sim.latency_ms).unwrap();
+    let node = &mut sim.nodes[0];
+    let from = height_of(node, rotation::keys::ACTIVATED, 0).unwrap() + 3;
+    // Epoch 0's blocks that a quorum for the block itself finalized.
+    let own: Vec<u64> = (from..=24)
+        .filter(|h| finalize_certificate(node, *h).hash == finalized_hash(node, *h))
+        .collect();
+    let [relayed, piecemeal, whole] = own[own.len() - 3..] else {
+        panic!("{own:?}")
+    };
+    for h in [relayed, piecemeal, whole] {
+        assert_eq!(bls_certificate(node, h), None);
+    }
+    let (voter, other) = (validator_id(&keys[3]), validator_id(&keys[1]));
+    // Epoch 0 is over: another peer's copy of the vote counts for nothing.
+    let vote = late_vote(node, &keys[3], relayed, None);
+    node.deliver(other, TOPIC, vote.clone()).unwrap();
+    assert_eq!(bls_certificate(node, relayed), None);
+    node.deliver(voter, TOPIC, vote).unwrap();
+    assert!(verifies(node, &bls_certificate(node, relayed).unwrap()));
+    // One invalid partial first, then the two genuine ones: with the ten there are
+    // they would do, but the voter's attempt is spent.
+    let hash = finalized_hash(node, piecemeal);
+    let mut parts = partials_of(
+        node,
+        &keys[3],
+        0,
+        &certificate_message_v2(CHAIN_ID, 0, piecemeal, &hash),
+    );
+    assert_eq!(parts.len(), 3);
+    let genuine = parts.split_off(1);
+    parts[0].signature = genuine[0].signature.clone();
+    for partials in [parts, genuine] {
+        let vote = late_vote(node, &keys[3], piecemeal, Some(partials));
+        node.deliver(voter, TOPIC, vote).unwrap();
+        assert_eq!(bls_certificate(node, piecemeal), None);
+    }
+    // The genuine vote certifies the next block all the same.
+    let vote = late_vote(node, &keys[3], whole, None);
+    node.deliver(voter, TOPIC, vote).unwrap();
+    let certificate = bls_certificate(node, whole).unwrap();
+    assert!(verifies(node, &certificate));
+    assert_eq!(certificate[17..49], finalized_hash(node, whole));
+}
+
+/// A node that got the votes for a block before the block combines their
+/// partials once it has synced and executed it (spec 08 §6a).
+#[test]
+fn a_synced_block_is_certified_by_the_partials_already_held() {
+    let keys = keys(4);
+    let kernel = kernel_module();
+    let genesis = genesis(&keys, &[0, 1, 2, 3], &[STAKE; 4], &staking(24, 4));
+    let mut sim = Sim::new(kernel, &genesis, &keys, 0, &at(10_000), 20).unwrap();
+    let done = sim
+        .run_until(80 * SLOT_MS, |s| adopted(s, &[0, 1, 2, 3], 0))
+        .unwrap();
+    assert!(done, "{:?}", sim.finalized_heights().unwrap());
+    sim.crash(3);
+    let missed = sim.nodes[3].finalized_height().unwrap() + 3;
+    let on = sim
+        .run_until(80 * SLOT_MS, |s| {
+            s.nodes[0].finalized_height().unwrap() >= missed + 2
+        })
+        .unwrap();
+    assert!(on, "{:?}", sim.finalized_heights().unwrap());
+    let votes: Vec<Vec<u8>> = (0..3)
+        .map(|i| late_vote(&sim.nodes[0], &keys[i], missed, None))
+        .collect();
+    let hash = finalized_hash(&sim.nodes[0], missed);
+    sim.revive(3, kernel, &genesis).unwrap();
+    for (i, vote) in votes.into_iter().enumerate() {
+        sim.nodes[3]
+            .deliver(validator_id(&keys[i]), TOPIC, vote)
+            .unwrap();
+    }
+    assert!(sim.nodes[3].finalized_height().unwrap() < missed);
+    // Its peers have no certificate at all for what it missed.
+    for i in 0..3 {
+        sim.crash(i);
+        let mut tables = sim.nodes[i].persisted();
+        let state = sim.nodes[i].persisted_driver_state.clone();
+        tables.retain(|k, _| !k.starts_with(b"bcert/") && !k.starts_with(b"part/"));
+        sim.revive_with_records(i, kernel, &genesis, tables, state)
+            .unwrap();
+    }
+    let back = sim
+        .run_until(80 * SLOT_MS, |s| {
+            s.nodes[3].finalized_height().unwrap() >= missed
+        })
+        .unwrap();
+    assert!(back, "{:?}", sim.finalized_heights().unwrap());
+    let certificate = bls_certificate(&sim.nodes[3], missed).unwrap();
+    assert!(verifies(&sim.nodes[3], &certificate));
+    assert_eq!(certificate[17..49], hash);
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn shares_follow_stake_across_an_epoch_transition() {

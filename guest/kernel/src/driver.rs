@@ -25,11 +25,12 @@ use orange_abi::chain::{
     SigningGuard, SimplexState, SyncParts, SyncRequest, SyncResponse, keys, proposal_hash,
 };
 use orange_abi::codec::Seq;
+use orange_abi::rotation::threshold_certificate;
 use orange_abi::staking::{MAX_DKG, PartialShare, epoch_end, epoch_of, first_view, view_epoch};
 use orange_abi::types::{Block, Effect, Hash, Input, MigrateArgs};
 use orange_abi::{Decode, Encode};
 
-use crate::{dkg, persist, staking, state, stf, tx};
+use crate::{dkg, persist, rotation, staking, state, stf, tx};
 
 const STATE_KEY: &[u8] = b"simplex/state";
 /// The certificate that justified entering the current view.
@@ -89,6 +90,10 @@ const LOG_WINDOW: u64 = 64;
 const GUARD_KEY: &[u8] = b"simplex/guard";
 /// Most signers the signing guard counts at once.
 const LIVE_CAP: usize = 256;
+/// The threshold certificates of sync responses (spec 08 §7a), each until
+/// the block it is for has executed: only then does chain state say which
+/// key was in force for it.
+const UNPROVEN_KEY: &[u8] = b"simplex/unproven";
 const ZERO: Hash = [0; 32];
 
 /// The hash of `p` (spec 08 §4), which votes sign and parents link to.
@@ -148,7 +153,7 @@ fn anchored(p: &Proposal) -> bool {
 /// certifies, all a light client needs of it.
 pub fn finality_proof(height: u64) -> Option<FinalityProof> {
     let certificate = persist::get_raw(&key(b"bcert/", &[&height.to_le_bytes()]))?;
-    let hash = orange_abi::rotation::threshold_certificate(&certificate)?.block_hash;
+    let hash = threshold_certificate(&certificate)?.block_hash;
     let proposal = Ctx::proposal(&hash)?;
     Some(FinalityProof {
         certificate,
@@ -490,10 +495,10 @@ impl Ctx {
     }
 
     /// Keeps threshold partial signatures for `(view, hash)`, one per key
-    /// set and shareholder.
-    fn add_partials(view: u64, hash: &Hash, new: Vec<PartialShare>) {
+    /// set and shareholder. Answers whether any was new.
+    fn add_partials(view: u64, hash: &Hash, new: Vec<PartialShare>) -> bool {
         if new.is_empty() {
-            return;
+            return false;
         }
         let k = key(b"part/", &[&view.to_le_bytes(), hash]);
         let mut partials: Seq<PartialShare> = persist::get(&k).unwrap_or_default();
@@ -507,9 +512,67 @@ impl Ctx {
                 partials.0.push(partial);
             }
         }
-        if partials.0.len() != before {
+        let grew = partials.0.len() != before;
+        if grew {
             persist::set(&k, &partials);
         }
+        grew
+    }
+
+    /// The threshold certificate this node stored for `height`.
+    fn threshold_of(height: u64) -> Option<Vec<u8>> {
+        persist::get_raw(&key(b"bcert/", &[&height.to_le_bytes()]))
+    }
+
+    /// The vote certificate that finalized `height`.
+    fn certificate_of(height: u64) -> Option<Certificate> {
+        persist::get(&key(b"cert/", &[&height.to_le_bytes()]))
+    }
+
+    /// Whether `hash` was finalized at `height` and has no threshold
+    /// certificate yet.
+    fn uncertified(height: u64, hash: &Hash) -> bool {
+        persist::get::<Hash>(&key(b"final/", &[&height.to_le_bytes()])) == Some(*hash)
+            && Self::threshold_of(height).is_none()
+    }
+
+    /// Stores `threshold`, the threshold certificate of the block finalized
+    /// at `height`, for it and for the blocks below that the same vote
+    /// certificate finalized, down to one that has its own or was there when
+    /// the key was made active (spec 08 §6a).
+    fn keep_threshold(height: u64, threshold: &[u8]) {
+        let Some(by) = Self::certificate_of(height).map(|c| c.hash) else {
+            return;
+        };
+        let Some(since) =
+            threshold_certificate(threshold).and_then(|c| rotation::activated(c.key_id))
+        else {
+            return;
+        };
+        for h in (since + 1..=height).rev() {
+            if Self::threshold_of(h).is_some()
+                || Self::certificate_of(h).is_none_or(|c| c.hash != by)
+            {
+                break;
+            }
+            persist::set_raw(&key(b"bcert/", &[&h.to_le_bytes()]), threshold);
+        }
+    }
+
+    /// Combines the partials kept for the block `hash` at `height`, which was
+    /// finalized without a threshold certificate (spec 08 §6a): the first
+    /// quorum of votes can carry too few of them, and where shares round down
+    /// it always may (15 §6.8).
+    fn certify_late(&self, view: u64, height: u64, hash: &Hash) {
+        let partials = Self::partials(view, hash);
+        if let Some(threshold) = dkg::certificate(self.chain_id, height, hash, &partials.0) {
+            Self::keep_threshold(height, &threshold);
+        }
+    }
+
+    /// The partials kept for `(view, hash)`.
+    fn partials(view: u64, hash: &Hash) -> Seq<PartialShare> {
+        persist::get(&key(b"part/", &[&view.to_le_bytes(), hash])).unwrap_or_default()
     }
 
     fn enter_view(&mut self, view: u64) {
@@ -1028,7 +1091,8 @@ impl Ctx {
 
     /// A finalize vote, with the voter's partial signatures when it holds
     /// shares, one per share. Finalize votes of an epoch this node has left
-    /// only matter as evidence.
+    /// only matter as evidence, and for the partials of a block that still
+    /// has no threshold certificate, as an epoch's last block may.
     fn on_finalize(
         &mut self,
         view: u64,
@@ -1046,13 +1110,39 @@ impl Ctx {
             self.keep_ahead(KIND_FINALIZE, view, validator, signed);
             return;
         }
-        if !self.observe(KIND_FINALIZE, view, validator, signed)
-            || self.view_epoch(view) < self.epoch
-        {
+        if !self.observe(KIND_FINALIZE, view, validator, signed) {
+            return;
+        }
+        let Some(voter) = self
+            .set_for(view)
+            .and_then(|set| set.get(validator as usize).map(|v| v.0))
+        else {
+            return;
+        };
+        // The vote's signature does not cover its partials, so only the
+        // voter's own delivery of them is kept: a peer relaying the vote could
+        // have put garbage in their place, which, kept first, would keep out
+        // the voter's own partials and with them the certificate (spec 08 §6a).
+        let direct = self.peer == Some(voter);
+        let over = self.view_epoch(view) < self.epoch;
+        if over && !direct {
+            return;
+        }
+        let proposal = if partials.is_empty() {
+            None
+        } else {
+            Self::proposal(&hash)
+        };
+        // The height of the block voted for when it is final but still
+        // without a threshold certificate.
+        let late = proposal
+            .as_ref()
+            .map(|p| p.height)
+            .filter(|h| Self::uncertified(*h, &hash));
+        if over && late.is_none() {
             return;
         }
         let mut reported = false;
-        let voter = self.set[validator as usize].0;
         // Only partials of the key sets a vote can still name are looked at,
         // before any pairing (spec 08 §6a).
         let keys = if partials.is_empty() {
@@ -1060,12 +1150,10 @@ impl Ctx {
         } else {
             dkg::VoteKeys::now()
         };
-        let proposal = keys.as_ref().and_then(|_| Self::proposal(&hash));
-        // The vote's signature does not cover its partials, so only the
-        // voter's own delivery of them is kept: a peer relaying the vote could
-        // have put garbage in their place, which, kept first, would keep out
-        // the voter's own partials and with them the certificate (spec 08 §6a).
-        let direct = self.peer == Some(voter);
+        // An honest vote brings all its voter's partials at once, so only the
+        // first a voter brings are worth combining again: one sent apart from
+        // the others would cost an attempt each.
+        let first = late.is_some() && !dkg::holds_from(&Self::partials(view, &hash).0, &voter);
         let sends = self.sends_dkg();
         let mut kept = Vec::new();
         for partial in keys
@@ -1088,7 +1176,15 @@ impl Ctx {
                 kept.push(partial);
             }
         }
-        Self::add_partials(view, &hash, kept);
+        if Self::add_partials(view, &hash, kept)
+            && first
+            && let Some(height) = late
+        {
+            self.certify_late(view, height, &hash);
+        }
+        if over {
+            return;
+        }
         Self::add_vote(
             b"fin/",
             view,
@@ -1784,8 +1880,7 @@ impl Ctx {
         let threshold = if self.is_suffix(&head) {
             None
         } else {
-            let partials: Seq<PartialShare> =
-                persist::get(&key(b"part/", &[&view.to_le_bytes(), hash])).unwrap_or_default();
+            let partials = Self::partials(view, hash);
             dkg::certificate(self.chain_id, head.height, hash, &partials.0)
         };
         self.adopt(
@@ -2051,17 +2146,45 @@ impl Ctx {
             if blocks != 0 {
                 top = top.min(epoch_end(epoch_of(from, blocks), blocks));
             }
-            if let Some((top, certificate, proposals)) = Self::batch(from, top) {
+            if let Some((top, certificate, proposals)) = Self::batch(from, Self::one_key(from, top))
+            {
                 response.proposals = Seq(proposals);
                 response.certificate = Some(certificate);
-                response.threshold =
-                    persist::get_raw(&key(b"bcert/", &[&top.to_le_bytes()])).unwrap_or_default();
+                response.threshold = Self::batch_threshold(from, top);
             }
         }
         self.effects.push(Effect::Respond {
             request_id,
             payload: response.to_bytes(),
         });
+    }
+
+    /// The highest height up to `top` for a batch from `from` whose threshold
+    /// certificates are all of one key set: the answer carries one, which says
+    /// nothing useful about blocks a light client holds to another key.
+    fn one_key(from: u64, top: u64) -> u64 {
+        let mut last: Option<(u64, u64)> = None;
+        for height in from..=top {
+            let Some(id) = Self::threshold_of(height)
+                .and_then(|bytes| threshold_certificate(&bytes).map(|c| c.key_id))
+            else {
+                continue;
+            };
+            match last {
+                Some((key_set, at)) if key_set != id => return at,
+                _ => last = Some((id, height)),
+            }
+        }
+        top
+    }
+
+    /// The threshold certificate that goes with the blocks `from` to `top`:
+    /// the highest height's that has one, or nothing (spec 08 §7a).
+    fn batch_threshold(from: u64, top: u64) -> Vec<u8> {
+        (from..=top)
+            .rev()
+            .find_map(Self::threshold_of)
+            .unwrap_or_default()
     }
 
     /// The batch from `from` that the certificate stored for `top`
@@ -2124,8 +2247,9 @@ impl Ctx {
     /// further ahead. The finalize votes must verify against the set of
     /// their view's epoch, always: a threshold certificate stands for the
     /// stake of its key set's epoch, which a key can outlive, so it never
-    /// stands in for them (spec 08 §7a). One that also verifies under the group key is kept, for this
-    /// node to pass on. Only votes of its current epoch move its tip and view.
+    /// stands in for them (spec 08 §7a). One that also verifies under the group
+    /// key once its block has executed is kept, for this node to pass on. Only
+    /// votes of its current epoch move its tip and view.
     fn on_response(&mut self, request_id: u64, payload: &[u8]) {
         if !self.s.sync_pending || request_id != self.s.sync_request_id {
             return;
@@ -2155,8 +2279,6 @@ impl Ctx {
         ) {
             return;
         }
-        let threshold = !self.is_suffix(last)
-            && dkg::certifies(self.chain_id, &response.threshold, last, &certificate.hash);
         let current = self.view_epoch(certificate.view) == self.epoch;
         // There is one proposal for each height from this node's head to the
         // batch's, and they are decoded from the top down, each only once the
@@ -2182,11 +2304,8 @@ impl Ctx {
             return;
         }
         proposals.reverse();
-        self.adopt(
-            proposals,
-            &certificate,
-            threshold.then_some(response.threshold.as_slice()),
-        );
+        self.await_proof(response.threshold, &proposals);
+        self.adopt(proposals, &certificate, None);
         // A finalized head from a later view than the tip's replaces it; a
         // tip from a later view already extends the head.
         if current {
@@ -2203,10 +2322,61 @@ impl Ctx {
         }
     }
 
+    /// Keeps the threshold certificate `bytes` of a sync response, when it
+    /// names one of `proposals` (consecutive, lowest first), until that block
+    /// has executed ([`Ctx::prove`]): a handoff within the batch, or in one
+    /// before it that has not executed, decides which key was in force for it
+    /// (spec 08 §7a).
+    fn await_proof(&self, bytes: Vec<u8>, proposals: &[Proposal]) {
+        let named = threshold_certificate(&bytes).is_some_and(|c| {
+            proposals
+                .iter()
+                .find(|p| p.height == c.height)
+                .is_some_and(|p| !self.is_suffix(p) && hash_of(p) == c.block_hash)
+        });
+        if named {
+            let mut waiting: Seq<Vec<u8>> = persist::get(UNPROVEN_KEY).unwrap_or_default();
+            waiting.0.push(bytes);
+            persist::set(UNPROVEN_KEY, &waiting);
+        }
+    }
+
+    /// Gives the block at `height`, just executed, a threshold certificate
+    /// if it has none: one that waited for it, if it verifies, or else what
+    /// the partials this node holds make, which a synced block's votes can
+    /// have brought before the block came.
+    fn prove(&self, height: u64) {
+        let waiting: Seq<Vec<u8>> = persist::get(UNPROVEN_KEY).unwrap_or_default();
+        let (due, later): (Vec<_>, Vec<_>) = waiting
+            .0
+            .into_iter()
+            .partition(|bytes| threshold_certificate(bytes).is_none_or(|c| c.height <= height));
+        if !due.is_empty() {
+            persist::set(UNPROVEN_KEY, &Seq(later));
+        }
+        // Without an active key set no certificate can hold, and the
+        // proposal need not be read.
+        if dkg::VoteKeys::now().is_none() || Self::threshold_of(height).is_some() {
+            return;
+        }
+        let Some(p) = Self::finalized_proposal(height) else {
+            return;
+        };
+        let hash = hash_of(&p);
+        match due
+            .iter()
+            .find(|bytes| dkg::certifies(self.chain_id, bytes, &p, &hash))
+        {
+            Some(bytes) => Self::keep_threshold(height, bytes),
+            None => self.certify_late(p.view, height, &hash),
+        }
+    }
+
     /// After executing `height`: the block's finalization effect, with its
     /// threshold certificate when it has one; this node's DKG duties and the
     /// envelopes it still holds; and, at the end of an epoch, the next one.
     fn on_executed(&mut self, height: u64) {
+        self.prove(height);
         if let Some(certificate) =
             persist::get::<Certificate>(&key(b"cert/", &[&height.to_le_bytes()]))
         {

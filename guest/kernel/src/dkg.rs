@@ -895,9 +895,26 @@ pub fn own_partials(
     own
 }
 
+/// Whether one of `partials` names a share of `holder`.
+pub fn holds_from(partials: &[PartialShare], holder: &Hash) -> bool {
+    let mut ids: Vec<u64> = partials.iter().map(|p| p.key_set).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.into_iter().filter_map(staking::key_set).any(|record| {
+        partials.iter().any(|p| {
+            p.key_set == record.id
+                && record
+                    .shareholders
+                    .0
+                    .get((p.index as usize).wrapping_sub(1))
+                    == Some(holder)
+        })
+    })
+}
+
 /// A version-2 threshold certificate for the proposal at `height` with
-/// `hash`, when the partials of some key set that has been made active and
-/// not since replaced reach its threshold and combine into a signature that
+/// `hash`, when the partials of some key set that has been made active below
+/// `height` and not since replaced reach its threshold and combine into a signature that
 /// verifies under its group key.
 pub fn certificate(
     chain_id: u64,
@@ -909,9 +926,10 @@ pub fn certificate(
     ids.sort_unstable();
     ids.dedup();
     for id in ids {
-        let Some(record) = staking::key_set(id)
-            .filter(|r| rotation::activated(r.id).is_some() && rotation::replaced(r.id).is_none())
-        else {
+        let Some(record) = staking::key_set(id).filter(|r| {
+            rotation::activated(r.id).is_some_and(|a| a < height)
+                && rotation::replaced(r.id).is_none()
+        }) else {
             continue;
         };
         let of_set: Vec<PartialShare> = partials
