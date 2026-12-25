@@ -7,10 +7,12 @@
 #[path = "../../orange-bridge/tests/support/mod.rs"]
 mod support;
 
+use std::fmt::Write as _;
+use std::io::{BufRead, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use k256::ecdsa::SigningKey;
@@ -317,7 +319,8 @@ fn config(dir: &Path, nets: &[Net; 2], n: u8) -> PathBuf {
     path
 }
 
-/// A relayer at work, killed when dropped.
+/// A relayer at work, killed when dropped. Each line of its log is written
+/// down with the second it came in.
 struct Relay(Child, PathBuf);
 
 impl Drop for Relay {
@@ -330,17 +333,23 @@ impl Drop for Relay {
 impl Relay {
     fn start(config: &Path) -> Relay {
         let log = config.with_extension("log");
-        let file = std::fs::OpenOptions::new()
+        let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&log)
             .unwrap();
-        let child = command()
+        let mut child = command()
             .args(["relay", "--config", config.to_str().unwrap()])
-            .stdout(file)
+            .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
             .unwrap();
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        std::thread::spawn(move || {
+            for line in lines.map_while(Result::ok) {
+                writeln!(file, "{} {line}", now()).unwrap();
+            }
+        });
         Relay(child, log)
     }
 
@@ -514,12 +523,12 @@ struct Sent {
 }
 
 /// Sends one of each kind from net `from`.
-fn wave(nets: &[Net; 2], from: usize, sent: &mut Vec<Sent>) {
+fn wave(nets: &[Net; 2], from: usize, sent: &Mutex<Vec<Sent>>) {
     let net = &nets[from];
     let me = address(&owner());
-    let mut add = |s: &Send, app, lost| {
+    let add = |s: &Send, app, lost| {
         let m = net.send(&owner(), s, app);
-        sent.push(Sent { from, m, lost });
+        sent.lock().unwrap().push(Sent { from, m, lost });
     };
     let mut native = net.draft(1_800);
     (native.recipient, native.amount, native.payload) = (me, 1_000, vec![]);
@@ -536,6 +545,39 @@ fn wave(nets: &[Net; 2], from: usize, sent: &mut Vec<Sent>) {
     let mut lost = net.draft(45);
     (lost.recipient, lost.amount, lost.callback_gas) = (RECIPIENT, 333, 100_000);
     add(&lost, true, true);
+}
+
+/// Waits until every message has ended as it must.
+fn finish(nets: &[Net; 2], sent: &Mutex<Vec<Sent>>) {
+    let ended = |s: &&Sent| {
+        if s.lost {
+            nets[s.from].status(&s.m) == 3
+        } else if s.m.callback_gas != 0 {
+            nets[s.from].status(&s.m) == 2
+        } else {
+            nets[1 - s.from].received(&s.m)
+        }
+    };
+    let start = Instant::now();
+    loop {
+        let sent = sent.lock().unwrap();
+        let left: Vec<_> = sent.iter().filter(|s| !ended(s)).collect();
+        if left.is_empty() {
+            break;
+        }
+        if start.elapsed() > Duration::from_mins(10) {
+            for s in &left {
+                let id = hex(&s.m.id());
+                let (from, status) = (s.from, nets[s.from].status(&s.m));
+                let there = nets[1 - from].received(&s.m);
+                eprintln!("{id} from {from}: status {status}, delivered {there}");
+            }
+            panic!("{} messages left", left.len());
+        }
+        drop(sent);
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    eprintln!("all ended {:?} after the last was sent", start.elapsed());
 }
 
 /// Prints what each relayer of the long run did.
@@ -561,6 +603,51 @@ fn summary(dir: &Path) {
     }
 }
 
+/// Copies the logs of the long run to the folder that `RELAY_LONG_LOGS`
+/// names, however it ends.
+struct Keep<'a>(&'a Path);
+
+impl Drop for Keep<'_> {
+    fn drop(&mut self) {
+        let Some(to) = std::env::var_os("RELAY_LONG_LOGS").map(PathBuf::from) else {
+            return;
+        };
+        std::fs::create_dir_all(&to).unwrap();
+        let mut names: Vec<String> = ["relay-0.log", "relay-1.log", "timeline"]
+            .map(str::to_owned)
+            .into();
+        for net in ["north", "south"] {
+            names.extend((0..4).map(|n| format!("{net}/node-{n}/log")));
+        }
+        for name in names {
+            let _ = std::fs::copy(self.0.join(&name), to.join(name.replace('/', "-")));
+        }
+    }
+}
+
+/// Writes down every few seconds, until `stop`, how high each chain is, which
+/// key set each light client holds and which is active, and of each message
+/// its status, whether it was delivered, and the seconds to its deadline.
+fn timeline(dir: &Path, nets: &[Net; 2], sent: &Mutex<Vec<Sent>>, stop: &AtomicBool) {
+    let mut file = std::fs::File::create(dir.join("timeline")).unwrap();
+    while !stop.load(Ordering::Relaxed) {
+        let mut line = now().to_string();
+        for (i, net) in nets.iter().enumerate() {
+            let height = net.quantity("eth_blockNumber", &json!([]));
+            let held = net.view(&net.contracts.client, "keyId()", &[]);
+            let active = nets[1 - i].active().map(|a| a.0);
+            write!(line, " | {height:?} keys {held:?} of {active:?}").unwrap();
+        }
+        for (n, s) in sent.lock().unwrap().iter().enumerate() {
+            let (status, there) = (nets[s.from].status(&s.m), nets[1 - s.from].received(&s.m));
+            let left = i128::from(s.m.deadline) - i128::from(now());
+            write!(line, " | {n} {} {status}{} {left}", s.from, u8::from(there)).unwrap();
+        }
+        writeln!(file, "{line}").unwrap();
+        std::thread::sleep(Duration::from_secs(5));
+    }
+}
+
 /// The long form: about fourteen minutes in a debug build, whose nodes take
 /// seconds for a full block.
 #[test]
@@ -580,13 +667,15 @@ fn two_relayers_through_full_blocks_and_restarts() {
     let apps = nets.each_ref().map(|n| n.balance(&n.contracts.app));
     let mut relays = configs.each_ref().map(|c| Some(Relay::start(c)));
     let stop = AtomicBool::new(false);
-    let mut sent = Vec::new();
+    let sent = Mutex::new(Vec::new());
+    let _keep = Keep(&dir);
     std::thread::scope(|scope| {
         // Whatever fails, the crowd goes home.
         let _guard = Raise(&stop);
         for net in &nets {
             scope.spawn(|| crowd(net, &stop));
         }
+        scope.spawn(|| timeline(&dir, &nets, &sent, &stop));
         let mut filled = [0; 2];
         for round in 0..8 {
             let full = nets.each_ref().map(|n| fullness(n, 10));
@@ -595,7 +684,7 @@ fn two_relayers_through_full_blocks_and_restarts() {
             if round != 0 {
                 filled = [0, 1].map(|i| filled[i] + full[i].0);
             }
-            wave(&nets, round % 2, &mut sent);
+            wave(&nets, round % 2, &sent);
             match round {
                 1 => nets[0].node("stop", 1),
                 2 => relays[0] = None,
@@ -619,36 +708,7 @@ fn two_relayers_through_full_blocks_and_restarts() {
             full.iter().all(|f| *f > 50),
             "blocks were not full: {full:?}"
         );
-        let ended = |s: &Sent| {
-            if s.lost {
-                nets[s.from].status(&s.m) == 3
-            } else if s.m.callback_gas != 0 {
-                nets[s.from].status(&s.m) == 2
-            } else {
-                nets[1 - s.from].received(&s.m)
-            }
-        };
-        let start = Instant::now();
-        while !sent.iter().all(ended) {
-            let left = sent.iter().filter(|s| !ended(s)).count();
-            // Some forty blocks, of which each may take these nodes ten
-            // seconds on a busy machine.
-            if start.elapsed() > Duration::from_mins(10) {
-                for n in 0..2 {
-                    let log = std::fs::read_to_string(dir.join(format!("relay-{n}.log")));
-                    eprintln!("relayer {n}:\n{}", log.unwrap());
-                }
-                for s in sent.iter().filter(|s| !ended(s)) {
-                    let id = hex(&s.m.id());
-                    let (from, status) = (s.from, nets[s.from].status(&s.m));
-                    let there = nets[1 - from].received(&s.m);
-                    eprintln!("{id} from {from}: status {status}, delivered {there}");
-                }
-                panic!("{left} messages left");
-            }
-            std::thread::sleep(Duration::from_secs(1));
-        }
-        eprintln!("all ended {:?} after the last was sent", start.elapsed());
+        finish(&nets, &sent);
     });
     // Each may be handed on just now, but both are kept up.
     until(60, "current keys", || {
