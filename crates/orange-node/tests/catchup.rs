@@ -298,6 +298,10 @@ fn an_answer_the_driver_took_is_spent() {
     assert_eq!(sent(&mut out), vec![(A, HOST_IDS + 1, 49)]);
 }
 
+/// An answer that serves nothing leaves the request to the next peer, which
+/// a poll asks a wait later and not at once (spec 09 §6a, step 2). Before, a
+/// node none of whose reachable peers held the blocks asked them in turn as
+/// fast as they answered.
 #[test]
 fn useless_answers_leave_the_request_to_another_peer() {
     let mut c = CatchUp::default();
@@ -306,27 +310,36 @@ fn useless_answers_leave_the_request_to_another_peer() {
     c.on_request(A, 1, ask(3), 0, &mut out);
     sent(&mut out);
     // No certificate, then no blocks: nothing is handed over, and the next
-    // poll asks the next peer.
+    // peer is asked once the wait is over.
     let no_certificate = SyncResponse::default().to_bytes();
     assert_eq!(
         c.on_response(A, HOST_IDS, no_certificate, 5, &mut out),
         None
     );
-    c.poll(10, 2, &mut out);
+    c.poll(4 + FIRST_WAIT_MS, 2, &mut out);
+    assert!(out.is_empty());
+    let at = 5 + FIRST_WAIT_MS;
+    c.poll(at, 2, &mut out);
     assert_eq!(sent(&mut out), vec![(B, HOST_IDS + 1, 3)]);
     let empty = SyncResponse {
         certificate: Some(Certificate::default()),
         ..SyncResponse::default()
     };
     assert_eq!(
-        c.on_response(B, HOST_IDS + 1, empty.to_bytes(), 15, &mut out),
+        c.on_response(B, HOST_IDS + 1, empty.to_bytes(), at, &mut out),
         None
     );
-    c.poll(20, 2, &mut out);
+    c.poll(at + FIRST_WAIT_MS, 2, &mut out);
     assert_eq!(sent(&mut out), vec![(A, HOST_IDS + 2, 3)]);
     // A poll with the request on the wire sends nothing.
-    c.poll(30, 2, &mut out);
+    c.poll(at + FIRST_WAIT_MS + 10, 2, &mut out);
     assert!(out.is_empty());
+    // A request the driver makes itself does not wait: the peer it names has
+    // just shown that it is ahead.
+    let now = at + FIRST_WAIT_MS + 20;
+    c.on_response(A, HOST_IDS + 2, empty.to_bytes(), now, &mut out);
+    assert!(c.on_request(B, 2, ask(3), now, &mut out).is_none());
+    assert_eq!(sent(&mut out), vec![(B, HOST_IDS + 3, 3)]);
 }
 
 #[test]
@@ -401,37 +414,39 @@ fn a_peer_that_pruned_the_blocks_asked_for_raises_the_alert() {
         )
     );
     // An answer with a certificate and no blocks says nothing new.
-    c.poll(10, 0, &mut out);
+    let at = 5 + FIRST_WAIT_MS;
+    c.poll(at, 0, &mut out);
     assert_eq!(sent(&mut out), vec![(A, HOST_IDS + 1, 1)]);
     let empty = SyncResponse {
         certificate: Some(Certificate::default()),
         ..SyncResponse::default()
     };
-    c.on_response(A, HOST_IDS + 1, empty.to_bytes(), 15, &mut out);
+    c.on_response(A, HOST_IDS + 1, empty.to_bytes(), at, &mut out);
     assert!(c.alert().is_some());
     // One with blocks clears it.
-    c.poll(20, 0, &mut out);
+    let at = at + FIRST_WAIT_MS;
+    c.poll(at, 0, &mut out);
     assert_eq!(sent(&mut out), vec![(A, HOST_IDS + 2, 1)]);
-    let (_, heights) = handed(c.on_response(A, HOST_IDS + 2, answer(1, 4, 2_000), 25, &mut out));
+    let (_, heights) = handed(c.on_response(A, HOST_IDS + 2, answer(1, 4, 2_000), at, &mut out));
     assert_eq!(heights, vec![1, 2, 3, 4]);
     assert_eq!(c.alert(), None);
     // Raised again further on, it clears once the node finalizes past it.
     // The host asked ahead for the blocks after them.
     c.settle(4);
     let ahead = sent(&mut out);
-    c.on_request(A, 2, ask(5), 30, &mut out);
+    c.on_request(A, 2, ask(5), at + 5, &mut out);
     assert!(out.is_empty());
     let (_, id, _) = *ahead.iter().find(|(_, _, from)| *from == 5).unwrap();
-    c.on_response(A, id, pruned(2_000), 35, &mut out);
+    c.on_response(A, id, pruned(2_000), at + 10, &mut out);
     assert!(c.alert().unwrap().starts_with("block 5 "));
-    c.poll(40, 4, &mut out);
+    c.poll(at + 15, 4, &mut out);
     assert!(c.alert().is_some());
-    c.poll(45, 5, &mut out);
+    c.poll(at + 20, 5, &mut out);
     assert_eq!(c.alert(), None);
     // A peer that has not finalized the height asked for is only behind.
-    c.on_request(A, 3, ask(6), 50, &mut out);
+    c.on_request(A, 3, ask(6), at + 25, &mut out);
     let (_, id, _) = sent(&mut out).pop().unwrap();
-    c.on_response(A, id, pruned(5), 55, &mut out);
+    c.on_response(A, id, pruned(5), at + 30, &mut out);
     assert_eq!(c.alert(), None);
 }
 
@@ -521,21 +536,20 @@ fn answers_whose_heights_do_not_run_from_the_height_asked_are_refused() {
         .into_iter()
         .enumerate()
     {
-        c.poll(10 * i as u64, 4, &mut out);
-        c.on_request(A, 1, ask(5), 10 * i as u64, &mut out);
+        let at = FIRST_WAIT_MS * i as u64;
+        c.poll(at, 4, &mut out);
+        c.on_request(A, 1, ask(5), at, &mut out);
         let (_, id, from) = sent(&mut out).pop().unwrap();
         assert_eq!((id, from), (HOST_IDS + i as u64, 5));
-        assert_eq!(
-            c.on_response(A, id, with(heights), 10 * i as u64 + 1, &mut out),
-            None
-        );
+        assert_eq!(c.on_response(A, id, with(heights), at, &mut out), None);
         assert_eq!((c.parked(), c.in_flight()), (0, 0));
         assert!(out.is_empty());
     }
     // In order they are taken.
-    c.poll(50, 4, &mut out);
+    c.poll(4 * FIRST_WAIT_MS, 4, &mut out);
     let (_, id, _) = sent(&mut out).pop().unwrap();
-    let (_, heights) = handed(c.on_response(A, id, with(&[5, 6]), 51, &mut out));
+    let at = 4 * FIRST_WAIT_MS + 1;
+    let (_, heights) = handed(c.on_response(A, id, with(&[5, 6]), at, &mut out));
     assert_eq!(heights, vec![5, 6]);
     // At the top of the heights, nothing is asked past the last.
     let mut c = CatchUp::default();

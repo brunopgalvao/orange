@@ -99,6 +99,9 @@ pub struct CatchUp {
     stride: u64,
     /// The peer last asked.
     tried: [u8; 32],
+    /// When a poll may ask again for what the driver wants after an answer
+    /// that served nothing.
+    again_ms: u64,
     /// The driver's requests passed to the wire as they are, by id, with
     /// the peer each went to: only that peer's answer reaches the driver.
     passed: BTreeMap<u64, [u8; 32]>,
@@ -120,6 +123,7 @@ impl Default for CatchUp {
             depth: 1,
             stride: 1,
             tried: [0; 32],
+            again_ms: 0,
             passed: BTreeMap::new(),
             out_of_reach: None,
         }
@@ -280,7 +284,10 @@ impl CatchUp {
                     .zip(&r.proposals.0)
                     .all(|(i, p)| flight.from.checked_add(i) == Some(p.height))
         }) else {
-            // Nothing to serve from: the next poll asks someone else.
+            // Nothing to serve from: a poll asks someone else, but not at
+            // once. While no reachable peer holds the blocks, each would
+            // answer so, and requests would follow one another without end.
+            self.again_ms = now_ms + FIRST_WAIT_MS;
             return None;
         };
         let length = response.proposals.0.len() as u64;
@@ -341,7 +348,8 @@ impl CatchUp {
     }
 
     /// Asks again what timed out, of the next reachable peer, waiting twice
-    /// as long; and the driver's outstanding request when nothing serves it.
+    /// as long; and the driver's outstanding request when nothing serves it,
+    /// [`FIRST_WAIT_MS`] after an answer that did not.
     /// What the driver finalized, `finalized` and below, is not asked again.
     /// The driver's outstanding request, once the driver finalized its first
     /// height by other means, is answered with an empty `Response`, the
@@ -372,6 +380,7 @@ impl CatchUp {
             self.send(peer, flight.from, wait, now_ms, out);
         }
         if let Some((_, from)) = self.wanted
+            && now_ms >= self.again_ms
             && !self.flights.values().any(|f| f.from == from)
         {
             let peer = self.next_peer(&self.tried, now_ms);
