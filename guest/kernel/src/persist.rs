@@ -41,10 +41,12 @@ pub fn get_raw(key: &[u8]) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// Writes a raw persisted value.
+/// Writes a raw persisted value, of any length (spec 05 §4.6), and traps if
+/// the host refuses it: a node that signs on without its record of what it
+/// signed can sign twice.
 pub fn set_raw(key: &[u8], value: &[u8]) {
     // SAFETY: valid pointers into our own buffers.
-    unsafe {
+    let status = unsafe {
         host::__orange_import_persist_set(
             key.as_ptr(),
             key.len() as u32,
@@ -52,6 +54,9 @@ pub fn set_raw(key: &[u8], value: &[u8]) {
             value.len() as u32,
         )
     };
+    if status != 0 {
+        orange_guest::trap();
+    }
 }
 
 /// Reads a decoded persisted value, trapping on a corrupt encoding.

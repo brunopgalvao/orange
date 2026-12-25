@@ -17,7 +17,7 @@ use orange_abi::chain::{Allocation, CallRequest, GenesisParams, StorageSlot, cal
 use orange_abi::codec::Seq;
 use orange_abi::modules::{
     self, CallContext, INSTALLED_TOPIC, Install, MODULE_ADDRESS, ModuleCall, ModuleQuery,
-    ModuleRecord, capability,
+    ModuleRecord, Write, capability,
 };
 use orange_abi::types::{Genesis, ModuleInstall};
 use orange_abi::{Decode, Encode};
@@ -32,7 +32,7 @@ use orange_vm::host::Capability;
 use orange_vm::isa::{Instruction, Reg};
 use support::{
     CHAIN_ID, ETHER, SLOT_MS, STAGE_GAS, Wallet, alice, governance, governed, include, keys,
-    run_until, stage_actions, v1,
+    run_until, seed_state, stage_actions, v1,
 };
 
 const COUNTER_ELF: &[u8] = include_bytes!("fixtures/counter.elf");
@@ -740,6 +740,35 @@ fn failing_hooks_change_nothing_and_blocks_go_on() {
         counts(&mut node),
         (on + u128::from(height - off), u128::from(height))
     );
+}
+
+/// The list of installed modules has no bound, so past 3 276 addresses it is
+/// kept in pieces (spec 15 §7.1). Before, the host refused the longer list and
+/// the kernel did not notice: a module installed after that had no hooks.
+#[test]
+fn more_modules_than_one_value_lists_are_all_listed() {
+    let mut addresses: Vec<[u8; 20]> = (0..3_276u32)
+        .map(|i| {
+            let mut address = [0x47; 20];
+            address[16..].copy_from_slice(&i.to_be_bytes());
+            address
+        })
+        .collect();
+    let full = Seq(addresses.clone()).to_bytes();
+    assert!(full.len() <= modules::MAX_VALUE_LEN);
+    // The list as it is with one value full, then one module more.
+    let newest = [0x48; 20];
+    let mut genesis = genesis_of(1, vec![], vec![]);
+    let list = Write {
+        key: modules::keys::MODULES.to_vec(),
+        value: Some(full),
+    };
+    seed_state(&mut genesis, newest, vec![list]);
+    let node = Node::open(v1(), &genesis, NodeConfig::default()).unwrap();
+    addresses.push(newest);
+    let list = orange_abi::pieces::read(modules::keys::MODULES, |k| node.state_get(k)).unwrap();
+    assert!(list.len() > modules::MAX_VALUE_LEN);
+    assert_eq!(Seq::from_bytes(&list), Ok(Seq(addresses)));
 }
 
 /// The VM gas the module uses for `call`, run directly on a host executor

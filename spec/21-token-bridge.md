@@ -273,8 +273,8 @@ Measured by `crates/orange-bridge/tests/tokens.rs`, which pins each number: on E
 |---|---|---|
 | `deposit` of ETH, the gateway's first after the handshake (new outbox and `sent` slots, `locked` from zero) | Ethereum | 123 972 |
 | `deposit` of an ERC-20, its first | Ethereum | 181 961 |
-| `EthereumInbox.deliver` of the `MINT` that creates wrapped ETH and confirms the peer, proofs of a 14-account state | orange chain | 833 857 |
-| `EthereumInbox.deliver` of a `MINT` of an existing wrapped token | orange chain | 110 779 |
+| `EthereumInbox.deliver` of the `MINT` that creates wrapped ETH and confirms the peer, proofs of a 14-account state | orange chain | 833 869 |
+| `EthereumInbox.deliver` of a `MINT` of an existing wrapped token | orange chain | 110 791 |
 | `deposit` of a wrapped token (burn and outbox send) | orange chain | 120 011 |
 | `deposit` of the orange chain's currency | orange chain | 140 139 |
 | `OrangeInbox.execute` of a `RELEASE` of ETH | Ethereum | 85 303 |

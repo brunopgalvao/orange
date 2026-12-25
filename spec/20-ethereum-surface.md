@@ -197,9 +197,11 @@ The RPC serves it the way Polygon PoS serves its state-sync receipts, which Ethe
 
 Choosing a receipt outside the header over a system transaction inside it: a pseudo-transaction in the transactions root would need a transaction type that no Ethereum tool decodes (Optimism's deposit type `0x7E` is the precedent, and tools decode it only with chain-specific code), would put unsigned bytes where every tool expects a signed transaction, and would change what a header commits to for every block. A receipt beside the header changes no header and no transaction, and reaches tools through the one method they use to read logs.
 
-### 3.6 Stored receipts and transactions
+### 3.6 Stored receipts, transactions and headers
 
 A receipt, a system receipt included, is stored under `receipt/` ‖ its hash, and the raw transaction under `txraw/` ‖ the transaction's hash. Neither is bounded by one storage value (05 §4.2): a transaction's logs can take about 2 MB, and its calldata over 1 MB. One longer than 65 536 bytes is stored in pieces (15 §7.1), so `eth_getTransactionReceipt`, `eth_getTransactionByHash`, `eth_getLogs` and every other view serve it like any other; a shorter one is one value under its own key. A kernel before these pieces (2026-12-24) stored nothing of a longer one: a chain it ran on does not hold those receipts and transactions, and no upgrade brings them back.
+
+A block's header (§3) is stored under `block/` ‖ its height (big-endian u64) and holds 32 bytes for each of the block's transactions, so one of more than about 2 000 transactions is longer than one storage value and is stored in pieces in the same way. No proof the bridges or a light client check is of a header's key; one who proves a header from the next one's state root proves each of its pieces.
 
 ## 4. `eth_getProof`
 

@@ -2444,6 +2444,85 @@ fn sync_answers_are_cut_back_to_fit_a_frame() {
     assert!(certified);
 }
 
+/// Has `node` ask for blocks, by a proposal far above its tip, and answers it
+/// with `payload`: its finalized height then.
+fn take_answer(node: &mut Node, keys: &[SigningKey], payload: Vec<u8>) -> u64 {
+    use orange_abi::types::Input;
+    let state = node.simplex_state().unwrap();
+    let leader = &keys[leader(state.view, keys.len())];
+    let far = Proposal {
+        view: state.view,
+        height: state.tip_height + 50,
+        ..Proposal::default()
+    };
+    node.deliver(validator_id(leader), TOPIC, propose(leader, far))
+        .unwrap();
+    let state = node.simplex_state().unwrap();
+    assert!(state.sync_pending);
+    let request_id = state.sync_request_id;
+    node.step(Input::Response {
+        request_id,
+        payload,
+    })
+    .unwrap();
+    assert!(!node.simplex_state().unwrap().sync_pending);
+    node.finalized_height().unwrap()
+}
+
+/// A sync answer is decoded no further than it is what the votes finalized
+/// (spec 08 §7a), and every honest one is taken, the longest included.
+/// Before, any peer asked for blocks could answer with a frame of empty
+/// transactions, which took the driver two dozen times its length in memory,
+/// a fault each.
+#[test]
+fn sync_answers_are_decoded_only_as_far_as_the_votes_vouch() {
+    let keys = keys(4);
+    let genesis = genesis(&keys, address(&keys[0]));
+    let open = || {
+        let mut node = Node::open(kernel_module(), &genesis, at(10_000)).unwrap();
+        node.start(None).unwrap();
+        node
+    };
+    let mut ahead = open();
+    // Five blocks of nearly 2 MiB under one certificate, longer than `SYNC_BYTES`.
+    finalize_big(&mut ahead, &keys, 1..=5, (2 << 20) - 4_096, true);
+    let honest = sync_answer(&mut ahead, 1);
+    let (heights, bytes, _) = shape(&honest);
+    assert!(heights == [1, 2, 3, 4, 5] && bytes > SYNC_BYTES);
+    let mut node = open();
+    let empty = |count: usize| Proposal {
+        txs: Seq(vec![Vec::new(); count]),
+        ..Proposal::default()
+    };
+    // A frame of empty transactions in one proposal, and in as many proposals
+    // as fit, of the most transactions a proposal has, under the real votes
+    // and over the real head.
+    let mut one = honest.clone();
+    one.proposals.0 = vec![empty(15 << 20)];
+    assert_eq!(take_answer(&mut node, &keys, one.to_bytes()), 0);
+    let mut many = honest.clone();
+    let head = many.proposals.0.pop().unwrap();
+    many.proposals.0 = vec![empty(8); (13 << 20) / empty(8).to_bytes().len()];
+    many.proposals.0.push(head);
+    // Decoding them all takes over twice this.
+    let budget = std::mem::replace(&mut node.kernel_gas, 1 << 29);
+    assert_eq!(take_answer(&mut node, &keys, many.to_bytes()), 0);
+    node.kernel_gas = budget;
+    // One block short at either end, or one that is not the parent the next names.
+    let changes: [fn(&mut Vec<Proposal>); 4] = [
+        |p| drop(p.remove(0)),
+        |p| drop(p.pop()),
+        |p| p[2].timestamp_ms += 1,
+        |p| p[0] = p[1].clone(),
+    ];
+    for change in changes {
+        let mut other = honest.clone();
+        change(&mut other.proposals.0);
+        assert_eq!(take_answer(&mut node, &keys, other.to_bytes()), 0);
+    }
+    assert_eq!(take_answer(&mut node, &keys, honest.to_bytes()), 5);
+}
+
 /// A node that dies part way through executing a batch finalized under one
 /// certificate comes back at the last block it executed, with that block as
 /// its tip, not the certificate's head under that block's height (spec 08

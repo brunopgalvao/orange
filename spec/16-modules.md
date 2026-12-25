@@ -68,7 +68,7 @@ Installing the module with code hash `h` at address `a` with bits `c` and argume
 2. The kernel invokes `Init { arg: init }` as the install's entries run (§3) with 2^24 VM gas (§6.4). If the output does not count or its status is `REVERT`, the install fails and nothing below happens.
 3. It applies the write set (§2.3).
 4. It stores the designator `0xEF02 ‖ h` (§5.1) under `code/` ‖ `keccak256(designator)` and sets the account's code hash to that hash, keeping its balance and nonce.
-5. It records `ModuleRecord { code_hash: h, capabilities: c, installed_at: n }` under `module/` ‖ `a` and inserts `a` into the ascending list of installed addresses under `meta/modules` (a `vec<[20]>`).
+5. It records `ModuleRecord { code_hash: h, capabilities: c, installed_at: n }` under `module/` ‖ `a` and inserts `a` into the ascending list of installed addresses under `meta/modules` (a `vec<[20]>`, kept in pieces past one storage value, 15 §7.1).
 
 Addresses whose first 18 bytes are zero (`0x0000…0000` to `0x0000…FFFF`) are the *system range*: the precompiles and system addresses live there, and no module may be installed there. The kernel itself may make a system address a native contract at genesis without installing a module there, as the bridge of spec 18 does (18 §4).
 
@@ -78,7 +78,7 @@ Addresses whose first 18 bytes are zero (`0x0000…0000` to `0x0000…FFFF`) are
 
 - `capabilities` has a bit outside §3;
 - `address` is in the system range;
-- the account at `address` does not have code hash `code_hash`, or the code is empty or longer than 65 536 bytes (one storage value; a longer allocation never reaches state);
+- the account at `address` does not have code hash `code_hash`, or the code is empty or longer than 65 536 bytes (one storage value; `kernel_init` traps on longer code in any allocation, a module's or not, 15 §7.1);
 - the install fails (§4, step 2); a sandboxed install of a module that imports a privileged function fails here.
 
 A second entry for an address already installed fails the code-hash check: the account holds the designator by then.

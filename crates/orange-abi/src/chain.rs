@@ -836,6 +836,90 @@ record! {
     }
 }
 
+/// A [`SyncResponse`] whose proposals are found but not decoded: a list of
+/// empty transactions takes many times its bytes in memory once decoded, so
+/// the requester decodes a proposal only when it knows its hash (spec 08 §7a).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncParts<'a> {
+    /// The responder's finalized height.
+    pub finalized_height: u64,
+    /// The encoded proposals, lowest first.
+    pub proposals: Vec<&'a [u8]>,
+    /// Finalize certificate whose hash is the last proposal's.
+    pub certificate: Option<Certificate>,
+    /// The threshold certificate, or empty.
+    pub threshold: Vec<u8>,
+}
+
+impl<'a> SyncParts<'a> {
+    /// Reads an encoded [`SyncResponse`] whose every part is within what an
+    /// honest peer sends: proposals that validators vote for on a chain of
+    /// `max_txs` (spec 08 §5), and certificates of the longest there are.
+    /// Their number has no bound, since one certificate can finalize any.
+    ///
+    /// # Errors
+    /// `BadLength` for a part past its bound, else as [`SyncResponse`]'s
+    /// decoding.
+    pub fn read(bytes: &'a [u8], max_txs: usize) -> Result<SyncParts<'a>, DecodeError> {
+        /// An option byte and a certificate, then a length and a threshold certificate.
+        const CERTIFICATES: usize =
+            1 + consensus::MAX_CERTIFICATE_BYTES + 1 + crate::rotation::CERTIFICATE_V2_LENGTH;
+        let mut d = Decoder::new(bytes);
+        let finalized_height = d.get()?;
+        let mut proposals = Vec::new();
+        for _ in 0..d.read_len()? {
+            let from = bytes.len() - d.remaining();
+            skip_proposal(&mut d, max_txs)?;
+            let proposal = &bytes[from..bytes.len() - d.remaining()];
+            if proposal.len() > consensus::MAX_PROPOSAL_BYTES {
+                return Err(DecodeError::BadLength);
+            }
+            proposals.push(proposal);
+        }
+        if d.remaining() > CERTIFICATES {
+            return Err(DecodeError::BadLength);
+        }
+        let (certificate, threshold) = (d.get()?, d.get()?);
+        d.finish()?;
+        Ok(SyncParts {
+            finalized_height,
+            proposals,
+            certificate,
+            threshold,
+        })
+    }
+}
+
+/// Moves `d` past an encoded [`Proposal`] with no more transactions,
+/// evidence and envelopes than validators vote for.
+fn skip_proposal(d: &mut Decoder<'_>, max_txs: usize) -> Result<(), DecodeError> {
+    // View, height, parent, timestamp and anchor.
+    d.raw(8 + 8 + 32 + 8 + 8 + 32)?;
+    skip_byte_strings(d, max_txs)?;
+    for _ in 0..read_count(d, consensus::MAX_EVIDENCE)? {
+        d.get::<Evidence>()?;
+    }
+    skip_byte_strings(d, crate::staking::MAX_DKG)
+}
+
+/// Moves `d` past a list of at most `most` byte strings.
+fn skip_byte_strings(d: &mut Decoder<'_>, most: usize) -> Result<(), DecodeError> {
+    for _ in 0..read_count(d, most)? {
+        let len = d.read_len()?;
+        d.raw(len)?;
+    }
+    Ok(())
+}
+
+/// Reads the count of a list of at most `most` items.
+fn read_count(d: &mut Decoder<'_>, most: usize) -> Result<usize, DecodeError> {
+    let count = d.read_len()?;
+    if count > most {
+        return Err(DecodeError::BadLength);
+    }
+    Ok(count)
+}
+
 /// A consensus message on `consensus::TOPIC`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConsensusMessage {
@@ -1036,6 +1120,11 @@ pub mod consensus {
     /// Peer score change for the peer that delivered an equivocation.
     pub const EQUIVOCATION_PENALTY: i64 = -100;
 
+    /// Most bytes of an encoded certificate: kind, view, hash, and an index
+    /// and a signature per vote of a set of the most validators there can be.
+    pub const MAX_CERTIFICATE_BYTES: usize =
+        1 + 8 + 32 + 2 + crate::staking::MAX_REGISTERED * (4 + 65);
+
     /// The longest message a node decodes, by its first byte, the tag of its
     /// `ConsensusMessage` (spec 08 §4): the longest an honest node sends, in
     /// a set of the most validators there can be. Zero for an unknown tag.
@@ -1043,8 +1132,6 @@ pub mod consensus {
     pub const fn max_message_bytes(tag: u8) -> usize {
         /// The tag, a view, a hash and a signature.
         const VOTE: usize = 1 + 8 + 32 + 65;
-        /// A certificate: kind, view, hash, and an index and a signature per vote.
-        const CERTIFICATE: usize = 1 + 8 + 32 + 2 + crate::staking::MAX_REGISTERED * (4 + 65);
         /// Partial signatures: key set, index and a 48-byte signature each.
         #[allow(clippy::cast_possible_truncation)]
         const PARTIALS: usize = 2 + crate::staking::MAX_REGISTERED
@@ -1053,7 +1140,7 @@ pub mod consensus {
         match tag {
             0 => 1 + MAX_PROPOSAL_BYTES + 65,
             1 | 2 => VOTE,
-            3 => 1 + CERTIFICATE + 1 + MAX_PROPOSAL_BYTES,
+            3 => 1 + MAX_CERTIFICATE_BYTES + 1 + MAX_PROPOSAL_BYTES,
             4 => VOTE + PARTIALS,
             // Evidence can hold a proposal, in under a KiB of its own.
             5 => MAX_PROPOSAL_BYTES + (1 << 10),
@@ -1647,5 +1734,92 @@ mod tests {
         }
         assert_eq!(max_message_bytes(5), MAX_PROPOSAL_BYTES + 1_024);
         assert_eq!(max_message_bytes(7), 0);
+    }
+
+    /// The parts of a sync response are those its decoding gives, each up to
+    /// the longest an honest peer sends and none past it (spec 08 §7a).
+    #[test]
+    fn a_sync_response_is_read_in_bounded_parts() {
+        use crate::rotation::CERTIFICATE_V2_LENGTH;
+        use crate::staking::{MAX_DKG, MAX_REGISTERED};
+        use consensus::{MAX_CERTIFICATE_BYTES, MAX_EVIDENCE, MAX_PROPOSAL_BYTES};
+        const MAX_TXS: usize = 3;
+        let full = Proposal {
+            height: 7,
+            txs: Seq(vec![vec![1; 200], vec![], vec![2]]),
+            evidence: Seq(vec![Evidence::default(); MAX_EVIDENCE]),
+            dkg: Seq(vec![vec![3; 9]; MAX_DKG]),
+            ..Proposal::default()
+        };
+        let mut longest = Proposal::default();
+        let room = MAX_PROPOSAL_BYTES - longest.to_bytes().len();
+        longest.txs.0.push(vec![0; room - 3]);
+        let vote = SignedVote {
+            validator: 0,
+            signature: Signature([9; 65]),
+        };
+        let honest = SyncResponse {
+            finalized_height: 9,
+            proposals: Seq(vec![full, longest, Proposal::default()]),
+            certificate: Some(Certificate {
+                votes: Seq(vec![vote.clone(); MAX_REGISTERED]),
+                ..Certificate::default()
+            }),
+            threshold: vec![2; CERTIFICATE_V2_LENGTH],
+        };
+        let certificate = honest.certificate.as_ref().unwrap();
+        assert_eq!(certificate.to_bytes().len(), MAX_CERTIFICATE_BYTES);
+        let bytes = honest.to_bytes();
+        let parts = SyncParts::read(&bytes, MAX_TXS).unwrap();
+        assert_eq!(parts.finalized_height, 9);
+        let decoded = parts.proposals.iter().map(|p| Proposal::from_bytes(p));
+        assert_eq!(
+            decoded.collect::<Result<Vec<_>, _>>().as_ref(),
+            Ok(&honest.proposals.0)
+        );
+        assert_eq!(parts.certificate, honest.certificate);
+        assert_eq!(parts.threshold, honest.threshold);
+        let none = SyncResponse::default().to_bytes();
+        let parts = SyncParts::read(&none, MAX_TXS).unwrap();
+        assert_eq!((parts.proposals.len(), parts.certificate), (0, None));
+        // One item or byte more than an honest peer sends, in each part.
+        let past: [fn(&mut SyncResponse); 6] = [
+            |r| r.proposals.0[0].txs.0.push(vec![]),
+            |r| r.proposals.0[0].evidence.0.push(Evidence::default()),
+            |r| r.proposals.0[0].dkg.0.push(vec![]),
+            |r| r.proposals.0[1].txs.0[0].push(0),
+            |r| {
+                let votes = &mut r.certificate.as_mut().unwrap().votes.0;
+                votes.push(votes[0].clone());
+            },
+            |r| r.threshold.push(0),
+        ];
+        for change in past {
+            let mut response = honest.clone();
+            change(&mut response);
+            assert_eq!(
+                SyncParts::read(&response.to_bytes(), MAX_TXS),
+                Err(DecodeError::BadLength)
+            );
+        }
+        // What does not decode is not read either.
+        let short = SyncResponse {
+            proposals: Seq(vec![honest.proposals.0[0].clone()]),
+            certificate: None,
+            ..honest
+        }
+        .to_bytes();
+        assert!(SyncParts::read(&short, MAX_TXS).is_ok());
+        for len in 0..short.len() {
+            assert_eq!(
+                SyncParts::read(&short[..len], MAX_TXS),
+                Err(DecodeError::Truncated)
+            );
+        }
+        let trailing = [&short[..], &[0]].concat();
+        assert_eq!(
+            SyncParts::read(&trailing, MAX_TXS),
+            Err(DecodeError::Trailing)
+        );
     }
 }

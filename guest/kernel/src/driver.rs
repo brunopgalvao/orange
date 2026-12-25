@@ -22,7 +22,7 @@ use orange_abi::chain::consensus::{
 use orange_abi::chain::{
     AheadSigned, BLOCK_GAS_LIMIT, BlockHeader, Certificate, ConsensusMessage, Evidence,
     GenesisParams, LiveSigner, Participation, Proposal, Signature, SignedHash, SignedVote,
-    SigningGuard, SimplexState, SyncRequest, SyncResponse, keys,
+    SigningGuard, SimplexState, SyncParts, SyncRequest, SyncResponse, keys,
 };
 use orange_abi::codec::Seq;
 use orange_abi::staking::{MAX_DKG, PartialShare, epoch_end, epoch_of, first_view, view_epoch};
@@ -2059,14 +2059,19 @@ impl Ctx {
             return;
         }
         self.s.sync_pending = false;
-        let Ok(response) = SyncResponse::from_bytes(payload) else {
+        let Ok(response) = SyncParts::read(payload, self.params.max_txs as usize) else {
             return;
         };
         let Some(certificate) = response.certificate else {
             return;
         };
-        let proposals = response.proposals.0;
-        let Some(last) = proposals.last() else { return };
+        let Some((last, below)) = response.proposals.split_last() else {
+            return;
+        };
+        let Ok(head) = Proposal::from_bytes(last) else {
+            return;
+        };
+        let last = &head;
         if certificate.kind != KIND_FINALIZE
             || state::keccak256(&last.to_bytes()) != certificate.hash
         {
@@ -2083,16 +2088,30 @@ impl Ctx {
         let threshold = !self.is_suffix(last)
             && dkg::certifies(self.chain_id, &response.threshold, last, &certificate.hash);
         let current = self.view_epoch(certificate.view) == self.epoch;
-        let mut parent = self.finalized_hash();
-        let mut height = self.s.finalized_height;
-        for p in &proposals {
-            if p.parent != parent || p.height != height + 1 {
+        // There is one proposal for each height from this node's head to the
+        // batch's, and they are decoded from the top down, each only once the
+        // one above it has the hash the votes vouch for: what they do not
+        // finalize costs one proposal's decoding at most (spec 08 §7a).
+        let height = head.height;
+        if height.checked_sub(below.len() as u64 + 1) != Some(self.s.finalized_height) {
+            return;
+        }
+        let mut proposals = alloc::vec![head.clone()];
+        let mut above = (head.parent, height);
+        for bytes in below.iter().rev() {
+            let Ok(p) = Proposal::from_bytes(bytes) else {
+                return;
+            };
+            if state::keccak256(&p.to_bytes()) != above.0 || p.height + 1 != above.1 {
                 return;
             }
-            parent = state::keccak256(&p.to_bytes());
-            height = p.height;
+            above = (p.parent, p.height);
+            proposals.push(p);
         }
-        let head = last.clone();
+        if above.0 != self.finalized_hash() {
+            return;
+        }
+        proposals.reverse();
         self.adopt(
             proposals,
             &certificate,
