@@ -867,8 +867,8 @@ record! {
         proposals: Seq<Proposal>,
         /// Finalize certificate whose hash is the last proposal's.
         certificate: Option<Certificate>,
-        /// The threshold certificate of spec 12 §7 for the last proposal, if
-        /// the responder holds one; empty otherwise.
+        /// The threshold certificate of spec 12 §7 for the highest of these
+        /// blocks the responder holds one for; empty if there is none.
         threshold: Vec<u8>,
     }
 }
