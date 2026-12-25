@@ -894,6 +894,49 @@ mod tests {
         assert_eq!((link.doubted, link.compared.0), (None, 5));
     }
 
+    /// A messenger whose route leads to a verifier of sixes.
+    struct Moved;
+
+    impl Transport for Moved {
+        fn post(&mut self, _: &str, body: &str) -> Result<String, String> {
+            let calls: Vec<Value> = serde_json::from_str(body).unwrap();
+            let answer = |call: &Value| {
+                let to = &call["params"][0]["to"];
+                let mut out = vec![0; 9 * 32];
+                if *to == hex(&[3; 20]) {
+                    out[12..32].fill(3);
+                    out[44..64].fill(6);
+                    out[95] = 1;
+                } else {
+                    // Its light client, and its delay.
+                    assert_eq!(*to, hex(&[6; 20]));
+                    out[12..32].fill(4);
+                }
+                json!({"id": call["id"], "result": hex(&out)})
+            };
+            Ok(Value::Array(calls.iter().map(answer).collect()).to_string())
+        }
+    }
+
+    #[test]
+    fn a_new_verifier_does_not_know_the_roots_of_the_old_one() {
+        let mut host = chain_of(Box::new(Moved));
+        let remote = chain(|_| Ok(Value::Null));
+        let start = |verifier| Link {
+            verifier,
+            held: vec![held(5, None)],
+            ..Link::default()
+        };
+        // What the state file held is of the verifier found first.
+        let mut link = start([0; 20]);
+        assert_eq!(link.read_route(&mut host, &remote), Ok(()));
+        assert_eq!((link.verifier, link.client), ([6; 20], [4; 20]));
+        assert_eq!(link.held.len(), 1);
+        let mut link = start([1; 20]);
+        assert_eq!(link.read_route(&mut host, &remote), Ok(()));
+        assert!(link.verifier == [6; 20] && link.held.is_empty());
+    }
+
     #[test]
     fn only_so_many_roots_are_kept() {
         let c = chain(|_| Ok(Value::Null)).config;

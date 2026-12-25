@@ -381,6 +381,18 @@ mod tests {
             http.post(&url, "x"),
             Err("no whole answer in 300ms".to_owned())
         );
+        // So is one that never pauses, however much is allowed.
+        let fast = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = fast.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let (mut stream, _) = fast.accept().unwrap();
+            while stream.write_all(&[b'x'; 64]).is_ok() {}
+        });
+        http.max_bytes = usize::MAX;
+        assert_eq!(
+            http.post(&url, "x"),
+            Err("no whole answer in 300ms".to_owned())
+        );
         assert_eq!(Http::default().max_bytes, 32 << 20);
     }
 

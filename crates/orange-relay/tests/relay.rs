@@ -486,6 +486,123 @@ fn a_callback_that_asks_for_too_much_does_not_hold_up_the_refund() {
 }
 
 #[test]
+fn a_timeout_waits_for_a_root_that_shows_the_clock() {
+    let mut w = World::new(0);
+    let mut r = w.relayer(0, w.config());
+    w.settle(&mut r);
+    w.app_mode(1, 1);
+    let mut s = w.draft(0, b"");
+    s.deadline = w.now() + 70;
+    let m = w.send(0, &s);
+    w.settle(&mut r);
+    w.pass(75);
+    // A node that lags has only a certificate from before the clock was
+    // brought up to date: it proves no timeout, and is not paid for.
+    let latest = w.number(0, w.contracts[0].client, "latestHeight()", &[]);
+    let key = format!("{:#x}", keys(&w, 0));
+    let old = json!([format!("{:#x}", latest + 1), key]);
+    let old = w.ask(1, "orange_getCoveringProof", old);
+    assert!(!old.is_null());
+    let asked = Rc::new(Cell::new(0));
+    let count = Rc::clone(&asked);
+    hook(&w, move |side, _, method, _| {
+        (side == 1 && method == "orange_getCoveringProof").then(|| {
+            count.set(count.get() + 1);
+            Some(old.clone())
+        })
+    });
+    let mut lines = String::new();
+    for _ in 0..6 {
+        lines += &w.work(&mut [&mut r], 1).1;
+        // Again before the next block: the clock is asked for once.
+        r.step(w.now_ms);
+    }
+    assert_eq!(lines.matches("clock brought up").count(), 1, "{lines}");
+    assert!(!lines.contains("reverted"), "{lines}");
+    assert!(
+        asked.get() > 1 && !lines.contains("north: state root"),
+        "{lines}"
+    );
+    assert_eq!(w.status(&m), 1);
+    w.set_hook(None);
+    let (step, lines) = w.settle(&mut r);
+    assert_eq!((w.status(&m), step.open), (3, 0), "{lines}");
+}
+
+#[test]
+fn a_revoked_root_is_not_used_by_a_relayer_that_starts() {
+    let mut w = World::new(0);
+    w.app_mode(1, 1);
+    let m = w.send(0, &w.draft(0, b""));
+    let mut r = w.relayer(0, w.config());
+    w.settle(&mut r);
+    let client = w.contracts[1].client;
+    let latest = w.number(1, client, "latestHeight()", &[]);
+    assert!(latest > 0 && !w.delivered(&m));
+    let verifier = w.contracts[1].verifier;
+    w.as_owner(
+        1,
+        verifier,
+        &abi::call("revokeRoot(uint64)", &[num(latest)]),
+    );
+    w.app_mode(1, 0);
+    // It holds no proofs yet, and the client's newest root covers the
+    // message, but is of no use.
+    let mut r = w.relayer(1, w.config());
+    let (step, lines) = w.settle(&mut r);
+    assert!(w.delivered(&m) && step.open == 0, "{lines}");
+    assert!(lines.contains("south: state root"), "{lines}");
+    assert!(!lines.contains("reverted"), "{lines}");
+    assert!(w.number(1, client, "latestHeight()", &[]) > latest);
+}
+
+#[test]
+fn whoever_is_beaten_to_a_message_gives_way() {
+    let mut w = World::new(0);
+    let mut a = w.relayer(0, w.config());
+    let mut b = w.relayer(1, w.config());
+    w.work(&mut [&mut a, &mut b], 10);
+    // The messengers' nodes try nothing for a while, so that both relayers
+    // have their proofs before either can send.
+    let refusing = Rc::new(Cell::new(true));
+    let (on, messengers) = (
+        Rc::clone(&refusing),
+        [0, 1].map(|i| json!(orange_relay::rpc::hex(&w.contracts[i].messenger))),
+    );
+    w.set_hook(Some(Box::new(move |side, _, call, pass| {
+        let to = &call["params"][0]["to"];
+        if on.get() && call["method"] == "eth_estimateGas" && *to == messengers[side] {
+            return Some(json!({"id": call["id"], "error": {"message": "not now"}}));
+        }
+        Some(pass())
+    })));
+    let mut s = w.draft(0, b"");
+    s.callback_gas = 100_000;
+    let m = w.app_send(0, &s);
+    for (host, what) in [(1, "delivered"), (0, "confirmed")] {
+        refusing.set(true);
+        let (_, lines) = w.work(&mut [&mut a, &mut b], 40);
+        assert!(!lines.contains(what), "{lines}");
+        refusing.set(false);
+        w.pass(60);
+        // Both send in the same round; the second one's reverts.
+        let accounts = [a.accounts()[host], b.accounts()[host]];
+        let before = accounts.map(|account| w.nonce(host, &account));
+        w.work(&mut [&mut a, &mut b], 1);
+        refusing.set(true);
+        let (steps, lines) = w.work(&mut [&mut a, &mut b], 1);
+        assert_eq!(lines.matches(what).count(), 2, "{lines}");
+        assert_eq!(lines.matches("reverted, not done").count(), 1, "{lines}");
+        let paid = accounts.map(|account| w.nonce(host, &account));
+        assert_eq!(paid, before.map(|n| n + 1), "{lines}");
+        // It is no failure, and neither sends it again.
+        assert!(steps.iter().all(|s| s.problems.is_empty()), "{steps:?}");
+    }
+    let (steps, _) = w.work(&mut [&mut a, &mut b], 2);
+    assert!(w.status(&m) == 2 && steps.iter().all(|s| s.open == 0));
+}
+
+#[test]
 fn proofs_are_taken_in_time_for_a_verifier_that_waits() {
     const DELAY: u64 = 1_200;
     let mut w = World::new(DELAY);
@@ -497,8 +614,19 @@ fn proofs_are_taken_in_time_for_a_verifier_that_waits() {
     let mut s = w.draft(0, b"patience");
     s.deadline = w.now() + 6_000;
     let m = w.send(0, &s);
-    let (step, lines) = w.settle(&mut r);
+    // Twice between two blocks: what is on its way is not sent again.
+    let before = w.nonce(1, &r.accounts()[1]);
+    let mut lines = String::new();
+    for _ in 0..12 {
+        lines += &w.work(&mut [&mut r], 1).1;
+        r.step(w.now_ms);
+    }
+    let (step, more) = w.settle(&mut r);
+    lines += &more;
     assert!(lines.contains("observed") && step.open == 1, "{lines}");
+    assert!(!lines.contains("reverted"), "{lines}");
+    let paid = w.nonce(1, &r.accounts()[1]) - before;
+    assert_eq!(paid, lines.matches("south: ").count() as u64, "{lines}");
     // The source forgets the state long before the root may be used.
     let head = w.rpcs[0].borrow_mut().node_mut().block_number().unwrap();
     w.tick(1_100);
@@ -791,6 +919,18 @@ fn a_state_file_is_only_ever_a_help() {
         );
         assert_eq!(steps[0].open, 1);
     }
+    // Written before a chain could be read at all.
+    std::fs::remove_file(&path).unwrap();
+    hook(&w, |side, _, _, _| (side == 1).then_some(None));
+    let mut r = w.relayer(0, config.clone());
+    w.work(&mut [&mut r], 1);
+    w.set_hook(None);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("\"read\":null"), "{text}");
+    let mut r = w.relayer(0, config.clone());
+    let (steps, lines) = w.work(&mut [&mut r], 1);
+    assert!(!lines.contains("the state file is not used"), "{lines}");
+    assert_eq!(steps[0].open, 1);
     // One that cannot be written is a problem, no more.
     config.state_file = Some(dir.join("none/state"));
     w.app_mode(1, 0);

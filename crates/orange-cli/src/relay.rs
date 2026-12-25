@@ -45,6 +45,16 @@ fn verdict(step: &Step, late: bool) -> Option<u8> {
     )
 }
 
+/// What `--once` says at its end.
+fn farewell(step: &Step) -> String {
+    let unread = if step.unread {
+        ", and some not read"
+    } else {
+        ""
+    };
+    format!("done: {} messages left{unread}", step.open)
+}
+
 /// Runs `orange relay`; the exit code.
 ///
 /// # Errors
@@ -70,12 +80,7 @@ pub fn run(args: &[String]) -> Result<u8, String> {
         let step = relayer.step(unix_ms());
         step.lines.iter().for_each(|line| log(line));
         if once && let Some(code) = verdict(&step, start.elapsed() >= timeout) {
-            let unread = if step.unread {
-                ", and some not read"
-            } else {
-                ""
-            };
-            log(&format!("done: {} messages left{unread}", step.open));
+            log(&farewell(&step));
             return Ok(code);
         }
         std::thread::sleep(poll);
@@ -112,6 +117,11 @@ mod tests {
             ..step(false, 0, None)
         };
         assert_eq!(verdict(&unread, false), Some(LEFT));
+        assert_eq!(
+            farewell(&unread),
+            "done: 0 messages left, and some not read"
+        );
+        assert_eq!(farewell(&step(false, 2, None)), "done: 2 messages left");
         assert_eq!(verdict(&step(false, 0, Some(true)), false), Some(OPERATOR));
         assert_eq!(verdict(&step(true, 1, Some(true)), true), Some(OPERATOR));
     }

@@ -126,10 +126,11 @@ impl Net {
         assert!(out.status.success() || std::thread::panicking(), "{text}");
     }
 
-    /// Asks the first node that answers.
+    /// Asks the last node that answers: none stops the last ones, while one
+    /// that was down lags for minutes and shows an old state.
     fn ask(&self, method: &str, params: &Value) -> Result<Value, String> {
         let mut last = Err(String::new());
-        for node in &self.devnet.nodes {
+        for node in self.devnet.nodes.iter().rev() {
             last = client::call(&node.rpc, method, params);
             if last.is_ok() {
                 break;
@@ -181,12 +182,7 @@ impl Net {
     /// Sends a transaction of `from`; its hash.
     fn submit(&self, from: &SigningKey, to: Option<[u8; 20]>, wei: u128, data: &[u8]) -> Value {
         let params = json!([hex(&address(from)), "pending"]);
-        // A node that was down may lag.
-        let nonce = self.devnet.nodes.iter().filter_map(|node| {
-            let count = client::call(&node.rpc, "eth_getTransactionCount", &params);
-            client::quantity(&count.ok()?).ok()
-        });
-        let nonce = nonce.max().unwrap();
+        let nonce = self.quantity("eth_getTransactionCount", &params).unwrap();
         let chain = self.contracts.chain;
         let raw = tx_on(chain, from, nonce, to, wei, data, 6_000_000, 50 * GWEI);
         self.ask("eth_sendRawTransaction", &json!([hex(&raw)]))
