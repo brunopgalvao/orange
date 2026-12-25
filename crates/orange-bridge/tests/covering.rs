@@ -1,0 +1,113 @@
+//! Finding the certificate that covers a height (spec 17 §7) on a chain whose
+//! blocks are full: a node's tables hold finalized proposals of a megabyte
+//! each, and the search must not read and hash every one of them.
+
+mod support;
+
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use orange_abi::Encode;
+use orange_abi::chain::{Proposal, proposal_hash};
+use orange_abi::codec::Seq;
+use orange_abi::rotation::{certificate_bytes, certificate_message};
+use orange_abi::types::Effect;
+use orange_bridge::{Submission, finality_proof, submission_covering};
+use orange_node::{Node, NodeConfig};
+use orange_trie::keccak256;
+use support::orange::{CHAIN_ID, address, genesis, kernel_module, key};
+
+/// A node whose tables hold `heights` finalized proposals of `txs`
+/// transactions of 1 000 bytes, each anchoring the height below it and
+/// certified by key set 0, but for the heights `bare` names, which carry the
+/// certificate of the height above, as when one certificate finalized both.
+fn node(heights: u64, txs: usize, bare: &[u64]) -> Node {
+    let sk = orange_bls::SecretKey::generate(&[9; 32], b"").unwrap();
+    let mut persisted = BTreeMap::new();
+    let mut certificates = BTreeMap::new();
+    for height in 1..=heights {
+        let block = Proposal {
+            view: height,
+            height,
+            anchor_height: height - 1,
+            anchor_root: [u8::from(height > 1); 32],
+            txs: Seq(vec![vec![0xAB; 1_000]; txs]),
+            ..Proposal::default()
+        };
+        let hash = proposal_hash(&keccak256, &block);
+        let signature = sk.sign(&certificate_message(CHAIN_ID, 0, height, &hash));
+        persisted.insert([b"prop/".as_slice(), &hash].concat(), block.to_bytes());
+        certificates.insert(
+            height,
+            certificate_bytes(0, height, &hash, &signature.to_bytes()),
+        );
+    }
+    for height in 1..=heights {
+        let named = height + u64::from(bare.contains(&height));
+        let key = [b"bcert/".as_slice(), &height.to_le_bytes()].concat();
+        persisted.insert(key, certificates[&named].clone());
+    }
+    let genesis = genesis(&[key(0x31)], &[address(&key(0x11))], 200, None);
+    let config = NodeConfig {
+        now_ms: 10_000,
+        persisted,
+        ..NodeConfig::default()
+    };
+    let mut node = Node::open(kernel_module(), &genesis, config).unwrap();
+    let finalize = Effect::FinalizeBlock {
+        height: heights,
+        certificate: Vec::new(),
+    };
+    node.apply_effect(finalize).unwrap();
+    node
+}
+
+/// What the search answered before it read the tables: every height's proof,
+/// from the top, the highest anchor at or after `height` winning.
+fn one_by_one(node: &mut Node, height: u64) -> Option<Submission> {
+    let top = node.finalized_height().unwrap();
+    let mut best: Option<Submission> = None;
+    for h in (height + 1..=top).rev() {
+        let found = finality_proof(node, h).unwrap();
+        let Some(s) = found.and_then(|p| Submission::new(&p).ok()) else {
+            continue;
+        };
+        if s.anchor_height >= height
+            && best
+                .as_ref()
+                .is_none_or(|b| b.anchor_height < s.anchor_height)
+        {
+            best = Some(s);
+        }
+    }
+    best
+}
+
+#[test]
+fn the_search_finds_what_reading_every_proposal_finds() {
+    let mut node = node(12, 3, &[4, 11]);
+    for height in 1..=12 {
+        let expected = one_by_one(&mut node, height);
+        assert_eq!(expected.is_some(), height < 12);
+        assert_eq!(submission_covering(&mut node, height).unwrap(), expected);
+    }
+}
+
+/// The time of one search over a full window of full blocks. `cargo test
+/// -p orange-bridge --test covering -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement: a gigabyte of proposals"]
+fn the_time_of_a_search_over_full_blocks() {
+    let heights = 1_024;
+    let mut node = node(heights, 1_040, &[]);
+    let started = Instant::now();
+    let found = submission_covering(&mut node, 1).unwrap().unwrap();
+    let search = started.elapsed();
+    assert_eq!(found.anchor_height, heights - 1);
+    let started = Instant::now();
+    assert!(finality_proof(&mut node, heights).unwrap().is_some());
+    println!(
+        "search over {heights} heights: {search:?}; one proof: {:?}",
+        started.elapsed()
+    );
+}

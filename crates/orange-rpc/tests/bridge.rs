@@ -152,6 +152,26 @@ fn a_relayer_gets_certificates_and_outbox_proofs() {
     );
     let header = rpc.node_mut().block_by_number(anchor).unwrap().unwrap();
     assert_eq!(proof["anchorRoot"], json!(data(&header.state_root)));
+    // Without knowing which height to ask for: the same, but for the certificate's bytes.
+    let mut covering = proof.clone();
+    covering.as_object_mut().unwrap().remove("certificate");
+    let ask = |height: u64, key: u64| json!([format!("{height:#x}"), format!("{key:#x}")]);
+    assert_eq!(
+        ok(&mut rpc, "orange_getCoveringProof", ask(sent_at, 0)),
+        covering
+    );
+    assert_eq!(
+        ok(&mut rpc, "orange_getCoveringProof", ask(head, 0)),
+        Value::Null
+    );
+    assert_eq!(
+        err(&mut rpc, "orange_getCoveringProof", ask(sent_at, 7)),
+        (-32000, "the chain holds no key set 7".to_string())
+    );
+    for method in ["orange_getCoveringProof", "orange_getRecovery"] {
+        assert_eq!(err(&mut rpc, method, json!([])).0, -32602);
+        assert_eq!(err(&mut rpc, method, json!(["0x1"])).0, -32602);
+    }
     // The outbox slot of message 1 against that root.
     let slot = ok(
         &mut rpc,

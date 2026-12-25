@@ -1056,6 +1056,14 @@ impl Node {
         self.services.borrow().persisted.clone()
     }
 
+    /// The threshold certificate this node stored for `height` and what the
+    /// proposal it certifies anchors, read from the driver's tables without
+    /// a kernel query; see [`crate::store::certified_anchor`].
+    #[must_use]
+    pub fn certified_anchor(&self, height: u64) -> Option<crate::store::CertifiedAnchor> {
+        crate::store::certified_anchor(&self.services.borrow().persisted, height)
+    }
+
     /// Delivers a network message from `peer`.
     ///
     /// # Errors

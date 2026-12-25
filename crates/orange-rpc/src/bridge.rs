@@ -28,16 +28,69 @@ pub fn finality_proof(node: &mut Node, params: &[Value]) -> Result<Value, RpcErr
         return Ok(Value::Null);
     };
     let s = orange_bridge::Submission::new(&proof).map_err(failed)?;
-    Ok(json!({
+    let mut answer = submission(&s);
+    answer["certificate"] = json!(data(&proof.certificate));
+    Ok(answer)
+}
+
+fn submission(s: &orange_bridge::Submission) -> Value {
+    json!({
         "keyId": s.key_id.map(|id| quantity(u128::from(id))),
         "height": quantity(u128::from(s.height)),
         "blockHash": data(&s.block_hash),
         "anchorHeight": quantity(u128::from(s.anchor_height)),
         "anchorRoot": data(&s.anchor_root),
-        "certificate": data(&proof.certificate),
-        "proposal": data(&proof.proposal),
+        "proposal": data(&s.proposal),
         "signature": data(&s.signature),
         "calldata": data(&s.calldata()),
+    })
+}
+
+/// `orange_getCoveringProof(height, keyId)`: of the certificates that a
+/// light client holding key set `keyId` takes, the one with the highest
+/// anchor at or after `height` whose state the node still proves; `null` if
+/// there is none (yet). What a relayer would otherwise look for with one
+/// `orange_getFinalityProof` per height.
+///
+/// # Errors
+/// Invalid params, or a server error if the node fails or its chain never
+/// adopted the key set.
+pub fn covering_proof(node: &mut Node, params: &[Value]) -> Result<Value, RpcError> {
+    let (height, key_id) = (
+        parse_quantity(param_str(params, 0)?)?,
+        parse_quantity(param_str(params, 1)?)?,
+    );
+    let found = orange_bridge::submission_covering_key(node, height, key_id).map_err(failed)?;
+    Ok(found.submission.as_ref().map_or(Value::Null, submission))
+}
+
+/// `orange_getRecovery(keyId, previousKeyId)`: whether a light client that
+/// holds key set `keyId` is stranded (spec 17 §5.4) and, if so, the call its
+/// owner recovers it with, along the handoff out of `previousKeyId`, the key
+/// set it held before; `recovery` is `null` while the chain recorded none
+/// that helps, and for a client that is not stranded.
+///
+/// # Errors
+/// Invalid params, or a server error if the node fails or its chain never
+/// adopted the previous key set of a stranded client.
+pub fn recovery(node: &mut Node, params: &[Value]) -> Result<Value, RpcError> {
+    let (held, previous) = (
+        parse_quantity(param_str(params, 0)?)?,
+        parse_quantity(param_str(params, 1)?)?,
+    );
+    let stranded = orange_bridge::stranded(node, held);
+    let recovery = if stranded {
+        orange_bridge::recovery(node, previous, held).map_err(failed)?
+    } else {
+        None
+    };
+    Ok(json!({
+        "stranded": stranded,
+        "recovery": recovery.map(|r| json!({
+            "from": quantity(u128::from(r.rotation.from)),
+            "to": quantity(u128::from(r.rotation.to)),
+            "calldata": data(&r.calldata()),
+        })),
     }))
 }
 

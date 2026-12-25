@@ -50,7 +50,9 @@ use orange_bridge::{
 };
 use orange_node::keystore::{Keystore, encryption_key};
 use orange_node::{HISTORY_KEYS_PER_BLOCK, Node, NodeConfig, Sim, validator_id};
+use orange_rpc::Rpc;
 use orange_trie::keccak256;
+use serde_json::json;
 use support::eth::{ETH_CHAIN_ID, Eth, init_code, word_u64};
 use support::orange::{CHAIN_ID, address, create_address, genesis, kernel_module, key, tx};
 
@@ -1299,4 +1301,22 @@ fn a_light_client_stranded_by_a_superseded_rotation_is_detected_and_recovered() 
     for r in rotations_from(&mut sim.nodes[0], handoff.to).unwrap() {
         assert!(eth.call(RELAYER, client, &r.calldata()).success);
     }
+    // Over the JSON-RPC, as a relayer of a live chain asks.
+    let mut rpc = Rpc::new(sim.nodes.remove(0));
+    let mut ask = |held: u64, previous: u64| {
+        let params = json!([format!("{held:#x}"), format!("{previous:#x}")]);
+        rpc.handle(&json!({ "id": 1, "method": "orange_getRecovery", "params": params }))
+    };
+    let answer = ask(1, 0);
+    assert_eq!(answer["result"]["stranded"], true, "{answer}");
+    let to = format!("{:#x}", handoff.to);
+    assert_eq!(answer["result"]["recovery"]["from"], "0x0");
+    assert_eq!(answer["result"]["recovery"]["to"], json!(to));
+    let calldata = orange_rpc::methods::data(&recovery_call.calldata());
+    assert_eq!(answer["result"]["recovery"]["calldata"], json!(calldata));
+    let fine = json!({ "stranded": false, "recovery": null });
+    assert_eq!(ask(handoff.to, 0)["result"], fine);
+    let unknown = ask(1, 1_000);
+    let message = "the chain holds no key set 1000";
+    assert_eq!(unknown["error"]["message"], message, "{unknown}");
 }

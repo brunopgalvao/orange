@@ -46,6 +46,7 @@ use orange_abi::rotation::{
 use orange_abi::staking::{KeySetRecord, keys as staking_keys};
 use orange_abi::types::{Address, Hash};
 use orange_abi::{Decode, Encode, pieces};
+use orange_node::store::CertifiedAnchor;
 use orange_node::{Node, NodeError};
 use orange_trie::{Proof, Terminal, bit, branch_hash, keccak256, leaf_hash};
 
@@ -656,13 +657,13 @@ struct HeldKey {
 }
 
 impl HeldKey {
-    /// Whether the light client holding this key set takes `proof`, which
-    /// anchors `anchor`: it names this key set, the anchor's epoch is at
+    /// Whether the light client holding this key set takes `certificate`,
+    /// whose proposal anchors `anchor`: it names this key set, the anchor's epoch is at
     /// most `K` past the key set's id, and its signature verifies under the
     /// group key over `message_v2` of this chain, as the light client
     /// checks it.
-    fn check(&self, proof: &FinalityProof, anchor: u64) -> Result<(), Skip> {
-        let certificate = threshold_certificate(&proof.certificate);
+    fn check(&self, certificate: &[u8], anchor: u64) -> Result<(), Skip> {
+        let certificate = threshold_certificate(certificate);
         let named = certificate.filter(|c| c.version == 2).map(|c| c.key_id);
         if named != Some(self.id) {
             return Err(Skip::OtherKeySet(named));
@@ -726,32 +727,50 @@ fn covering(node: &mut Node, height: u64, held: Option<&HeldKey>) -> Result<Cove
         skipped: Vec::new(),
     };
     for h in (oldest + 1..=top).rev() {
-        found.consider(oldest, h, finality_proof(node, h)?, held);
+        // The anchor is read in place; only a certificate that will be the
+        // submission has the kernel read and hash its whole proposal.
+        if let Some(candidate) = node.certified_anchor(h)
+            && found.wants(oldest, h, &candidate, held)
+            && let Some(proof) = finality_proof(node, h)?
+        {
+            found.take(&proof);
+        }
     }
     Ok(found)
 }
 
 impl Covering {
-    /// Takes the certificate stored for `h`, `proof`, as the submission if
-    /// it anchors a height at or after `oldest`, above the submission found
-    /// so far, and, with `held`, the light client holding it takes it;
-    /// records it in `skipped` if only the last fails.
-    fn consider(
+    /// Whether the certificate stored for `h` is to be the submission: its
+    /// proposal anchors a height at or after `oldest`, above the submission
+    /// found so far, and, with `held`, the light client holding it takes
+    /// it; recorded in `skipped` if only the last fails.
+    fn wants(
         &mut self,
         oldest: u64,
         h: u64,
-        proof: Option<FinalityProof>,
+        candidate: &CertifiedAnchor,
         held: Option<&HeldKey>,
-    ) {
-        let candidate = proof.and_then(|p| Some((Submission::new(&p).ok()?, p)));
-        let floor = oldest.max(self.submission.as_ref().map_or(0, |b| b.anchor_height + 1));
-        let Some((s, proof)) = candidate.filter(|(s, _)| s.anchor_height >= floor) else {
-            return;
-        };
+    ) -> bool {
+        let above = self.submission.as_ref().map_or(0, |b| b.anchor_height);
+        if candidate.height < oldest || candidate.height <= above {
+            return false;
+        }
         // Checked last, as only a certificate that would be chosen is worth a pairing.
-        match held.map_or(Ok(()), |k| k.check(&proof, s.anchor_height)) {
-            Ok(()) => self.submission = Some(s),
-            Err(skip) => self.skipped.push((h, skip)),
+        match held.map_or(Ok(()), |k| {
+            k.check(&candidate.certificate, candidate.height)
+        }) {
+            Ok(()) => true,
+            Err(skip) => {
+                self.skipped.push((h, skip));
+                false
+            }
+        }
+    }
+
+    /// Takes `proof` as the submission, unless it makes none.
+    fn take(&mut self, proof: &FinalityProof) {
+        if let Ok(submission) = Submission::new(proof) {
+            self.submission = Some(submission);
         }
     }
 }
@@ -978,23 +997,26 @@ mod tests {
             epoch_blocks: 2,
             max_key_age: 1,
         };
-        assert_eq!(held(4, 1, sk.public_key()).check(&proof, 8), Ok(()));
         assert_eq!(
-            held(5, 1, sk.public_key()).check(&proof, 8),
+            held(4, 1, sk.public_key()).check(&proof.certificate, 8),
+            Ok(())
+        );
+        assert_eq!(
+            held(5, 1, sk.public_key()).check(&proof.certificate, 8),
             Err(Skip::OtherKeySet(Some(4)))
         );
         let other = orange_bls::SecretKey::generate(&[5; 32], b"").unwrap();
         assert_eq!(
-            held(4, 1, other.public_key()).check(&proof, 8),
+            held(4, 1, other.public_key()).check(&proof.certificate, 8),
             Err(Skip::BadSignature)
         );
         assert_eq!(
-            held(4, 2, sk.public_key()).check(&proof, 8),
+            held(4, 2, sk.public_key()).check(&proof.certificate, 8),
             Err(Skip::BadSignature)
         );
         // Signed as key set 5 but labelled 4: mislabelled, refused.
         assert_eq!(
-            held(4, 1, sk.public_key()).check(&signed_v2(&sk, 5, 4), 8),
+            held(4, 1, sk.public_key()).check(&signed_v2(&sk, 5, 4).certificate, 8),
             Err(Skip::BadSignature)
         );
         let hash = keccak256(&proof.proposal);
@@ -1008,17 +1030,17 @@ mod tests {
             proposal: proof.proposal.clone(),
         };
         assert_eq!(
-            held(4, 1, sk.public_key()).check(&v1, 8),
+            held(4, 1, sk.public_key()).check(&v1.certificate, 8),
             Err(Skip::OtherKeySet(None))
         );
         // Key set 2 is trusted up to epoch 3, key set 1 only up to epoch 2:
         // the light client would revert `KeyExpired`, before any pairing.
         assert_eq!(
-            held(2, 1, sk.public_key()).check(&signed_v2(&sk, 2, 2), 8),
+            held(2, 1, sk.public_key()).check(&signed_v2(&sk, 2, 2).certificate, 8),
             Ok(())
         );
         assert_eq!(
-            held(1, 1, other.public_key()).check(&signed_v2(&sk, 1, 1), 8),
+            held(1, 1, other.public_key()).check(&signed_v2(&sk, 1, 1).certificate, 8),
             Err(Skip::KeyExpired)
         );
         for (skip, text) in [
@@ -1061,9 +1083,18 @@ mod tests {
         // revert `KeyExpired`, so the next one down is the submission.
         for (h, anchor) in [(9, 8), (7, 6), (6, 5)] {
             let proof = certified_at(&sk, 1, 1, h, anchor);
-            found.consider(3, h, Some(proof), Some(&held));
+            let candidate = CertifiedAnchor {
+                certificate: proof.certificate.clone(),
+                height: anchor,
+            };
+            if found.wants(3, h, &candidate, Some(&held)) {
+                found.take(&proof);
+            }
         }
-        found.consider(3, 5, None, Some(&held));
+        // One whose proof the kernel hashes to something else changes nothing.
+        let mut torn = certified_at(&sk, 1, 1, 7, 6);
+        torn.proposal[100] = 1;
+        found.take(&torn);
         assert_eq!(found.submission.map(|s| s.anchor_height), Some(6));
         assert_eq!(found.skipped, vec![(9, Skip::KeyExpired)]);
     }

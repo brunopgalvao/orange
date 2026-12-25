@@ -22,6 +22,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use orange_abi::bridge::anchor;
+
 use crate::durable::replace;
 
 /// The latest `PersistState`.
@@ -250,6 +252,33 @@ fn le64(bytes: &[u8], at: usize) -> Option<u64> {
     Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?))
 }
 
+/// A stored threshold certificate and what the proposal it certifies
+/// anchors (spec 17 §4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CertifiedAnchor {
+    /// The certificate's bytes (spec 12 §7).
+    pub certificate: Vec<u8>,
+    /// The height the certified proposal anchors; 0 for none.
+    pub height: u64,
+}
+
+/// The threshold certificate `tables` hold for the finalized `height`, with
+/// the height that the proposal it names anchors, read in place: the kernel's `finality_proof` query answers with the
+/// proposal's hash preimage, for which it decodes and hashes the whole
+/// proposal, up to a megabyte and more, and a relayer that looks for the
+/// certificate it needs would have it do so for a thousand of them.
+/// Nothing here is checked: a certificate chosen by this is then asked for.
+#[must_use]
+pub fn certified_anchor(tables: &Tables, height: u64) -> Option<CertifiedAnchor> {
+    let certificate = tables.get(&[b"bcert/".as_slice(), &height.to_le_bytes()].concat())?;
+    let hash = orange_abi::rotation::threshold_certificate(certificate)?.block_hash;
+    let proposal = tables.get(&[b"prop/".as_slice(), &hash].concat())?;
+    Some(CertifiedAnchor {
+        certificate: certificate.clone(),
+        height: le64(proposal, anchor::ANCHOR_HEIGHT)?,
+    })
+}
+
 /// Deletes from `tables` what consensus no longer needs below `cutoff`, a
 /// finalized height (spec 22 §8.1): the proposals of heights below it, the
 /// hash and certificates of every finalized height below it, and the
@@ -296,6 +325,31 @@ pub fn prune_tables(tables: &mut Tables, cutoff: u64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_anchor_is_read_in_place() {
+        let hash = [7; 32];
+        let certificate = orange_abi::rotation::certificate_bytes(3, 9, &hash, &[1; 48]);
+        let mut proposal = vec![0u8; 200];
+        proposal[56..64].copy_from_slice(&8u64.to_le_bytes());
+        let certified = [b"bcert/".as_slice(), &9u64.to_le_bytes()].concat();
+        let named = [b"prop/".as_slice(), &hash].concat();
+        let mut tables = Tables::new();
+        assert_eq!(certified_anchor(&tables, 9), None);
+        tables.insert(certified.clone(), certificate.clone());
+        assert_eq!(certified_anchor(&tables, 9), None);
+        tables.insert(named.clone(), proposal);
+        let found = CertifiedAnchor {
+            certificate,
+            height: 8,
+        };
+        assert_eq!(certified_anchor(&tables, 9), Some(found));
+        // Torn records answer nothing.
+        tables.insert(named, vec![0; 60]);
+        assert_eq!(certified_anchor(&tables, 9), None);
+        tables.insert(certified, vec![2]);
+        assert_eq!(certified_anchor(&tables, 9), None);
+    }
 
     fn scratch(name: &str) -> orange_scratch::Scratch {
         orange_scratch::Scratch::new("store", name)
