@@ -584,9 +584,9 @@ fn a_revoked_root_is_not_used_by_a_relayer_that_starts() {
 #[test]
 fn whoever_is_beaten_to_a_message_gives_way() {
     let mut w = World::new(0);
-    let mut a = w.relayer(0, w.config());
-    let mut b = w.relayer(1, w.config());
-    w.work(&mut [&mut a, &mut b], 10);
+    let mut first = w.relayer(0, w.config());
+    let mut second = w.relayer(1, w.config());
+    w.work(&mut [&mut first, &mut second], 10);
     // The messengers' nodes try nothing for a while, so that both relayers
     // have their proofs before either can send.
     let refusing = Rc::new(Cell::new(true));
@@ -606,16 +606,16 @@ fn whoever_is_beaten_to_a_message_gives_way() {
     let m = w.app_send(0, &s);
     for (host, what) in [(1, "delivered"), (0, "confirmed")] {
         refusing.set(true);
-        let (_, lines) = w.work(&mut [&mut a, &mut b], 40);
+        let (_, lines) = w.work(&mut [&mut first, &mut second], 40);
         assert!(!lines.contains(what), "{lines}");
         refusing.set(false);
         w.pass(60);
         // Both send in the same round; the second one's reverts.
-        let accounts = [a.accounts()[host], b.accounts()[host]];
+        let accounts = [first.accounts()[host], second.accounts()[host]];
         let before = accounts.map(|account| w.nonce(host, &account));
-        w.work(&mut [&mut a, &mut b], 1);
+        w.work(&mut [&mut first, &mut second], 1);
         refusing.set(true);
-        let (steps, lines) = w.work(&mut [&mut a, &mut b], 1);
+        let (steps, lines) = w.work(&mut [&mut first, &mut second], 1);
         assert_eq!(lines.matches(what).count(), 2, "{lines}");
         assert_eq!(lines.matches("reverted, not done").count(), 1, "{lines}");
         let paid = accounts.map(|account| w.nonce(host, &account));
@@ -623,7 +623,7 @@ fn whoever_is_beaten_to_a_message_gives_way() {
         // It is no failure, and neither sends it again.
         assert!(steps.iter().all(|s| s.problems.is_empty()), "{steps:?}");
     }
-    let (steps, _) = w.work(&mut [&mut a, &mut b], 2);
+    let (steps, _) = w.work(&mut [&mut first, &mut second], 2);
     assert!(w.status(&m) == 2 && steps.iter().all(|s| s.open == 0));
 }
 
