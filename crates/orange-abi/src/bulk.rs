@@ -7,9 +7,9 @@
 
 use alloc::vec::Vec;
 
-use crate::codec::{Decode, DecodeError, Decoder, Encode, Encoder, Seq};
+use crate::codec::{Decode, DecodeError, Decoder, Encode, Encoder};
 use crate::governance::is_system;
-use crate::types::{Address, Hash};
+use crate::types::Address;
 
 macro_rules! record {
     ($(#[$meta:meta])* $name:ident { $($(#[$fmeta:meta])* $field:ident : $ty:ty),* $(,)? }) => {
@@ -126,16 +126,6 @@ impl LaneUse {
     }
 }
 
-record! {
-    /// The lane transactions one block listed, whose bodies fall due.
-    DueBodies {
-        /// The block's height.
-        height: u64,
-        /// Their hashes, in block order.
-        hashes: Seq<Hash>,
-    }
-}
-
 /// Query method names.
 pub mod query {
     /// `() -> BulkLane`; status 1 without a lane.
@@ -150,23 +140,30 @@ pub mod keys {
     /// with a zero `to` after it removed the lane, since bodies may still
     /// fall due. A chain whose state does not hold it never had a lane.
     pub const LANE: &[u8] = b"bulk/lane";
-    /// `bulk/due/` + height (big-endian u64) →
-    /// `vec<`[`DueBodies`](super::DueBodies)`>`, what the block at that
-    /// height cuts, in [`pieces`](crate::pieces) when it is longer than one
-    /// value.
+    /// `bulk/due/` + height (big-endian u64) → `vec<u64>`, the heights of the
+    /// blocks whose lane transactions' bodies the block at that height cuts,
+    /// in [`pieces`](crate::pieces) when it is longer than one value.
     pub const DUE: &[u8] = b"bulk/due/";
+    /// `bulk/listed/` + height (big-endian u64) → `vec<[32]>`, the hashes of
+    /// the lane transactions the block at that height listed, in block order,
+    /// until their bodies are cut; in pieces too.
+    pub const LISTED: &[u8] = b"bulk/listed/";
 
     /// The key of what the block at `height` cuts.
     #[must_use]
     pub fn due(height: u64) -> Vec<u8> {
         [DUE, &height.to_be_bytes()[..]].concat()
     }
+
+    /// The key of what the block at `height` listed.
+    #[must_use]
+    pub fn listed(height: u64) -> Vec<u8> {
+        [LISTED, &height.to_be_bytes()[..]].concat()
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec;
-
     use super::*;
 
     fn lane() -> BulkLane {
@@ -185,15 +182,11 @@ mod tests {
         let l = lane();
         assert_eq!(BulkLane::from_bytes(&l.to_bytes()).unwrap(), l);
         assert_eq!(l.to_bytes().len(), 20 + 4 + 4 + 8 + 4 + 4);
-        let due = DueBodies {
-            height: 7,
-            hashes: Seq(vec![[1; 32], [2; 32]]),
-        };
-        assert_eq!(DueBodies::from_bytes(&due.to_bytes()).unwrap(), due);
-        assert!(alloc::format!("{l:?}{due:?}").contains("BulkLane"));
+        assert!(alloc::format!("{l:?}").contains("BulkLane"));
         assert_eq!(query::BULK_LANE, "bulk_lane");
         assert_eq!(keys::LANE, b"bulk/lane");
         assert_eq!(keys::due(258), b"bulk/due/\0\0\0\0\0\0\x01\x02");
+        assert_eq!(keys::listed(258), b"bulk/listed/\0\0\0\0\0\0\x01\x02");
     }
 
     #[test]

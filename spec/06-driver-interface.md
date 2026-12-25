@@ -117,16 +117,16 @@ The kernel cannot check what `ahead` claims and does not need to. Only admission
 The *bulk lane* is a hard share of every block for the calls of one function of one contract, such as the upload of a file's chunk (24 §5), and the removal of those transactions' calldata from state some blocks later. A chain has no lane until governance sets one (`setBulkLane`, 13 §9.5); until then every rule here is void and the kernel reads one absent key a block for it.
 
 ```
-struct BulkLane  { to: [20], selector: [4], max_bytes: u32, max_gas: u64, max_txs: u32, body_blocks: u32 }
-struct DueBodies { height: u64, hashes: vec<[32]> }
+struct BulkLane { to: [20], selector: [4], max_bytes: u32, max_gas: u64, max_txs: u32, body_blocks: u32 }
 ```
 
 | Key | Value |
 |---|---|
 | `bulk/lane` | `BulkLane`; absent on a chain that never had a lane, and with every field zero once the lane was removed |
-| `bulk/due/` ‖ height (big-endian u64) | `vec<DueBodies>`, the blocks whose lane transactions' bodies are cut at that height, each with the hashes it listed; past one storage value it is kept in pieces (15 §7.1) |
+| `bulk/due/` ‖ height (big-endian u64) | `vec<u64>`, the heights of the blocks whose lane transactions' bodies are cut at that height |
+| `bulk/listed/` ‖ height (big-endian u64) | `vec<[32]>`, the hashes of the lane transactions the block at that height listed, in block order, until their bodies are cut |
 
-Both are committed keys (10 §2), so a snapshot (22 §7) carries the cuts still to make, and a kernel upgrade leaves them to the next kernel.
+All are committed keys (10 §2), the last two in pieces when longer than one storage value (15 §7.1), so a snapshot (22 §7) carries the cuts still to make, and a kernel upgrade leaves them to the next kernel.
 
 **Lane transactions.** A transaction of any type is a *lane transaction* when its `to` is the lane's `to` and its calldata starts with the lane's `selector`. What a contract calls while a transaction runs is never one: a contract that must not be reached around the lane checks that its caller is the transaction's sender and has no code, as `FileStorage` does (24 §5).
 
@@ -136,12 +136,12 @@ Voters do not check the lane, as they check no other rule that needs the state: 
 
 **The cut.** At the end of the block at height `h`, after everything else the block does and before the state commitment:
 
-1. the lane transactions the block recorded, run or not, are added as one `DueBodies` of height `h` to the list at `h + body_blocks`, by the lane in force during the block;
-2. the first `CUT_BLOCKS` = 2 entries of the list at `h` are cut and the list is deleted; entries past those two go, in order, in front of the list at `h + 1`.
+1. the lane transactions the block recorded, run or not, are stored under `bulk/listed/` ‖ `h`, and `h` is added to the list at `h + body_blocks`, by the lane in force during the block;
+2. the first `CUT_BLOCKS` = 2 entries of the list at `h` are cut, with the record of what each block listed deleted, and the list is deleted; entries past those two go, in order, in front of the list at `h + 1`.
 
-Two blocks' bodies fall due together only when governance lowered `body_blocks`, and the bound keeps the work of a block to what two blocks could list, whatever it did. To cut an entry is to replace, for each hash whose receipt has the entry's height, the raw transaction in state by its stub. A receipt of another height means a later block recorded the transaction again: its body falls due with that block. The cut deletes every piece of the body before it writes the stub, which goes in pieces itself where a long access list makes it longer than one value.
+Two blocks' bodies fall due together only when governance lowered `body_blocks`, and the bound keeps the cuts of a block to what two blocks could list, whatever it did. Any number of blocks can come to wait for one height if it lowers the wait again and again; each costs those that add to the list or move its rest on 8 bytes, since its hashes stay in their own record. To cut an entry is to replace, for each hash whose receipt has the entry's height, the raw transaction in state by its stub. A receipt of another height means a later block recorded the transaction again: its body falls due with that block, or stays if it was no lane transaction there. The cut deletes every piece of the body before it writes the stub, which goes in pieces itself where a long access list makes it longer than one value.
 
-The cut of two blocks that each list 17 000 small lane transactions, more bytes than a proposal may have (08 §5), took 960 574 479 VM gas, under 3% of the block's kernel gas (19 §5.1) and less than half of what listing one of them took; of two blocks full of long access lists 179 873 719, and of two full of calldata at most 14 057 641 (measured on 2026-12-25 on the native backend).
+The cut of two blocks that each list 44 598 lane transactions about as short as a cut still shortens, all that a proposal holds of them (08 §5), took 2 303 480 985 VM gas, 7% of the block's kernel gas (19 §5.1) and less than listing one of them took (3 339 551 523); of two that each list 51 125 with no calldata to cut, 2 100 462 232; of two full of access lists of one key an address, 702 545 995, and of two full of authorizations, 489 468 579 (measured on 2026-12-25 on the native backend).
 
 ```
 stub = 0x7F ‖ input_len (little-endian u32) ‖ the raw transaction with its calldata cut to the first 4 bytes

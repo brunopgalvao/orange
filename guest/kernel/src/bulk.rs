@@ -5,7 +5,7 @@
 
 use alloc::vec::Vec;
 
-use orange_abi::bulk::{BulkLane, CUT_BLOCKS, DueBodies, LaneUse, keys};
+use orange_abi::bulk::{BulkLane, CUT_BLOCKS, LaneUse, keys};
 use orange_abi::codec::Seq;
 use orange_abi::types::Hash;
 use orange_abi::{Decode, Encode};
@@ -103,19 +103,19 @@ impl Share {
             return;
         };
         if !self.listed.is_empty() {
+            state::set_long(&keys::listed(height), &Seq(self.listed).to_bytes());
             let mut due = due_at(height.saturating_add(u64::from(lane.body_blocks)));
-            due.1.push(DueBodies {
-                height,
-                hashes: Seq(self.listed),
-            });
+            due.1.push(height);
             due.store();
         }
         cut_due(height);
     }
 }
 
-/// The bodies due at a height, by the blocks that listed them.
-struct Due(u64, Vec<DueBodies>);
+/// The heights of the blocks whose bodies are due at a height. What those
+/// blocks listed is in a record of each: a list that grows, or waits for
+/// the next block, costs eight bytes a block and not all its hashes.
+struct Due(u64, Vec<u64>);
 
 impl Due {
     fn store(self) {
@@ -123,30 +123,36 @@ impl Due {
     }
 }
 
-fn due_at(height: u64) -> Due {
-    let list = state::get_long(&keys::due(height)).map_or_else(Vec::new, |b| {
+/// The list [`Due::store`] or [`Share::end_block`] left under `key`, if any.
+fn list<T: Decode>(key: &[u8]) -> Vec<T> {
+    state::get_long(key).map_or_else(Vec::new, |b| {
         Seq::from_bytes(&b)
             .unwrap_or_else(|_| orange_guest::trap())
             .0
-    });
-    Due(height, list)
+    })
+}
+
+fn due_at(height: u64) -> Due {
+    Due(height, list(&keys::due(height)))
 }
 
 /// Cuts the bodies due at `height`: of [`CUT_BLOCKS`] blocks at most, and
 /// what is past that goes ahead of what is due at the next height, so that
 /// the work of one block has a bound whatever governance did.
 fn cut_due(height: u64) {
-    let Due(_, mut list) = due_at(height);
-    if list.is_empty() {
+    let Due(_, mut blocks) = due_at(height);
+    if blocks.is_empty() {
         return;
     }
     state::delete_long(&keys::due(height));
-    let mut late = list.split_off(list.len().min(CUT_BLOCKS));
-    for block in list {
-        for hash in block.hashes.0 {
+    let mut late = blocks.split_off(blocks.len().min(CUT_BLOCKS));
+    for block in blocks {
+        let hashes: Vec<Hash> = list(&keys::listed(block));
+        state::delete_long(&keys::listed(block));
+        for hash in hashes {
             // Listed again since, by a block that could run it: its body
             // falls due with that block, if at all.
-            if state::receipt_height(&hash) == Some(block.height) {
+            if state::receipt_height(&hash) == Some(block) {
                 cut(&hash);
             }
         }

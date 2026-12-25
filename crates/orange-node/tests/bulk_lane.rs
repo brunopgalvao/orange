@@ -7,7 +7,7 @@ mod support;
 
 use std::path::Path;
 
-use orange_abi::bulk::{self, BulkLane, DueBodies, MIN_BODY_BLOCKS, MIN_LANE_BYTES};
+use orange_abi::bulk::{self, BulkLane, MIN_BODY_BLOCKS, MIN_LANE_BYTES};
 use orange_abi::chain::{Allocation, BlockHeader, GenesisParams, Receipt, keys};
 use orange_abi::codec::Seq;
 use orange_abi::governance::{
@@ -271,18 +271,40 @@ impl Chain {
         entries.iter().map(|(_, value)| value.len()).collect()
     }
 
-    /// The heights at which bodies fall due, with those of which blocks.
+    /// The heights at which bodies fall due, with those of which blocks and
+    /// how many each listed.
     fn due(&self) -> Vec<(u64, Vec<(u64, usize)>)> {
         let entries = self.node.state_scan(bulk::keys::DUE);
-        entries
-            .iter()
-            .map(|(key, value)| {
-                let at = key[bulk::keys::DUE.len()..].try_into().unwrap();
-                let list = Seq::<DueBodies>::from_bytes(value).unwrap().0;
-                let blocks = list.iter().map(|d| (d.height, d.hashes.0.len()));
-                (u64::from_be_bytes(at), blocks.collect())
-            })
-            .collect()
+        let due = entries.iter().map(|(key, value)| {
+            let at = key[bulk::keys::DUE.len()..].try_into().unwrap();
+            let blocks = Seq::<u64>::from_bytes(value).unwrap().0;
+            let listed = blocks.iter().map(|h| (*h, self.listed(*h)));
+            (u64::from_be_bytes(at), listed.collect())
+        });
+        due.collect()
+    }
+
+    /// How many transactions wait to be cut that the block at `height` listed.
+    fn listed(&self, height: u64) -> usize {
+        let record = self.node.state_get(&bulk::keys::listed(height)).unwrap();
+        Seq::<[u8; 32]>::from_bytes(&record).unwrap().0.len()
+    }
+
+    /// The kernel gas of the next block, of `txs`.
+    fn gas_of(&mut self, txs: &[Vec<u8>]) -> u64 {
+        let raws: Vec<&[u8]> = txs.iter().map(Vec::as_slice).collect();
+        let before = self.execute_gas();
+        self.block(&raws);
+        self.execute_gas() - before
+    }
+
+    /// The kernel gas of every block so far.
+    fn execute_gas(&mut self) -> u64 {
+        let metrics = self.node.metrics_text();
+        let line = metrics.lines().find(|l| {
+            l.starts_with("orange_kernel_gas_used_total") && l.contains("kernel_stf_execute_block")
+        });
+        line.map_or(0, |l| l.rsplit(' ').next().unwrap().parse().unwrap())
     }
 }
 
@@ -754,7 +776,81 @@ fn a_shorter_wait_makes_blocks_fall_due_together() {
     assert_eq!(whole(&mut c), [false, false, false, false, false, true]);
     c.run_to(1_036);
     assert_eq!(whole(&mut c), [false, false, false, false, false, true]);
-    assert!(c.due().is_empty());
+    // Nothing of the cuts is left but the record of the lane removed.
+    assert_eq!(c.node.state_scan(b"bulk/").len(), 1);
+}
+
+/// A lane transaction nobody signed, so that it cannot run, as short as a
+/// leader who wants a block full of them can make it.
+fn junk(nonce: u64) -> Vec<u8> {
+    let mut fields = Vec::new();
+    for n in [nonce, 0, 0] {
+        encode_uint(u128::from(n), &mut fields);
+    }
+    encode_bytes(&STORE, &mut fields);
+    encode_uint(0, &mut fields);
+    encode_bytes(&[&SELECTOR[..], &[1; 6]].concat(), &mut fields);
+    // The signature `r = s = 1`, which some address made.
+    for n in [27, 1, 1] {
+        encode_uint(n, &mut fields);
+    }
+    let mut out = Vec::new();
+    encode_list(&fields, &mut out);
+    out
+}
+
+/// A wait lowered again and again can have any number of blocks fall due
+/// together, each with as many transactions as a proposal holds. Before,
+/// their hashes were all in one record, which every block that added to it
+/// or moved its rest on read and wrote whole: with those of 200 full blocks
+/// the kernel ran out of memory and the chain halted.
+#[test]
+fn blocks_that_fall_due_together_cost_the_next_one_nothing() {
+    let genesis = genesis(4_096, GovernanceParams::default(), 0);
+    let mut c = Chain::open(&genesis, config());
+    c.node.set_backend(orange_host::Backend::Native);
+    let mut listed = Vec::new();
+    for wait in [1_040, 1_038, 1_036, 1_035] {
+        c.set(&BulkLane {
+            body_blocks: wait,
+            ..lane()
+        });
+        if wait == 1_035 {
+            break;
+        }
+        let from = 1_000 * u64::from(wait);
+        let txs: Vec<Vec<u8>> = (from..from + 1_000).map(junk).collect();
+        assert!(ran(&mut c, &txs).iter().all(|ran| !ran));
+        listed.push(txs);
+    }
+    // Block 8 is alone at the height its body falls due at, and block 10
+    // comes after three with 1 000 transactions each.
+    let alone = c.gas_of(&[junk(1 << 20)]);
+    c.set(&BulkLane {
+        body_blocks: 1_032,
+        ..lane()
+    });
+    let fourth = c.gas_of(&[junk((1 << 20) + 1)]);
+    assert!(fourth < alone + 20_000, "{fourth} after {alone}");
+    let together = vec![(2, 1_000), (4, 1_000), (6, 1_000), (10, 1)];
+    assert_eq!(c.due(), [(1_042, together), (1_043, vec![(8, 1)])]);
+    listed.extend([vec![junk((1 << 20) + 1)], vec![junk(1 << 20)]]);
+    c.run_to(1_041);
+    // Two blocks' at a time, whichever they are.
+    for (height, cuts) in [(1_042, 2), (1_043, 4), (1_044, 5)] {
+        c.run_to(height);
+        for (i, txs) in listed.iter().enumerate() {
+            for raw in [&txs[0], &txs[txs.len() - 1]] {
+                let expected = if i < cuts {
+                    cut(raw)
+                } else {
+                    Some(raw.clone())
+                };
+                assert_eq!(c.body(raw), expected, "{height} {i}");
+            }
+        }
+    }
+    assert_eq!(c.node.state_scan(b"bulk/").len(), 1);
 }
 
 #[test]
