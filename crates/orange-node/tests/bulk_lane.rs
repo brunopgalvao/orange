@@ -101,7 +101,7 @@ fn upload(slot: u64, len: usize) -> Vec<u8> {
     let mut data = SELECTOR.to_vec();
     data.extend([0; 24]);
     data.extend(slot.to_be_bytes());
-    data.extend((0..len).map(|i| (i % 251) as u8 + 1));
+    data.extend((0..len).map(|i| u8::try_from(i % 251 + 1).unwrap()));
     data
 }
 
@@ -476,8 +476,7 @@ fn governance_sets_and_removes_the_lane() {
     }
     // Sent directly, not as an action, by the key itself, it is no call.
     let direct = Call::SetBulkLane { lane: lane() }.encode();
-    let nonce = c.gov_nonce;
-    let direct = governance().tx(nonce, GOVERNANCE_ADDRESS, 0, 200_000, &direct);
+    let direct = governance().tx(c.gov_nonce, GOVERNANCE_ADDRESS, 0, 200_000, &direct);
     assert_eq!(ran(&mut c, &[direct]), [false]);
     // In force from the block after the one that sets it.
     let one = BulkLane {
@@ -802,6 +801,66 @@ fn a_kernel_upgrade_leaves_pending_cuts_to_the_next_kernel() {
         reach(&mut c, listed + 1_024);
         assert_eq!(c.body(&raw), cut(&raw));
         assert_eq!(c.pieces(&raw).len(), 1);
+    }
+}
+
+/// A node that joins from a snapshot taken between an upload and its cut has
+/// the whole body, and makes the same cut in the same block.
+#[test]
+fn a_node_that_joins_before_a_cut_makes_it_too() {
+    let genesis = genesis(64, GovernanceParams::default(), 8);
+    let validators = validator_keys(1);
+    let dirs = ["source", "target"].map(|name| Scratch::new("node-bulk-join", name));
+    let stores = [StoreConfig::Disk(dirs[0].to_path_buf())];
+    let template = NodeConfig {
+        now_ms: 1_000,
+        ..NodeConfig::default()
+    };
+    let mut sim = Sim::with_stores(v1(), &genesis, &validators, 1, &template, 20, &stores).unwrap();
+    sim.nodes[0].set_backend(orange_host::Backend::Native);
+    sim.crash(1);
+    let set = Call::Submit {
+        target: GOVERNANCE_ADDRESS,
+        data: Call::SetBulkLane { lane: lane() }.encode(),
+    };
+    let set = governance().tx(0, GOVERNANCE_ADDRESS, 0, 200_000, &set.encode());
+    let raw = wallet(0).tx(0, STORE, 0, 2_750_000, &upload(1, 66_000));
+    for raw in [&set, &raw] {
+        let hash = sim.submit(0, raw).unwrap();
+        let done = sim.run_until(20 * SLOT_MS, |s| {
+            s.nodes[0].receipt(&hash).unwrap().is_some()
+        });
+        assert!(done.unwrap());
+    }
+    let hash = hash_of(&raw);
+    let listed = sim.nodes[0].receipt(&hash).unwrap().unwrap().height;
+    let reach = |sim: &mut Sim, height: u64| {
+        let done = sim.run_until(3_000 * SLOT_MS, |s| {
+            s.finalized_heights().unwrap().iter().all(|h| *h >= height)
+        });
+        assert!(done.unwrap(), "{:?}", sim.finalized_heights().unwrap());
+    };
+    let done = sim.run_until(60 * SLOT_MS, |s| {
+        s.nodes[0].finalized_height().unwrap() >= 20
+    });
+    assert!(done.unwrap());
+    let file = dirs[0].join("join.snap");
+    let snapshot = sim.nodes[0].export_snapshot(None, &file).unwrap();
+    assert!(snapshot.header.height > listed);
+    sim.revive_from_snapshot(1, v1(), &genesis, &snapshot, dirs[1].to_path_buf())
+        .unwrap();
+    assert_eq!(sim.nodes[1].transaction(&hash).unwrap(), Some(raw.clone()));
+    reach(&mut sim, 40);
+    for node in &mut sim.nodes {
+        assert_eq!(node.transaction(&hash).unwrap(), Some(raw.clone()));
+        node.set_backend(orange_host::Backend::Native);
+    }
+    // Every header names the state root its node computed.
+    reach(&mut sim, listed + 1_026);
+    let header = sim.nodes[0].block_by_number(listed + 1_025).unwrap();
+    for node in &mut sim.nodes {
+        assert_eq!(node.transaction(&hash).unwrap(), cut(&raw));
+        assert_eq!(node.block_by_number(listed + 1_025).unwrap(), header);
     }
 }
 

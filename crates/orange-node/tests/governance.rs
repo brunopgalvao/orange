@@ -1842,6 +1842,14 @@ fn selectors_and_topics_are_the_solidity_ones() {
     );
     assert_eq!(sel("reject(uint64)"), selector::REJECT);
     assert_eq!(
+        sel("setBulkLane(address,bytes4,uint32,uint64,uint32,uint32)"),
+        selector::SET_BULK_LANE
+    );
+    assert_eq!(
+        keccak256(b"BulkLaneSet(address,bytes4,uint32,uint64,uint32,uint32)"),
+        event::BULK_LANE_SET
+    );
+    assert_eq!(
         keccak256(b"CallExecuted(uint64,address,bool,uint64,bytes)"),
         event::CALL_EXECUTED
     );
