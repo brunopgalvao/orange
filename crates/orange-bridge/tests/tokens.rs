@@ -93,9 +93,9 @@ const DEPOSIT_ETH_GAS: u64 = 123_972;
 /// Of the first `deposit` of an ERC-20 there.
 const DEPOSIT_TOKEN_GAS: u64 = 181_961;
 /// Of the delivery on the orange chain whose mint creates wrapped ETH (the inbox's proofs included).
-const FIRST_MINT_GAS: u64 = 833_857;
+const FIRST_MINT_GAS: u64 = 833_869;
 /// Of a delivery on the orange chain whose wrapped token exists.
-const MINT_GAS: u64 = 110_779;
+const MINT_GAS: u64 = 110_791;
 /// Of a withdrawal on the orange chain: the burn and the send through the outbox.
 const BURN_GAS: u64 = 120_011;
 /// Of a deposit of the orange chain's currency on the orange chain.

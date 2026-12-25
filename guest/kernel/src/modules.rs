@@ -103,10 +103,15 @@ pub fn apply(ns: Option<&Hash>, writes: &[Write]) {
     }
 }
 
-/// The addresses of installed modules, ascending.
+/// The addresses of installed modules, ascending. Nothing bounds their number
+/// and none is ever removed, so the list is kept in pieces.
 fn installed() -> Vec<Address> {
-    state::get::<Seq<Address>>(keys::MODULES)
-        .map(|s| s.0)
+    state::get_long(keys::MODULES)
+        .map(|b| {
+            Seq::from_bytes(&b)
+                .unwrap_or_else(|_| orange_guest::trap())
+                .0
+        })
         .unwrap_or_default()
 }
 
@@ -171,7 +176,7 @@ fn install(
     if let Err(at) = list.binary_search(address) {
         list.insert(at, *address);
     }
-    state::set(keys::MODULES, &Seq(list));
+    state::set_long(keys::MODULES, &Seq(list).to_bytes());
     true
 }
 

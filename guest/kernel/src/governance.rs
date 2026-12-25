@@ -210,9 +210,15 @@ fn vote_of(id: u64, validator: &Hash) -> Option<bool> {
     state::get(&gov::keys::vote(id, validator))
 }
 
+/// The validators that voted on proposal `id`. A long vote spans many sets,
+/// so nothing bounds their number, and the list is kept in pieces.
 fn voters(id: u64) -> Vec<Hash> {
-    state::get::<Seq<Hash>>(&gov::keys::voters(id))
-        .map(|s| s.0)
+    state::get_long(&gov::keys::voters(id))
+        .map(|b| {
+            Seq::from_bytes(&b)
+                .unwrap_or_else(|_| orange_guest::trap())
+                .0
+        })
         .unwrap_or_default()
 }
 
@@ -404,7 +410,7 @@ fn prune(p: &Proposal, refund: bool) {
     for validator in voters(p.id) {
         state::delete(&gov::keys::vote(p.id, &validator));
     }
-    state::delete(&gov::keys::voters(p.id));
+    state::delete_long(&gov::keys::voters(p.id));
     // Sums are kept only behind registered validators: a delegation needs
     // one, and a record with delegations behind it, or jailed, stays.
     for validator in crate::staking::ids() {
@@ -1157,7 +1163,7 @@ fn apply_call(call: Call, s: &Signed, block: BlockFields, called: &mut u64) -> O
                     if vote_of(id, &validator).is_none() {
                         let mut list = voters(id);
                         list.push(validator);
-                        state::set(&gov::keys::voters(id), &Seq(list));
+                        state::set_long(&gov::keys::voters(id), &Seq(list).to_bytes());
                     }
                     state::set(&gov::keys::vote(id, &validator), &support);
                     members()

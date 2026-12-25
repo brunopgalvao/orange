@@ -119,9 +119,17 @@ fn failed(code: u128) -> Vec<u8> {
 /// A module whose `main` returns an empty success and that imports
 /// `storage_commit`, which only the `Privileged` set may.
 fn privileged_import() -> Vec<u8> {
+    answering(Some("storage_commit"))
+}
+
+/// A module whose `main` returns an empty success and that imports `other`
+/// besides what it needs.
+fn answering(other: Option<&str>) -> Vec<u8> {
     let mut b = ModuleBuilder::new().rodata(&[0, 0, 0]);
     b.import("output_write");
-    b.import("storage_commit");
+    if let Some(name) = other {
+        b.import(name);
+    }
     let base = i64::from(b.layout.ro_base);
     b.block(&[
         Instruction::Li {
@@ -740,6 +748,41 @@ fn failing_hooks_change_nothing_and_blocks_go_on() {
         counts(&mut node),
         (on + u128::from(height - off), u128::from(height))
     );
+}
+
+/// The list of installed modules has no bound, so past 3 276 addresses it is
+/// kept in pieces (spec 15 §7.1). Before, the host refused the longer list and
+/// the kernel did not notice: a module installed after that had no hooks.
+#[test]
+fn more_modules_than_one_value_lists_are_all_listed() {
+    let module = answering(None);
+    let hash = keccak256(&module);
+    let addresses: Vec<[u8; 20]> = (0..3_300u32)
+        .map(|i| {
+            let mut address = [0x47; 20];
+            address[16..].copy_from_slice(&i.to_be_bytes());
+            address
+        })
+        .collect();
+    let genesis = genesis_of(
+        1,
+        addresses
+            .iter()
+            .map(|a| code_account(*a, &module))
+            .collect(),
+        addresses
+            .iter()
+            .map(|a| install(*a, hash, 0, b""))
+            .collect(),
+    );
+    let mut node = Node::open(v1(), &genesis, NodeConfig::default()).unwrap();
+    let list = orange_abi::pieces::read(modules::keys::MODULES, |k| node.state_get(k)).unwrap();
+    assert!(list.len() > modules::MAX_VALUE_LEN);
+    assert_eq!(Seq::from_bytes(&list), Ok(Seq(addresses.clone())));
+    let newest = node
+        .query(modules::query::MODULE, &addresses[3_299])
+        .unwrap();
+    assert_eq!(newest.status, 0);
 }
 
 /// The VM gas the module uses for `call`, run directly on a host executor

@@ -364,7 +364,7 @@ fn debit(address: &Address, amount: u128) {
 /// Genesis: every genesis validator is registered with its weight in gwei
 /// as stake, the staking address holds that stake, epoch 0's set is the
 /// genesis set and epoch 0's DKG run is scheduled. Traps on parameters that
-/// cannot work: four DKG phases longer than an epoch, too many validators,
+/// cannot work: four DKG phases longer than an epoch,
 /// an encryption key that is not a point or a second one for the same id, or, with threshold keys, a key age
 /// of zero or an unbonding period that does not outlast the key age and the
 /// handoff latency (spec 15 §6.7).
@@ -384,9 +384,6 @@ pub fn init(genesis: &Genesis) {
     }
     let set =
         ValidatorSet::from_bytes(&genesis.validators).unwrap_or_else(|_| orange_guest::trap());
-    if set.validators.0.len() > MAX_REGISTERED {
-        orange_guest::trap();
-    }
     if state::repeats(p.keys.0.iter().map(|k| k.id).collect())
         || p.keys.0.iter().any(|k| !valid_key(&k.dkg_key))
     {

@@ -78,7 +78,7 @@ Addresses whose first 18 bytes are zero (`0x0000…0000` to `0x0000…FFFF`) are
 
 - `capabilities` has a bit outside §3;
 - `address` is in the system range;
-- the account at `address` does not have code hash `code_hash`, or the code is empty or longer than 65 536 bytes (one storage value; a longer allocation never reaches state);
+- the account at `address` does not have code hash `code_hash`, or the code is empty or longer than 65 536 bytes (one storage value; `kernel_init` traps on longer code in any allocation, a module's or not, 15 §7.1);
 - the install fails (§4, step 2); a sandboxed install of a module that imports a privileged function fails here.
 
 A second entry for an address already installed fails the code-hash check: the account holds the designator by then.
