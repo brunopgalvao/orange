@@ -41,6 +41,8 @@ struct Chain {
     /// Whether there is room, and the status of every receipt.
     full: bool,
     reverts: bool,
+    /// Whether what the pool seemed to forget has run after all.
+    late: bool,
     /// What becomes of the next transactions; [`Fate::Runs`] when empty.
     fates: Vec<Fate>,
     /// The time of the last block; the hold ends at 99.
@@ -126,7 +128,7 @@ impl Chain {
             "eth_getTransactionCount" => json!(format!("{:#x}", self.nonce)),
             "eth_call" => self.call(&hex(&params[0]["data"])),
             "eth_getBlockByNumber" => json!({"timestamp": format!("{:#x}", self.time)}),
-            "eth_getTransactionReceipt" if params[0] == "0x02" => Value::Null,
+            "eth_getTransactionReceipt" if params[0] == "0x02" && !self.late => Value::Null,
             "eth_sendRawTransaction" => return self.take(&hex(&params[0])),
             _ => json!({"status": if self.reverts { "0x0" } else { "0x1" }}),
         })
@@ -232,6 +234,33 @@ fn what_an_earlier_run_left_does_not_hold_the_next_up() {
     let chain = chain.lock().unwrap();
     assert_eq!((chain.state, chain.received), (2, 0b111));
     assert_eq!(chain.prices[..3], [100, 111, 123]);
+}
+
+/// Run again at a node that is behind the one before: the file's
+/// confirmation, or a request, turns out to have run.
+#[test]
+fn a_nonce_that_is_used_is_a_reason_to_look_again() {
+    let (content, mut chain) = three();
+    let low = "nonce too low: address 0x01, tx: 0 state: 1";
+    chain.fates = vec![
+        Fate::Refused(low),
+        // Sent, and by the next attempt it has run.
+        Fate::Lost,
+        Fate::Refused(low),
+    ];
+    let (rpc, chain) = serve(chain);
+    let running = Arc::clone(&chain);
+    std::thread::spawn(move || {
+        while running.lock().unwrap().prices.len() < 3 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut chain = running.lock().unwrap();
+        (chain.state, chain.nonce) = (1, chain.nonce + 1);
+        chain.late = true;
+    });
+    put(&rpc, &content, 60).unwrap();
+    let chain = chain.lock().unwrap();
+    assert_eq!((chain.state, chain.received), (2, 0b111));
 }
 
 #[test]

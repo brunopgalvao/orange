@@ -230,7 +230,9 @@ impl Upload<'_> {
     }
 
     /// Sends one call and waits until it ran, offering more while it does
-    /// not.
+    /// not. It returns too when the account's nonce turns out to be used, by
+    /// what an earlier run sent through a node that was ahead of this one:
+    /// the caller looks at the file again.
     fn send(&self, chain: u64, what: &str, value: u128, calldata: &[u8]) -> Result<(), String> {
         self.settle()?;
         let nonce = self.nonce("latest")?;
@@ -242,6 +244,10 @@ impl Upload<'_> {
             match self.submit(&raw) {
                 Ok(hash) => hashes.push(hash),
                 Err(e) if e.contains(UNDERPRICED) => {}
+                Err(e) if e.contains("nonce too low") && hashes.is_empty() => {
+                    return self.pause(what);
+                }
+                Err(e) if e.contains("nonce too low") => {}
                 Err(e) => return Err(format!("{what}: {e}")),
             }
             let sent = Instant::now();
@@ -302,56 +308,59 @@ impl Upload<'_> {
         let (storage, owner) = (self.storage(), address(self.key));
         let chain = quantity(&call(self.rpc, "eth_chainId", &json!([]))?)?;
         self.settle()?;
-        let mut status = storage.status(&owner, &id)?;
         let mut sent = 0;
-        if status.state == 0 {
-            let ask = [
-                account(&owner),
-                number(length.into()),
-                root,
-                number(self.periods.into()),
-            ];
-            let quote = storage.view(&owner, &encode(QUOTE, &ask), 7)?;
-            if word(&quote, 6) == 0 {
-                return Err(format!(
-                    "file storage has no room for {length} bytes: its capacity is used"
-                ));
+        let ends_at = loop {
+            let status = storage.status(&owner, &id)?;
+            let block = call(self.rpc, "eth_getBlockByNumber", &json!(["latest", false]))?;
+            let now = quantity(&block["timestamp"])?;
+            match status.state {
+                0 => self.request(chain, &id, &root)?,
+                1 if status.ends_at > now.into() => {
+                    sent += self.chunks(chain, &id, &leaves)?;
+                    let confirm = encode(CONFIRM, &[account(&owner), id]);
+                    self.send(chain, "the confirmation", 0, &confirm)?;
+                }
+                2 => break status.ends_at,
+                _ => {
+                    return Err(format!(
+                        "the time of {} is over: renew or remove it (spec 24 §5.5), then put it again",
+                        data(&id)
+                    ));
+                }
             }
-            // The nonce makes it an id of its own: a file whose hold ended
-            // can be requested again.
-            let nonce = number(self.nonce("latest")?.into());
-            let request = [
-                keccak256(&[&b"orange file put"[..], &id, &nonce].concat()),
-                number(length.into()),
-                root,
-                number(self.periods.into()),
-                number(self.auto_renew.into()),
-            ];
-            let cost = word(&quote, 1) + word(&quote, 2);
-            self.send(chain, "the request", cost, &encode(REQUEST, &request))?;
-            status = storage.status(&owner, &id)?;
-        }
-        let block = call(self.rpc, "eth_getBlockByNumber", &json!(["latest", false]))?;
-        let now = quantity(&block["timestamp"])?;
-        if status.state == 1 && status.ends_at > now.into() {
-            sent = self.chunks(chain, &id, &leaves)?;
-            let confirm = encode(CONFIRM, &[account(&owner), id]);
-            self.send(chain, "the confirmation", 0, &confirm)?;
-            status = storage.status(&owner, &id)?;
-        }
-        if status.state != 2 {
-            return Err(format!(
-                "the time of {} is over: renew or remove it (spec 24 §5.5), then put it again",
-                data(&id)
-            ));
-        }
+        };
         Ok(format!(
-            "id       {}\nroot     {}\nlength   {length} bytes in {} chunks, {sent} of them sent now\nstored   until unix time {}",
+            "id       {}\nroot     {}\nlength   {length} bytes in {} chunks, {sent} of them sent now\nstored   until unix time {ends_at}",
             data(&id),
             data(&root),
             leaves.len(),
-            status.ends_at
         ))
+    }
+
+    /// Asks for the file to be stored, and pays.
+    fn request(&self, chain: u64, id: &Hash, root: &Hash) -> Result<(), String> {
+        let (storage, owner) = (self.storage(), address(self.key));
+        let length = self.content.len() as u128;
+        let periods = number(self.periods.into());
+        let ask = [account(&owner), number(length), *root, periods];
+        let quote = storage.view(&owner, &encode(QUOTE, &ask), 7)?;
+        if word(&quote, 6) == 0 {
+            return Err(format!(
+                "file storage has no room for {length} bytes: its capacity is used"
+            ));
+        }
+        // The nonce makes it an id of its own: a file whose hold ended can be
+        // requested again.
+        let nonce = number(self.nonce("latest")?.into());
+        let request = [
+            keccak256(&[&b"orange file put"[..], id, &nonce].concat()),
+            number(length),
+            *root,
+            periods,
+            number(self.auto_renew.into()),
+        ];
+        let cost = word(&quote, 1) + word(&quote, 2);
+        self.send(chain, "the request", cost, &encode(REQUEST, &request))
     }
 
     /// Sends the chunks the chain does not hold until it holds them all; how

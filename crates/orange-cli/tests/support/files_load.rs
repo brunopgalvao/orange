@@ -131,9 +131,15 @@ impl Uploads {
 
     /// Confirms every file, whose chunks must all be there.
     pub fn confirm(&self, net: &Net) {
+        let mut hashes = Vec::new();
         for (n, blob) in self.blobs.iter().enumerate() {
             let owner = &self.owners[n % self.owners.len()];
-            net.storage_call(owner, 0, &confirm_call(address(owner), blob.id));
+            let call = confirm_call(address(owner), blob.id);
+            let raw = net.sign(owner, Some(net.storage), 0, 500_000, 3, &call);
+            hashes.push(net.submit(0, &raw).unwrap());
+        }
+        for hash in hashes {
+            assert_eq!(net.receipt(0, &hash)["status"], "0x1", "a confirmation");
         }
     }
 }

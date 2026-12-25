@@ -596,7 +596,7 @@ mod tests {
         let dir = scratch("steps");
         let mut store = DriverStore::open(&dir).unwrap();
         let mut live = Tables::new();
-        let mut set = |store: &mut DriverStore, live: &mut Tables, k: u8, v: u8| {
+        let set = |store: &mut DriverStore, live: &mut Tables, k: u8, v: u8| {
             let value = vec![v; COMPACTION_STEP / 4];
             store.pending.push((vec![k], value.clone()));
             live.insert(vec![k], value);

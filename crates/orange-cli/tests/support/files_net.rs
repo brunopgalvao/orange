@@ -27,7 +27,7 @@ use orange_rpc::methods::{data, parse_hex};
 use orange_upgrade::{Action, CHUNK_SIZE};
 use serde_json::{Value, json};
 
-const FIXTURES: &str = concat!(
+pub const FIXTURES: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../orange-node/tests/fixtures/"
 );
@@ -567,7 +567,10 @@ impl Net {
             "--rpc",
             self.rpc(i),
         ];
-        orange(&[&args[..], more].concat())
+        let out = orange(&[&args[..], more].concat());
+        // It counted nonces of its own.
+        self.recount();
+        out
     }
 
     /// The files `orange file put` reads: the content and the key.

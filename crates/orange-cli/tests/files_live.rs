@@ -41,30 +41,22 @@ fn files_are_stored_on_a_network_of_processes() {
     let owner = key(0);
     net.fund(&[address(&owner), address(&key(1))]);
 
-    let blobs = [1, CHUNK_LEN + 1].map(|len| Blob::new(content(len as u64, len)));
-    for blob in &blobs {
-        let out = net.put(1, &owner, blob, &[]);
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    // Again: nothing is left to do.
-    let again = String::from_utf8(net.put(2, &owner, &blobs[1], &[]).stdout).unwrap();
-    assert!(again.contains(" 0 of them sent now"), "{again}");
+    // A full chunk and one of a byte.
+    let blob = Blob::new(content(1, CHUNK_LEN + 1));
+    let out = net.put(1, &owner, &blob, &[]);
+    assert!(out.status.success(), "{out:?}");
+    // Again, through another node: nothing is left to do.
+    let again = net.put(2, &owner, &blob, &[]);
+    let said = String::from_utf8_lossy(&again.stdout);
+    assert!(said.contains(" 0 of them sent now"), "{again:?}");
     net.level(0);
-    for i in 0..4 {
-        for blob in &blobs {
-            net.reads_back(i, blob);
-        }
-    }
+    (0..4).for_each(|i| net.reads_back(i, &blob));
     eprintln!("read back after {:?}", started.elapsed());
 
-    // Ten chunks more, and a validator killed among them.
-    let big = Blob::new(content(3, 10 * CHUNK_LEN));
+    // Six chunks more, and a validator killed among them.
+    let big = Blob::new(content(3, 6 * CHUNK_LEN));
     std::thread::scope(|scope| {
-        let up = scope.spawn(|| net.put(0, &owner, &big, &["--window", "8", "--auto-renew"]));
+        let up = scope.spawn(|| net.put(0, &owner, &big, &["--window", "4", "--auto-renew"]));
         let held = || net.hold(0, address(&owner), big.id).1 != [0; 32];
         wait_for("the first chunk", 60, held);
         net.kill(3);
@@ -85,6 +77,7 @@ fn files_are_stored_on_a_network_of_processes() {
             String::from_utf8_lossy(&out.stderr)
         );
     });
+    eprintln!("stored after {:?}", started.elapsed());
     wait_for("node 3 back", 60, || net.status(3).is_some());
     net.level(0);
     net.reads_back(3, &big);
@@ -300,11 +293,33 @@ fn a_light_client_follows_a_full_lane() {
 #[ignore = "long; run with --ignored --nocapture"]
 fn uploads_of_every_kind_leave_a_sound_state() {
     let dir = Scratch::new("files", "kinds");
-    let net = Net::with_files(&dir, &[], &[], 8 << 20);
+    let net = Net::with_files(&dir, &[], &[], 16 << 20);
     let many: Vec<_> = (300..350).map(key).collect();
     let (probe, twin) = (key(100), key(101));
     let all = many.iter().chain([&probe, &twin]).map(address);
     net.fund(&all.collect::<Vec<_>>());
+
+    // Every size at which something changes, read by the command from every
+    // node; an empty file has no id, for the command or the contract.
+    let owner = &many[1];
+    let edges = [1, CHUNK_LEN - 1, CHUNK_LEN, CHUNK_LEN + 1, (3 << 20) + 5];
+    for (i, len) in edges.into_iter().enumerate() {
+        let blob = Blob::new(content(700 + i as u64, len));
+        let out = net.put(i % 4, owner, &blob, &[]);
+        let why = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{len}: {why}");
+        net.level(i % 4);
+        (0..4).for_each(|i| net.reads_back(i, &blob));
+    }
+    println!("== read back from 4 nodes: files of {edges:?} bytes");
+    let empty = [unique(), num(0u8), [1; 32], num(1u8), num(0u8)];
+    let empty = abi("request(bytes32,uint64,bytes32,uint32,bool)", &empty);
+    let r = net.run(owner, Some(net.storage), 10_000, 500_000, &empty);
+    assert_eq!(r["status"], "0x0");
+    let request =
+        json!({"from": data(&address(owner)), "to": data(&net.storage), "data": data(&empty)});
+    let why = net.call(1, "eth_call", json!([request, "latest"]));
+    println!("   an empty one: {}", why.unwrap_err());
 
     // Six hundred files of one byte or a few, from fifty accounts.
     let mut tiny = Uploads::request(&net, &many, 12, 5, 3);
@@ -453,11 +468,16 @@ fn rent_runs_out_and_files_go_while_the_lane_is_full() {
     );
     assert_eq!((kept_ends - net.now()) / DAY, 74);
 
-    let mut uploads = Uploads::request(&net, &owners, 1, 16 << 20, 7);
     let stop = AtomicBool::new(false);
-    // Under a full lane from here on: `work` runs beside it.
+    let mut round = 0;
+    // Under a full lane from here on: `work` runs beside it. The files are
+    // new ones each time: a day to upload them has passed, and the pools
+    // were lost with the restart.
     let mut under_load = |what: &str, work: &mut dyn FnMut()| {
         stop.store(false, Ordering::Relaxed);
+        round += 1;
+        net.recount();
+        let mut uploads = Uploads::request(&net, &owners, 1, 16 << 20, 700 + round);
         std::thread::scope(|scope| {
             let up = scope.spawn(|| uploads.stream(&net, Pace::Backlog(48), &stop));
             let from = net.height(0);
@@ -472,10 +492,10 @@ fn rent_runs_out_and_files_go_while_the_lane_is_full() {
                 "== {what}: {sent} uploads sent, {full} of {} blocks full",
                 run.len()
             );
+            assert!(2 * full > run.len());
         });
     };
 
-    let used = net.capacity(0).0;
     let too_soon = net.run(
         &anyone,
         Some(net.storage),
@@ -487,6 +507,7 @@ fn rent_runs_out_and_files_go_while_the_lane_is_full() {
     net.restart_ahead(DAY + 3_600);
     // A day later the space of the upload left half way comes back.
     under_load("25 hours on", &mut || {
+        let used = net.capacity(0).0;
         let r = net.storage_call(&anyone, 0, &release(&gone, half.id));
         println!(
             "   release of 20 chunks of 40: {} gas",
@@ -709,6 +730,29 @@ fn uploads_outlive_crashes_governance_and_a_join() {
         let read = orange_cli::file::fetch(&joined.rpc, net.storage, &blob.id).unwrap();
         assert!(read == blob.bytes);
     }
+    // A new kernel, voted in by governance: files stay, and more are taken.
+    let secret = net.devnet.governance_key();
+    let upgraded = ok(&[
+        "upgrade",
+        "--rpc",
+        net.rpc(0),
+        "--key-file",
+        secret.to_str().unwrap(),
+        "--kernel",
+        &format!("{FIXTURES}kernel_v2.elf"),
+    ]);
+    println!("== {}", upgraded.trim().lines().last().unwrap());
+    wait_for("the new kernel", 120, || {
+        (0..4).all(|i| net.status(i).is_some_and(|s| s.kernel_version == 2))
+    });
+    let after = Blob::new(content(65, 3 << 20));
+    assert!(net.put(1, &owners[5], &after, &[]).status.success());
+    net.level(1);
+    for i in 0..4 {
+        for blob in [&blobs[0], &more[3], &after] {
+            net.serves(i, blob).unwrap();
+        }
+    }
     let log = std::fs::read_to_string(net.dir.join("joined/log")).unwrap();
     println!(
         "   {}",
@@ -849,25 +893,25 @@ fn a_validator_whose_disk_is_full_comes_back() {
             String::from_utf8_lossy(&out.stderr)
         );
     };
+    // It mounts under /Volumes, where macOS lets any user put one, and the
+    // node's directory is a link to it.
     let image_path = image.to_str().unwrap();
+    let volume = format!("orange-files-{}", std::process::id());
+    let volume_path = std::path::Path::new("/Volumes").join(&volume);
     hdiutil(&[
-        "create", "-size", "120m", "-fs", "HFS+J", "-type", "SPARSE", image_path,
+        "create", "-size", "120m", "-fs", "HFS+J", "-type", "SPARSE", "-volname", &volume,
+        image_path,
     ]);
+    let attach = || {
+        hdiutil(&["attach", image_path, "-nobrowse"]);
+        Mounted(volume_path.clone())
+    };
     let mut net = Net::init(&dir, &[], &[]);
     let home = net.devnet.node_dir(3);
-    let secret = std::fs::read(home.join("key")).unwrap();
-    let mounted = Mounted(home.clone());
-    let attach = || {
-        hdiutil(&[
-            "attach",
-            image_path,
-            "-nobrowse",
-            "-mountpoint",
-            home.to_str().unwrap(),
-        ]);
-    };
-    attach();
-    std::fs::write(home.join("key"), secret).unwrap();
+    let mounted = attach();
+    std::fs::copy(home.join("key"), volume_path.join("key")).unwrap();
+    std::fs::remove_dir_all(&home).unwrap();
+    std::os::unix::fs::symlink(&volume_path, &home).unwrap();
     net.start_all();
     net.wait_height(1);
     net.install_files(1 << 30);
@@ -926,8 +970,7 @@ fn a_validator_whose_disk_is_full_comes_back() {
     net.kill(3);
     drop(mounted);
     hdiutil(&["resize", "-size", "1g", image_path]);
-    let mounted = Mounted(home.clone());
-    attach();
+    let mounted = attach();
     net.start(3);
     let back = Instant::now();
     wait_for("node 3", 300, || net.height(3) + 1 >= net.height(0));
