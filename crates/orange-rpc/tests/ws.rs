@@ -1461,18 +1461,19 @@ fn subscriptions_count_from_the_ancestor() {
     let s = &server;
     let (mut heads, _) = subscribed(s, &mut rpc, addr, "newHeads");
     let (mut logs, _) = subscribed(s, &mut rpc, addr, "logs");
-    // A range that ends before this chain begins is refused, as for
-    // `eth_getLogs`; one from here on is a block number.
+    // A range between two numbers is checked as for `eth_getLogs`, and
+    // refused when it starts before this chain does. One without an end may
+    // start there: it reports the blocks to come.
     let mut other = Client::connect(addr, "");
     opened(s, &mut rpc, &mut other);
-    let filter = json!({ "fromBlock": "0x1", "toBlock": "latest" });
+    let filter = json!({ "fromBlock": "0x1", "toBlock": quantity(42_009) });
     let body = request(1, "eth_subscribe", &json!(["logs", filter]));
     let refused = ask(s, &mut rpc, &mut other, &body);
     assert_eq!(
         refused["error"]["message"],
         "block 1 is before this chain's genesis, block 42000"
     );
-    let filter = json!({ "fromBlock": quantity(42_001), "toBlock": "latest" });
+    let filter = json!({ "fromBlock": "0x1", "toBlock": "latest" });
     let body = request(1, "eth_subscribe", &json!(["logs", filter]));
     assert!(ask(s, &mut rpc, &mut other, &body)["result"].is_string());
 
