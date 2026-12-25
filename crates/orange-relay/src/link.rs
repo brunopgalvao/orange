@@ -138,8 +138,8 @@ pub struct Link {
     pub rotating: bool,
     /// Whether the light client could be read, and is not paused.
     readable: bool,
-    /// Whether only its owner can help the light client to newer keys.
-    stuck: bool,
+    /// The key set from which only its owner can help the light client on.
+    stuck: Option<u64>,
     /// Roots, the oldest first.
     pub held: Vec<Held>,
     last_root_ms: Option<u64>,
@@ -298,7 +298,7 @@ impl Link {
         (self.readable, self.rotating) = (true, rotating);
         // What the client holds is looked at even while its keys cannot
         // follow, and the keys followed whatever it holds.
-        self.live = !self.stuck;
+        self.live = self.stuck != Some(key);
         let honest = self.compare(host, remote, now_ms);
         if honest.as_ref().is_err_and(|e| e.operator) {
             self.live = false;
@@ -470,7 +470,7 @@ impl Link {
         // Before the first key set there is nothing to follow, and a node
         // that lags answers with an older one.
         let active = quantity64(&active["keyId"]).unwrap_or_default();
-        (self.rotating, self.stuck) = (false, false);
+        (self.rotating, self.stuck) = (false, None);
         if active <= self.key_id {
             return Ok(());
         }
@@ -483,7 +483,7 @@ impl Link {
             if state["stranded"] != json!(true) {
                 return Ok(());
             }
-            (self.live, self.stuck) = (false, true);
+            (self.live, self.stuck) = (false, Some(self.key_id));
             let call = state["recovery"]["calldata"].as_str();
             let how = call.map_or_else(
                 || "the chain has no handoff that recovers it yet".to_owned(),
@@ -497,7 +497,7 @@ impl Link {
         }
         let to = quantity64(&found["to"]).unwrap_or_default();
         if to > self.key_id.saturating_add(self.max_key_age) {
-            (self.live, self.stuck) = (false, true);
+            (self.live, self.stuck) = (false, Some(self.key_id));
             return Err(Problem::operator(format!(
                 "{name}: the light client {} holds key set {}, too old for the handoff to {to}: deploy another",
                 hex(&self.client),
