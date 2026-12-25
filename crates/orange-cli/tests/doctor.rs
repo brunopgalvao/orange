@@ -323,6 +323,18 @@ fn the_status_carries_upgrade_alerts() {
     }
 }
 
+/// A node process, stopped also when its test fails.
+#[cfg(unix)]
+struct Process(std::process::Child);
+
+#[cfg(unix)]
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// A node whose data directory takes no writes for a while: the doctor says
 /// so and how it ends, the log says it once, not with every try, and all of
 /// it is over when the directory takes writes again.
@@ -333,7 +345,7 @@ fn a_node_that_cannot_write_says_so_until_it_can() {
     let dir = orange_scratch::Scratch::dir("doctor", "refused");
     let (data, log) = (dir.join("data"), dir.join("log"));
     std::fs::write(dir.join("genesis.json"), GENESIS).unwrap();
-    let mut node = Command::new(env!("CARGO_BIN_EXE_orange"))
+    let node = Command::new(env!("CARGO_BIN_EXE_orange"))
         .args(["dev", "--kernel", KERNEL, "--rpc", "127.0.0.1:0"])
         .arg("--genesis")
         .arg(dir.join("genesis.json"))
@@ -342,6 +354,7 @@ fn a_node_that_cannot_write_says_so_until_it_can() {
         .stderr(std::fs::File::create(&log).unwrap())
         .spawn()
         .unwrap();
+    let _node = Process(node);
     let said = || std::fs::read_to_string(&log).unwrap();
     let deadline = Instant::now() + Duration::from_mins(2);
     let wait = |what: &str, done: &dyn Fn() -> bool| {
@@ -387,6 +400,4 @@ fn a_node_that_cannot_write_says_so_until_it_can() {
     assert_eq!(errors(), 1, "{}", said());
     let refused = doctor(&addr, &["--min-disk-free", "999999999999"]).unwrap_err();
     assert!(refused.contains(" MiB free on the disk"), "{refused}");
-    node.kill().unwrap();
-    node.wait().unwrap();
 }
