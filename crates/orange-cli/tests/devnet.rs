@@ -593,20 +593,72 @@ fn the_client_names_every_bad_answer() {
     assert!(client::status("127.0.0.1:1").is_err());
 }
 
+/// A node of a release before `orange_status` is on a chain without an
+/// ancestor: its block numbers are heights, and an upgrade is what moves such
+/// a network on.
+#[test]
+fn an_upgrade_is_proposed_to_a_node_that_does_not_know_orange_status() {
+    let key = parse_key(STRANGER).unwrap();
+    let result = |v: String| http(&format!(r#"{{"jsonrpc":"2.0","id":1,"result":{v}}}"#));
+    let quantity = |n: u64| result(format!(r#""{n:#x}""#));
+    let receipt = |block: u64| result(format!(r#"{{"status":"0x1","blockNumber":"{block:#x}"}}"#));
+    let error = |code: i64, message: &str| {
+        http(&format!(
+            r#"{{"jsonrpc":"2.0","id":1,"error":{{"code":{code},"message":"{message}"}}}}"#
+        ))
+    };
+    let status = result(format!(
+        r#"{{"pending":null,"params":{{"governance":"{}","minDelay":2}}}}"#,
+        data(&client::address(&key))
+    ));
+    let unknown = error(-32601, "method not found: orange_status");
+    let hash = result(r#""0xabc""#.to_owned());
+    let submit = |replies: Vec<&'static str>| {
+        let node = fake_node(replies, None);
+        orange_cli::upgrade::submit(&node, &key, b"a kernel", None, 0, Duration::from_secs(30))
+    };
+    let report = submit(vec![
+        status,
+        unknown,
+        quantity(4),
+        quantity(1337),
+        quantity(1_000_000_000),
+        quantity(0),
+        hash,
+        receipt(5),
+        unknown,
+        quantity(5),
+        hash,
+        receipt(6),
+    ])
+    .unwrap();
+    assert!(
+        report.ends_with("at heights 5..5\nproposed   height 6\nactivation 9"),
+        "{report}"
+    );
+    // Any other error is the node's, and ends the command.
+    let failed = submit(vec![status, error(-32000, "out of order")]).unwrap_err();
+    assert!(failed.ends_with("orange_status: out of order"), "{failed}");
+}
+
 #[test]
 fn a_proposal_that_lands_too_late_is_sent_again_with_more_slack() {
     let key = parse_key(STRANGER).unwrap();
     let result = |v: String| http(&format!(r#"{{"jsonrpc":"2.0","id":1,"result":{v}}}"#));
     let quantity = |n: u64| result(format!(r#""{n:#x}""#));
-    let receipt = |ok: bool, block: u64| {
+    // The chain continues one whose last block was 99 (spec 20 §3.7): its
+    // receipts are 100 ahead of the heights everything here is counted in.
+    let receipt = |ok: bool, height: u64| {
         result(format!(
-            r#"{{"status":"{:#x}","blockNumber":"{block:#x}"}}"#,
-            u8::from(ok)
+            r#"{{"status":"{:#x}","blockNumber":"{:#x}"}}"#,
+            u8::from(ok),
+            100 + height
         ))
     };
+    let head = |height: u64| result(format!(r#"{{"base":"0x64","height":"{height:#x}"}}"#));
     let hash = result(r#""0xabc""#.to_owned());
     // What the node answers before the first proposal's receipt: the status
-    // naming this key as governance with an upgradeDelay of 2, the chain id,
+    // naming this key as governance with an upgradeDelay of 2, the base, the chain id,
     // the gas price, the nonce, the one chunk's hash and its receipt in
     // block 5, the head (5) and the proposal's hash; that proposal names
     // activation height 5 + 2 + 2 = 9.
@@ -623,12 +675,13 @@ fn a_proposal_that_lands_too_late_is_sent_again_with_more_slack() {
     );
     let preamble = [
         status,
+        head(4),
         quantity(1337),
         quantity(1_000_000_000),
         quantity(0),
         hash,
         receipt(true, 5),
-        quantity(5),
+        head(5),
         hash,
     ];
     let submit = |rest: &[&'static str]| {
@@ -638,13 +691,13 @@ fn a_proposal_that_lands_too_late_is_sent_again_with_more_slack() {
     // Landing in block 9, the proposal reverts: the kernel wants at least
     // two blocks between it and its activation height. The next one, from
     // head 9 with twice the slack, names 9 + 2 + 4 = 15 and lands in block 10.
-    let report = submit(&[receipt(false, 9), quantity(9), hash, receipt(true, 10)]).unwrap();
+    let report = submit(&[receipt(false, 9), head(9), hash, receipt(true, 10)]).unwrap();
     assert!(report.starts_with("code hash  0x"), "{report}");
     assert!(
         report.ends_with(
-            "staged     1 chunks (8 bytes) in blocks 5..5\n\
+            "staged     1 chunks (8 bytes) at heights 5..5\n\
              resent     1 time: a proposal landed too late for its activation height\n\
-             proposed   block 10\n\
+             proposed   height 10\n\
              activation 15"
         ),
         "{report}"
@@ -653,10 +706,10 @@ fn a_proposal_that_lands_too_late_is_sent_again_with_more_slack() {
     // from head 14 lands in block 15.
     let report = submit(&[
         receipt(false, 9),
-        quantity(9),
+        head(9),
         hash,
         receipt(false, 14),
-        quantity(14),
+        head(14),
         hash,
         receipt(true, 15),
     ])
@@ -664,7 +717,7 @@ fn a_proposal_that_lands_too_late_is_sent_again_with_more_slack() {
     assert!(
         report.ends_with(
             "resent     2 times: a proposal landed too late for its activation height\n\
-             proposed   block 15\n\
+             proposed   height 15\n\
              activation 24"
         ),
         "{report}"
@@ -673,18 +726,18 @@ fn a_proposal_that_lands_too_late_is_sent_again_with_more_slack() {
     // reverted for another reason: the command stops there.
     let message = submit(&[receipt(false, 6)]).unwrap_err();
     assert!(message.starts_with("proposal reverted: "), "{message}");
-    assert!(message.contains(r#""blockNumber":"0x6""#), "{message}");
+    assert!(message.contains(r#""blockNumber":"0x6a""#), "{message}");
     // Four proposals in a row landing too late (9, 15, 24 and 41 landing in
     // blocks 9, 14, 23 and 40) exhaust the resends.
     let message = submit(&[
         receipt(false, 9),
-        quantity(9),
+        head(9),
         hash,
         receipt(false, 14),
-        quantity(14),
+        head(14),
         hash,
         receipt(false, 23),
-        quantity(23),
+        head(23),
         hash,
         receipt(false, 40),
     ])
@@ -693,7 +746,7 @@ fn a_proposal_that_lands_too_late_is_sent_again_with_more_slack() {
         message.starts_with("4 proposals landed too late for their activation height; the last: "),
         "{message}"
     );
-    assert!(message.contains(r#""blockNumber":"0x28""#), "{message}");
+    assert!(message.contains(r#""blockNumber":"0x8c""#), "{message}");
 }
 
 #[test]
@@ -1370,9 +1423,10 @@ fn a_single_validator_devnet_runs_restarts_and_upgrades() {
     .unwrap();
     let receipt = send_action(&rpc, &key, &Action::Cancel { code_hash });
     assert_eq!(receipt["status"], "0x1", "{receipt}");
-    let head =
-        client::quantity(&client::call(&rpc, "eth_blockNumber", &serde_json::json!([])).unwrap())
-            .unwrap();
+    let head = client::quantity(
+        &client::call(&rpc, "orange_status", &serde_json::json!([])).unwrap()["height"],
+    )
+    .unwrap();
     let propose = Action::Propose {
         code_hash,
         activation_height: head + 20,

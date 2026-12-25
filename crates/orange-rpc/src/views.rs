@@ -1,7 +1,7 @@
 //! The JSON shapes of transactions, receipts, logs and blocks, as geth
 //! returns them. Pure functions of what the node stores.
 
-use orange_abi::chain::{BlockHeader, Log, Receipt};
+use orange_abi::chain::{Log, Receipt};
 use orange_eth::Tx;
 use orange_eth::header::Header;
 use orange_host::hash::keccak256;
@@ -15,8 +15,9 @@ use crate::hex::{data, quantity, quantity_be};
 pub struct Position {
     /// Hash of the block.
     pub block_hash: [u8; 32],
-    /// Height of the block.
-    pub height: u64,
+    /// Ethereum block number, which is the height on a chain without an
+    /// ancestor (spec 20 §3.7).
+    pub number: u64,
     /// Index within the block.
     pub index: u32,
 }
@@ -140,7 +141,7 @@ pub fn transaction(
     }
     if let Some((position, price)) = mined {
         view["blockHash"] = json!(data(&position.block_hash));
-        view["blockNumber"] = json!(quantity(u128::from(position.height)));
+        view["blockNumber"] = json!(quantity(u128::from(position.number)));
         view["transactionIndex"] = json!(quantity(u128::from(position.index)));
         view["gasPrice"] = json!(quantity(price));
     }
@@ -166,7 +167,7 @@ pub fn log(log: &Log, tx_hash: &[u8; 32], position: &Position, log_index: u64) -
         "topics": log.topics.0.iter().map(|t| data(t)).collect::<Vec<_>>(),
         "data": data(&log.data),
         "blockHash": data(&position.block_hash),
-        "blockNumber": quantity(u128::from(position.height)),
+        "blockNumber": quantity(u128::from(position.number)),
         "transactionHash": data(tx_hash),
         "transactionIndex": quantity(u128::from(position.index)),
         "logIndex": quantity(u128::from(log_index)),
@@ -174,27 +175,23 @@ pub fn log(log: &Log, tx_hash: &[u8; 32], position: &Position, log_index: u64) -
     })
 }
 
-/// A receipt. `destination` is where the transaction went; `first_log` is
+/// The receipt of the transaction at `position`. `destination` is where the
+/// transaction went; `first_log` is
 /// the block-wide index of its first log.
 #[must_use]
 pub fn receipt(
     hash: &[u8; 32],
     receipt: &Receipt,
     destination: Destination,
-    block_hash: &[u8; 32],
+    position: &Position,
     first_log: u64,
 ) -> Value {
-    let position = Position {
-        block_hash: *block_hash,
-        height: receipt.height,
-        index: receipt.index,
-    };
     let logs: Vec<&Log> = receipt.logs.0.iter().collect();
     json!({
         "transactionHash": data(hash),
-        "transactionIndex": quantity(u128::from(receipt.index)),
-        "blockHash": data(block_hash),
-        "blockNumber": quantity(u128::from(receipt.height)),
+        "transactionIndex": quantity(u128::from(position.index)),
+        "blockHash": data(&position.block_hash),
+        "blockNumber": quantity(u128::from(position.number)),
         "from": data(&receipt.from),
         "to": address_or_null(destination.to),
         "status": quantity(u128::from(receipt.status)),
@@ -205,19 +202,18 @@ pub fn receipt(
         "logs": logs
             .iter()
             .zip(first_log..)
-            .map(|(l, index)| log(l, hash, &position, index))
+            .map(|(l, index)| log(l, hash, position, index))
             .collect::<Vec<_>>(),
         "logsBloom": data(&bloom(&logs)),
         "type": quantity(u128::from(receipt.tx_type)),
     })
 }
 
-/// A block: the fields of its Ethereum header (spec 20 §3), whose hash
+/// A block: the fields of its Ethereum header `h` (spec 20 §3), whose hash
 /// `hash` is, and `transactions` as hashes or full transaction views; `size`
 /// is the length of the block's RLP encoding ([`block_size`]).
 #[must_use]
-pub fn block(header: &BlockHeader, hash: &[u8; 32], transactions: &[Value], size: usize) -> Value {
-    let h = Header::of(header);
+pub fn block(h: &Header, hash: &[u8; 32], transactions: &[Value], size: usize) -> Value {
     json!({
         "number": quantity(u128::from(h.number)),
         "hash": data(hash),
@@ -252,7 +248,7 @@ pub fn block(header: &BlockHeader, hash: &[u8; 32], transactions: &[Value], size
 /// A block's header as `newHeads` announces it (spec 20 §8.7.3): the
 /// fields of [`block`] without the block's body and size.
 #[must_use]
-pub fn head(header: &BlockHeader, hash: &[u8; 32]) -> Value {
+pub fn head(header: &Header, hash: &[u8; 32]) -> Value {
     let mut view = block(header, hash, &[], 0);
     let body = ["transactions", "uncles", "withdrawals", "size"];
     view.as_object_mut()
@@ -265,7 +261,7 @@ pub fn head(header: &BlockHeader, hash: &[u8; 32]) -> Value {
 /// withdrawals]`, where a typed transaction is the string of its bytes and
 /// a legacy one its list (EIP-2718).
 #[must_use]
-pub fn block_size(header: &BlockHeader, raws: &[Vec<u8>]) -> usize {
+pub fn block_size(header: &Header, raws: &[Vec<u8>]) -> usize {
     let mut txs = Vec::new();
     for raw in raws {
         match raw.first() {
@@ -273,7 +269,7 @@ pub fn block_size(header: &BlockHeader, raws: &[Vec<u8>]) -> usize {
             _ => txs.extend_from_slice(raw),
         }
     }
-    let mut body = Header::of(header).rlp();
+    let mut body = header.rlp();
     encode_list(&txs, &mut body);
     encode_list(&[], &mut body);
     encode_list(&[], &mut body);

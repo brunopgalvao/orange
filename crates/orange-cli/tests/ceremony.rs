@@ -349,6 +349,16 @@ fn operators_assemble_and_verify_a_genesis() {
         )),
         "{said}"
     );
+    // The chain it continues is another genesis, and is shown (spec 20 §3.7).
+    assert!(!said.contains("continues"), "{said}");
+    let block = json!({ "number": "0x2a", "hash": format!("0x{}", "a7".repeat(32)) });
+    v["ancestor"] = block.clone();
+    write_json(&weighted, &v);
+    let continued = genesis(&["hash", "--genesis", &weighted, "--kernel", &kernel]).unwrap();
+    assert_ne!(continued, hash);
+    let said = verified(&weighted, &continued);
+    let line = format!("\n  continues the chain whose last block is {block}\n");
+    assert!(said.contains(&line), "{said}");
     // A key file prints its public half.
     run(&args(&["key", "--key-file", &ops[0].0])).unwrap();
 }

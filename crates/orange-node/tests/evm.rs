@@ -1172,7 +1172,7 @@ fn block_opcodes_agree_with_headers() {
     let genesis = chain.node.block_by_number(0).unwrap().unwrap();
     assert_eq!(
         hash_of(&mut chain, 0),
-        orange_eth::header::block_hash(&genesis, keccak256)
+        orange_eth::header::block_hash(&genesis, 0, keccak256)
     );
     assert_eq!(hash_of(&mut chain, 3), [0; 32]);
 }
@@ -1900,7 +1900,7 @@ fn a_header_longer_than_one_value_is_kept() {
     );
     // The next block names it as its parent and takes its base fee from it.
     let (next, _) = execute_directly(&mut chain, 2, &[]);
-    let hash = orange_eth::header::block_hash(&long, keccak256);
+    let hash = orange_eth::header::block_hash(&long, 0, keccak256);
     assert_eq!(next.parent_hash, hash);
     assert_eq!(chain.node.block_by_hash(&hash).unwrap(), Some(long));
     // One that fits is one value, as before.

@@ -756,6 +756,17 @@ impl Covering {
     }
 }
 
+/// The block parameter of `eth_getProof` for the state at `height`, on a
+/// chain whose `orange_status` answers `base` (spec 20 §3.7): certificates,
+/// light clients, and everything else in this crate count heights, while
+/// the Ethereum methods count block numbers, which are `base` ahead of them
+/// on a chain with an ancestor. The one place a relayer turns one into the
+/// other.
+#[must_use]
+pub fn proof_block(base: u64, height: u64) -> u64 {
+    base.saturating_add(height)
+}
+
 /// The proof of message `nonce`'s outbox slot against the state root of
 /// `height`; `None` if `node` does not hold that height's state: before
 /// [`Node::oldest_state`], which is within [`Node::state_history`] blocks

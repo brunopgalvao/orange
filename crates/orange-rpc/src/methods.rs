@@ -4,6 +4,7 @@ use k256::ecdsa::{RecoveryId, Signature, VerifyingKey};
 use orange_abi::chain::{
     BLOCK_GAS_LIMIT, BlockHeader, CallRequest, CallResult, Log, Receipt, call_status, reason,
 };
+use orange_eth::header::Header;
 use orange_eth::{MAX_INITCODE_SIZE, MAX_TX_GAS};
 use orange_host::hash::keccak256;
 use orange_node::{Node, NodeError, SubmitError};
@@ -11,7 +12,6 @@ use serde_json::{Value, json};
 
 use crate::call::{call_error, call_request, min_gas};
 use crate::filter::{Blocks, Filter};
-use crate::filters::bound;
 pub use crate::hex::{
     data, parse_address, parse_big, parse_hash, parse_hex, parse_quantity, parse_word, quantity,
     quantity_be,
@@ -362,17 +362,71 @@ impl Rpc {
         }
     }
 
-    pub(crate) fn block_number(&mut self) -> Result<u64, RpcError> {
+    /// The height of the head. Like every height here it is not a block
+    /// number: [`Rpc::number`] is what a client is told.
+    pub(crate) fn head(&mut self) -> Result<u64, RpcError> {
         Ok(self.node.block_number()?)
     }
 
-    pub(crate) fn resolve_block(&mut self, tag: &str) -> Result<u64, RpcError> {
-        Ok(match tag {
-            "latest" | "pending" => self.block_number()?,
+    /// The Ethereum block number of the block at `height`: the one place a
+    /// height becomes a number (spec 20 §3.7).
+    pub(crate) fn number(&self, height: u64) -> u64 {
+        self.node.base() + height
+    }
+
+    /// The height of the block `number`, `None` for one before this chain's
+    /// genesis: the one place a number becomes a height.
+    pub(crate) fn height(&self, number: u64) -> Option<u64> {
+        number.checked_sub(self.node.base())
+    }
+
+    /// [`Rpc::height`] of the quantity `hex`, for a method that needs the
+    /// block: one before the genesis block is on another chain.
+    fn height_of(&self, hex: &str) -> Result<u64, RpcError> {
+        let number = parse_quantity(hex)?;
+        self.height(number).ok_or_else(|| {
+            RpcError::server(format!(
+                "block {number} is before this chain's genesis, block {}",
+                self.node.base()
+            ))
+        })
+    }
+
+    /// The Ethereum header of `block`.
+    fn ethereum(&self, block: &BlockHeader) -> Header {
+        Header::of(block, self.node.base())
+    }
+
+    /// The height a tag or a number names; `None` for a number before the
+    /// genesis block.
+    fn resolve_block(&mut self, tag: &str) -> Result<Option<u64>, RpcError> {
+        Ok(Some(match tag {
+            "latest" | "pending" => self.head()?,
             "safe" | "finalized" => self.node.finalized_height()?,
             "earliest" => 0,
-            hex => parse_quantity(hex)?,
-        })
+            hex => return Ok(self.height(parse_quantity(hex)?)),
+        }))
+    }
+
+    /// [`Rpc::resolve_block`], with a number before the genesis block
+    /// refused.
+    pub(crate) fn resolve_known(&mut self, tag: &str) -> Result<u64, RpcError> {
+        match self.resolve_block(tag)? {
+            Some(height) => Ok(height),
+            None => self.height_of(tag),
+        }
+    }
+
+    /// The block a tag or a number names, with its hash, if this chain has
+    /// it.
+    pub(crate) fn block_named(
+        &mut self,
+        tag: &str,
+    ) -> Result<Option<(BlockHeader, [u8; 32])>, RpcError> {
+        match self.resolve_block(tag)? {
+            Some(height) => self.header_at(height),
+            None => Ok(None),
+        }
     }
 
     /// The height a state method's block parameter names: a tag (`latest`,
@@ -381,7 +435,8 @@ impl Rpc {
     /// EIP-1898 object with `blockHash` or `blockNumber`. `None` is the head,
     /// served from the current state; an older height is served from the
     /// node's state history (spec 20 §5). A block above the head does not
-    /// exist, and one whose state the node no longer keeps is refused as a
+    /// exist, one before the genesis block is on the chain this one
+    /// continues, and one whose state the node no longer keeps is refused as a
     /// pruned geth node refuses it, rather than answered from another
     /// block's state.
     pub(crate) fn state_at(&mut self, param: Option<&Value>) -> Result<Option<u64>, RpcError> {
@@ -399,7 +454,7 @@ impl Rpc {
             }
             Some(_) => return Err(RpcError::invalid_params("invalid block parameter")),
         };
-        let head = self.block_number()?;
+        let head = self.head()?;
         if height > head {
             return Err(RpcError::server("header not found"));
         }
@@ -417,9 +472,9 @@ impl Rpc {
     /// `earliest` is the head.
     fn state_height(&mut self, tag: &str) -> Result<u64, RpcError> {
         match tag {
-            "latest" | "pending" | "safe" | "finalized" => self.block_number(),
+            "latest" | "pending" | "safe" | "finalized" => self.head(),
             "earliest" => Ok(0),
-            hex => parse_quantity(hex),
+            hex => self.height_of(hex),
         }
     }
 
@@ -428,7 +483,7 @@ impl Rpc {
     fn proof_height(&mut self, param: Option<&Value>) -> Result<u64, RpcError> {
         match self.state_at(param)? {
             Some(height) => Ok(height),
-            None => self.block_number(),
+            None => self.head(),
         }
     }
 
@@ -458,7 +513,10 @@ impl Rpc {
             "web3_sha3" => json!(data(&keccak256(&parse_hex(param_str(params, 0)?)?))),
             "net_listening" => json!(true),
             "net_peerCount" => json!(quantity(u128::from(self.node.status()?.peers))),
-            "eth_blockNumber" => json!(quantity(u128::from(self.block_number()?))),
+            "eth_blockNumber" => {
+                let head = self.head()?;
+                json!(quantity(u128::from(self.number(head))))
+            }
             "eth_gasPrice" => json!(quantity(self.gas_price()?)),
             "eth_maxPriorityFeePerGas" => json!(quantity(self.suggest_tip()?)),
             // No blob transaction is accepted (§2.1): the blob base fee
@@ -534,9 +592,9 @@ impl Rpc {
             }
             "eth_getTransactionByHash" => self.transaction_by_hash(&hash_param(params, 0)?)?,
             "eth_getBlockByNumber" => {
-                let height = self.resolve_block(param_str(params, 0)?)?;
+                let block = self.block_named(param_str(params, 0)?)?;
                 let full = params.get(1).and_then(Value::as_bool).unwrap_or(false);
-                match self.header_at(height)? {
+                match block {
                     Some((header, hash)) => self.block_json(&header, &hash, full)?,
                     None => Value::Null,
                 }
@@ -555,8 +613,7 @@ impl Rpc {
                     let hash = parse_hash(block)?;
                     self.header_by_hash(&hash)?.map(|header| (header, hash))
                 } else {
-                    let height = self.resolve_block(block)?;
-                    self.header_at(height)?
+                    self.block_named(block)?
                 };
                 match found {
                     Some((header, hash)) => self.block_receipts_json(&header, &hash)?,
@@ -598,6 +655,7 @@ impl Rpc {
             "orange_getGovernance" => crate::governance::governance(&mut self.node)?,
             "orange_getProposals" => crate::governance::proposals(&mut self.node)?,
             "orange_getProposal" => crate::governance::proposal(&mut self.node, params)?,
+            "orange_status" => crate::status::status(&mut self.node)?,
             "orange_upgradeStatus" => crate::upgrades::upgrade_status(&mut self.node)?,
             // Tracing holds the node's thread for up to the trace budget, so
             // the namespace is served only when asked for, as geth serves it
@@ -738,7 +796,11 @@ impl Rpc {
     /// The error for `height`, whose header carries `root`, once the node no
     /// longer keeps its state (spec 20 §5.3).
     pub(crate) fn unavailable(&self, root: &[u8; 32], height: u64) -> RpcError {
-        RpcError::server(missing_state(root, height, self.node.oldest_state()))
+        RpcError::server(missing_state(
+            root,
+            self.number(height),
+            self.number(self.node.oldest_state()),
+        ))
     }
 
     /// Runs a message, first checking what the kernel would refuse it for so
@@ -832,7 +894,7 @@ impl Rpc {
         // The head can move from here on: name the one that was read.
         let at = match at {
             Some(height) => height,
-            None => self.block_number()?,
+            None => self.head()?,
         };
         if first.status == call_status::HALT {
             return Err(RpcError::server(format!(
@@ -868,8 +930,9 @@ impl Rpc {
         &mut self,
         height: u64,
     ) -> Result<Option<(BlockHeader, [u8; 32])>, RpcError> {
+        let base = self.node.base();
         Ok(self.node.block_by_number(height)?.map(|header| {
-            let hash = orange_eth::header::block_hash(&header, keccak256);
+            let hash = orange_eth::header::block_hash(&header, base, keccak256);
             (header, hash)
         }))
     }
@@ -926,6 +989,16 @@ impl Rpc {
         Ok(self.node.receipt(&hash)?.map(|r| (hash, r)))
     }
 
+    /// Where the `index`th transaction of the block at `height` sits, as
+    /// Ethereum tools are told it.
+    fn position(&self, block_hash: [u8; 32], height: u64, index: u32) -> Position {
+        Position {
+            block_hash,
+            number: self.number(height),
+            index,
+        }
+    }
+
     fn receipt_json(&mut self, hash: &[u8; 32], receipt: &Receipt) -> Result<Value, RpcError> {
         let (header, block_hash) = self.header_at(receipt.height)?.unwrap_or_default();
         let receipts = self.receipts_of(&header)?;
@@ -941,11 +1014,12 @@ impl Rpc {
         } else {
             self.destination(hash)?
         };
+        let position = self.position(block_hash, receipt.height, receipt.index);
         Ok(views::receipt(
             hash,
             receipt,
             destination,
-            &block_hash,
+            &position,
             first_log,
         ))
     }
@@ -960,11 +1034,12 @@ impl Rpc {
         let mut first_log = 0;
         for (tx_hash, receipt) in header.tx_hashes.0.iter().zip(&receipts) {
             let destination = self.destination(tx_hash)?;
+            let position = self.position(*hash, header.height, receipt.index);
             out.push(views::receipt(
                 tx_hash,
                 receipt,
                 destination,
-                hash,
+                &position,
                 first_log,
             ));
             first_log += receipt.logs.0.len() as u64;
@@ -979,11 +1054,7 @@ impl Rpc {
                 return Ok(Value::Null);
             };
             let (_, block_hash) = self.header_at(receipt.height)?.unwrap_or_default();
-            let position = Position {
-                block_hash,
-                height: receipt.height,
-                index: receipt.index,
-            };
+            let position = self.position(block_hash, receipt.height, receipt.index);
             let mined = Some((&position, receipt.effective_gas_price));
             return Ok(views::transaction(
                 hash,
@@ -1010,11 +1081,7 @@ impl Rpc {
         for (tx_hash, receipt) in header.tx_hashes.0.iter().zip(&receipts) {
             let raw = self.node.transaction(tx_hash)?.unwrap_or_default();
             transactions.push(if full {
-                let position = Position {
-                    block_hash: *hash,
-                    height: header.height,
-                    index: receipt.index,
-                };
+                let position = self.position(*hash, header.height, receipt.index);
                 let mined = Some((&position, receipt.effective_gas_price));
                 views::transaction(tx_hash, &decode_or_blank(&raw), &receipt.from, mined)
             } else {
@@ -1022,8 +1089,9 @@ impl Rpc {
             });
             raws.push(raw);
         }
-        let size = views::block_size(header, &raws);
-        Ok(views::block(header, hash, &transactions, size))
+        let header = self.ethereum(header);
+        let size = views::block_size(&header, &raws);
+        Ok(views::block(&header, hash, &transactions, size))
     }
 
     /// The heights a filter names: those of a block hash the node knows, or
@@ -1035,8 +1103,8 @@ impl Rpc {
                 None => Err(RpcError::server("unknown block")),
             },
             Blocks::Range(from, to) => {
-                let from = self.resolve_block(from.as_deref().unwrap_or("latest"))?;
-                let to = self.resolve_block(to.as_deref().unwrap_or("latest"))?;
+                let from = self.resolve_known(from.as_deref().unwrap_or("latest"))?;
+                let to = self.resolve_known(to.as_deref().unwrap_or("latest"))?;
                 if from > to {
                     return Err(RpcError::invalid_params("invalid block range"));
                 }
@@ -1050,9 +1118,9 @@ impl Rpc {
     /// has no end: it may start above the head.
     pub(crate) fn check_new_blocks(&mut self, blocks: &Blocks) -> Result<(), RpcError> {
         if let Blocks::Range(from, to) = blocks
-            && bound(to.as_deref())?.is_none()
+            && self.bound(to.as_deref())?.is_none()
         {
-            return bound(from.as_deref()).map(|_| ());
+            return self.bound(from.as_deref()).map(|_| ());
         }
         self.check_blocks(blocks).map(|_| ())
     }
@@ -1063,7 +1131,7 @@ impl Rpc {
         match blocks {
             Blocks::Hash(_) => Ok((from, to)),
             Blocks::Range(..) => {
-                let to = to.min(self.block_number()?);
+                let to = to.min(self.head()?);
                 if to.saturating_sub(from) >= self.max_log_range {
                     return Err(RpcError::with_code(
                         -32005,
@@ -1136,10 +1204,11 @@ impl Rpc {
         let mut out = Vec::new();
         let (header, block_hash) = self.header_at(height)?.unwrap_or_default();
         let mut log_index = 0;
+        let number = self.number(height);
         let mut push = |receipt: Receipt, tx_hash: [u8; 32]| {
             let position = Position {
                 block_hash,
-                height,
+                number,
                 index: receipt.index,
             };
             for log in receipt.logs.0 {
@@ -1171,15 +1240,15 @@ impl Rpc {
     pub(crate) fn head_json(&mut self, height: u64) -> Result<Option<Value>, RpcError> {
         Ok(self
             .header_at(height)?
-            .map(|(header, hash)| views::head(&header, &hash)))
+            .map(|(header, hash)| views::head(&self.ethereum(&header), &hash)))
     }
 }
 
-/// The error for a height whose state the node does not keep, in the words
-/// of a pruned geth node (spec 20 §5).
-fn missing_state(root: &[u8; 32], height: u64, oldest: u64) -> String {
+/// The error for a block whose state the node does not keep, in the words
+/// of a pruned geth node (spec 20 §5); `number` and `oldest` are block numbers.
+fn missing_state(root: &[u8; 32], number: u64, oldest: u64) -> String {
     format!(
-        "missing trie node {} (path ) state of block {height} is not available, the node keeps the state from block {oldest}",
+        "missing trie node {} (path ) state of block {number} is not available, the node keeps the state from block {oldest}",
         &data(root)[2..]
     )
 }

@@ -30,7 +30,10 @@ use crate::state;
 use crate::trace::{self, CallTracer, Tracing};
 
 /// Kernel state seen through revm's `Database`.
-pub struct StateDb;
+pub struct StateDb {
+    /// What block numbers are ahead of heights ([`BlockFields::base`]).
+    base: u64,
+}
 
 impl Database for StateDb {
     type Error = Infallible;
@@ -68,7 +71,14 @@ impl Database for StateDb {
     }
 
     fn block_hash(&mut self, number: u64) -> Result<B256, Infallible> {
-        Ok(state::block_hash(number).map_or(B256::ZERO, B256::from))
+        let hash = match number.checked_sub(self.base) {
+            Some(height) => state::block_hash(height),
+            // The block the genesis block follows, and nothing before it
+            // (spec 20 §3.7).
+            None if number + 1 == self.base => Some(state::ancestor().hash),
+            None => None,
+        };
+        Ok(hash.map_or(B256::ZERO, B256::from))
     }
 }
 
@@ -190,8 +200,11 @@ fn commit<P: Precompiles>(
 /// Block fields the EVM sees.
 #[derive(Debug, Clone, Copy)]
 pub struct BlockFields {
-    /// Height.
+    /// Height, which is not what the EVM sees: `NUMBER` is `base` more.
     pub number: u64,
+    /// What the chain's Ethereum block numbers are ahead of its heights
+    /// (spec 20 §3.7): 0 without an ancestor.
+    pub base: u64,
     /// Timestamp in seconds.
     pub timestamp: u64,
     /// Base fee per gas (spec 23 §3).
@@ -270,8 +283,10 @@ impl Outcome {
 pub struct Env {
     /// Chain id.
     pub chain_id: u64,
-    /// Height.
+    /// Height; `NUMBER` is `base` more.
     pub number: u64,
+    /// What block numbers are ahead of heights ([`BlockFields::base`]).
+    pub base: u64,
     /// Timestamp in seconds.
     pub timestamp: u64,
     /// Block gas limit.
@@ -296,6 +311,7 @@ impl Env {
         Env {
             chain_id: state::chain_id(),
             number: block.number,
+            base: block.base,
             timestamp: block.timestamp,
             gas_limit: BLOCK_GAS_LIMIT,
             basefee: block.base_fee,
@@ -371,7 +387,7 @@ pub fn run_in<P: Precompiles>(message: Message, env: &Env, commit_state: bool) -
         ..TxEnv::default()
     };
     let mut block_env = BlockEnv {
-        number: U256::from(env.number),
+        number: U256::from(env.base + env.number),
         beneficiary: RAddress::from(env.beneficiary),
         timestamp: U256::from(env.timestamp),
         gas_limit: env.gas_limit,
@@ -395,9 +411,10 @@ pub fn run_in<P: Precompiles>(message: Message, env: &Env, commit_state: bool) -
             cfg.disable_base_fee = skip_nonce;
         })
         .with_block(block_env)
-        .with_db(StateDb);
+        .with_db(StateDb { base: env.base });
     let fields = BlockFields {
         number: env.number,
+        base: env.base,
         timestamp: env.timestamp,
         base_fee: env.basefee,
         beneficiary: env.beneficiary,

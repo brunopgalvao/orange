@@ -4,10 +4,10 @@
 #![allow(dead_code)]
 
 use k256::ecdsa::SigningKey;
-use orange_abi::Encode;
-use orange_abi::chain::{Allocation, GenesisParams};
+use orange_abi::chain::{Allocation, Ancestor, GenesisParams};
 use orange_abi::codec::Seq;
 use orange_abi::types::Genesis;
+use orange_abi::{Decode, Encode};
 use orange_host::hash::keccak256;
 use orange_node::Node;
 use orange_recompile::{Input, Options, recompile};
@@ -317,6 +317,28 @@ pub fn node_funding(wallets: &[&Wallet]) -> Node {
         ..orange_node::NodeConfig::default()
     };
     let mut node = Node::open(&kernel_module(), &genesis_funding(wallets), config).unwrap();
+    node.start(None).unwrap();
+    node
+}
+
+/// [`genesis`] of a chain that continues `ancestor` (spec 20 §3.7).
+pub fn genesis_after(alice: &Wallet, ancestor: Ancestor) -> Genesis {
+    let mut genesis = genesis(alice);
+    let mut params = GenesisParams::from_bytes(&genesis.params).unwrap();
+    params.ancestor = ancestor;
+    genesis.params = params.to_bytes();
+    genesis
+}
+
+/// [`node`] on a chain that continues `ancestor`.
+pub fn node_after(alice: &Wallet, ancestor: Ancestor) -> Node {
+    let config = orange_node::NodeConfig {
+        now_ms: 1_000,
+        key: Some(node_key()),
+        ..orange_node::NodeConfig::default()
+    };
+    let genesis = genesis_after(alice, ancestor);
+    let mut node = Node::open(&kernel_module(), &genesis, config).unwrap();
     node.start(None).unwrap();
     node
 }

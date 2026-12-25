@@ -43,7 +43,9 @@
 //! contract: `{"balance": "<wei>", "nonce": "0x1", "code": "0x<bytecode>",
 //! "storage": {"0x<slot>": "0x<value>"}}`, every field optional. An
 //! optional `"timestamp"`, Unix seconds as geth writes it, is the genesis
-//! time (spec 20 §3.4); `orange dev` without `--data-dir` gives a genesis
+//! time (spec 20 §3.4); an optional `"ancestor"`, `{"number": "0x..",
+//! "hash": "0x.."}`, is the last block of the chain this one continues, from
+//! which its block numbers go on (spec 20 §3.7). `orange dev` without `--data-dir` gives a genesis
 //! without one the time it starts. A `validators` entry is an id, whose
 //! weight is 1, or `{"id": "0x<32-byte id>", "weight": "<gwei>"}`, whose
 //! weight is its stake in gwei (spec 15 §2). Without
@@ -87,7 +89,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use orange_abi::chain::{
-    Allocation, GenesisParams, StorageSlot, UpgradeParams, Validator, ValidatorSet,
+    Allocation, Ancestor, GenesisParams, StorageSlot, UpgradeParams, Validator, ValidatorSet,
 };
 use orange_abi::codec::Seq;
 use orange_abi::staking::{GWEI, STAKING_ADDRESS};
@@ -198,6 +200,7 @@ pub fn parse_genesis(text: &str) -> Result<Genesis, String> {
         fees: fees::parse_fees(&v)?,
         genesis_time: parse_timestamp(&v)?,
         name: parse_name(&v)?,
+        ancestor: parse_ancestor(&v)?,
     };
     let validators = parse_validators(&v)?;
     check_stake(&validators, &params)?;
@@ -429,6 +432,45 @@ fn parse_admission(v: &Value, allocations: &[Allocation]) -> Result<[u8; 20], St
                 .any(|x| x.address == *a && !x.code.is_empty())
         })
         .ok_or("genesis: admission must be the 0x address of a contract in alloc".to_owned())
+}
+
+/// The `ancestor` (spec 20 §3.7): the number and the hash of the last block
+/// of the chain this one continues, both required; none without the field.
+/// It needs a `timestamp`: the genesis block follows the ancestor's, whose
+/// own time this file does not say, so the kernel cannot check that the
+/// genesis time is later.
+fn parse_ancestor(v: &Value) -> Result<Ancestor, String> {
+    let Some(value) = v.get("ancestor") else {
+        return Ok(Ancestor::default());
+    };
+    let fields = value
+        .as_object()
+        .ok_or("genesis: ancestor must be an object with \"number\" and \"hash\"")?;
+    if let Some(other) = fields.keys().find(|k| *k != "number" && *k != "hash") {
+        return Err(format!(
+            "genesis: ancestor has a field \"{other}\"; it has \"number\" and \"hash\""
+        ));
+    }
+    let number = fields.get("number").and_then(parse_gwei).ok_or(
+        "genesis: ancestor needs the number of its block, a number or a decimal or 0x hex string",
+    )?;
+    let hash = fields
+        .get("hash")
+        .and_then(Value::as_str)
+        .and_then(|h| orange_rpc::methods::parse_hash(h).ok())
+        .filter(|h| *h != [0; 32])
+        .ok_or("genesis: ancestor needs the hash of its block, 0x hex of 32 bytes, not zero")?;
+    let ancestor = Ancestor { number, hash };
+    if !ancestor.valid() {
+        return Err("genesis: the ancestor's number must be below 2^63".to_owned());
+    }
+    if parse_timestamp(v)? == 0 {
+        return Err(
+            "genesis: a chain with an ancestor needs a timestamp, later than the ancestor's block"
+                .to_owned(),
+        );
+    }
+    Ok(ancestor)
 }
 
 /// `genesis` with the genesis time `seconds`, for an `orange dev` chain that

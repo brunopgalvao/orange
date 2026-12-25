@@ -306,6 +306,25 @@ impl Sender {
     }
 }
 
+/// A module's context carries the height, on a chain that continues another
+/// too (spec 20 §3.7), where `NUMBER` is far ahead of it.
+#[test]
+fn a_module_sees_heights_on_a_chain_with_an_ancestor() {
+    let mut genesis = genesis();
+    let mut params = GenesisParams::from_bytes(&genesis.params).unwrap();
+    params.ancestor = orange_abi::chain::Ancestor {
+        number: 7_000_000,
+        hash: [3; 32],
+    };
+    genesis.params = params.to_bytes();
+    let mut node = open(&genesis).unwrap();
+    assert_eq!(node.base(), 7_000_001);
+    run_until(&mut node, 20, &mut |n| n.block_number().unwrap() >= 3);
+    let height = u128::from(node.block_number().unwrap());
+    assert!(height < 100);
+    assert_eq!(view(&mut node, COUNTER, "lastHeight()"), height);
+}
+
 #[test]
 fn genesis_modules_are_installed_initialized_and_hooked() {
     let mut node = start();

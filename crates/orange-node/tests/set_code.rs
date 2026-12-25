@@ -247,7 +247,7 @@ fn an_account_delegates_and_calls_itself_across_validators() {
         .iter_mut()
         .map(|n| {
             let header = n.block_by_number(height).unwrap().unwrap();
-            orange_eth::header::block_hash(&header, keccak256)
+            orange_eth::header::block_hash(&header, 0, keccak256)
         })
         .collect();
     assert!(hashes.iter().all(|h| *h == hashes[0]));

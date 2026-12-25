@@ -2065,8 +2065,10 @@ dependencies = [
  "orange-node",
  "orange-recompile",
  "orange-rlp",
+ "orange-rpc",
  "orange-trie",
  "revm",
+ "serde_json",
  "sha2 0.10.9",
 ]
 

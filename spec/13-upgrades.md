@@ -19,6 +19,7 @@ struct UpgradeParams { governance: [20], min_delay: u64, epoch_blocks: u64 }
 ```
 
 - `governance`: the *governance key*. Under the key track it is the account that stages, proposes and cancels upgrades and executes every other governance action; under the stake track it is the guardian (§9.1), unless a proposal named another. Zero: no key, so under the key track no upgrades and no governance at all.
+- An *activation height*, like every block count here, is a height. A contract that computes one from `block.number` subtracts the chain's `base` first, on a chain that continues another (20 §3.7).
 - `min_delay` (`N`): the fewest blocks between the block that proposes an upgrade and its activation height. An activation height is always at least one block ahead, whatever `N`.
 - `epoch_blocks` (`L`): blocks per feature-gate epoch. Zero disables feature-gate signalling, and no gate can activate.
 

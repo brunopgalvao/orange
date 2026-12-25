@@ -30,7 +30,7 @@ One address keeps the deployment to one port to open and one process to scrape. 
 
 ## 4. Metrics
 
-Names follow EIP-2159 where it defines a metric (`ethereum_*`); every other name starts with `orange_` and is not an EIP-2159 name. Heights are block numbers, durations seconds, sizes bytes.
+Names follow EIP-2159 where it defines a metric (`ethereum_*`); every other name starts with `orange_` and is not an EIP-2159 name. Heights are heights, `ethereum_blockchain_height` included: on a chain that continues another they are below the Ethereum block numbers of its RPC by the `base` of spec 20 §3.7, and equal to them on every other. Durations are seconds, sizes bytes.
 
 | Name | Type | Labels | Meaning |
 |---|---|---|---|

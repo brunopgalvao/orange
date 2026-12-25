@@ -110,7 +110,7 @@ Anyone may call every function here. A relayer can delay a message, not alter on
 
 **Why a timeout is sound.** `deliver` refuses once `block.timestamp ≥ deadline`. If `clock` holds `T ≥ deadline` at `height`, a block at or below `height` had time `T`, and no later block has an earlier one (spec 08 §4). So every delivery that can ever succeed is in the state at `height`, and that state shows none. An old state of the source that still shows `sent[id] = 1` does no harm for the same reason.
 
-The proofs come from `eth_getProof(messenger, [slots], block)` (spec 20 §4). Its `proof` array leaves out the sibling count that the encoding of spec 10 §5.1 begins with: a relayer puts it back, the number of elements less one as two bytes, little-endian.
+The proofs come from `eth_getProof(messenger, [slots], base + height)` (spec 20 §4): a verifier's `height` is a height of the chain, and `base`, from `orange_status`, is what its Ethereum block numbers are ahead of its heights, 0 unless it continues another chain (spec 20 §3.7). Its `proof` array leaves out the sibling count that the encoding of spec 10 §5.1 begins with: a relayer puts it back, the number of elements less one as two bytes, little-endian.
 
 ## 5. State verifiers
 

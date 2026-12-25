@@ -119,7 +119,7 @@ impl Rpc {
     /// `eth_gasPrice`: the head block's base fee plus the suggested tip, as
     /// geth answers it.
     pub(crate) fn gas_price(&mut self) -> Result<u128, RpcError> {
-        let head = self.block_number()?;
+        let head = self.head()?;
         let (header, _) = self.header_at(head)?.unwrap_or_default();
         Ok(u128::from(header.base_fee) + self.suggest_tip()?)
     }
@@ -137,7 +137,7 @@ impl Rpc {
     /// # Errors
     /// A node error while reading blocks or receipts.
     pub fn suggest_tip(&mut self) -> Result<u128, RpcError> {
-        let head = self.block_number()?;
+        let head = self.head()?;
         let default = self.gas_price;
         if self.oracle.at == Some((head, default)) {
             return Ok(self.oracle.price);
@@ -211,12 +211,14 @@ impl Rpc {
     #[allow(clippy::cast_precision_loss)]
     pub(crate) fn fee_history(&mut self, params: &[Value]) -> Result<Value, RpcError> {
         let count = block_count(params.first())?;
-        let newest = self.resolve_block(param_str(params, 1)?)?;
+        let newest = self.resolve_known(param_str(params, 1)?)?;
         let percentiles = percentiles(params.get(2))?;
-        let head = self.block_number()?;
+        let head = self.head()?;
         if newest > head {
             return Err(RpcError::server(format!(
-                "request beyond head block: requested {newest}, head {head}"
+                "request beyond head block: requested {}, head {}",
+                self.number(newest),
+                self.number(head)
             )));
         }
         if count == 0 {
@@ -247,7 +249,7 @@ impl Rpc {
         base_fees.push(quantity(u128::from(self.base_fee_after(newest)?)));
         let blocks = ratios.len();
         let mut history = json!({
-            "oldestBlock": quantity(u128::from(oldest)),
+            "oldestBlock": quantity(u128::from(self.number(oldest))),
             "baseFeePerGas": base_fees,
             "gasUsedRatio": ratios,
             "baseFeePerBlobGas": vec![quantity(0); blocks + 1],

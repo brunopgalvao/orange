@@ -219,7 +219,7 @@ A relayer needs, from an orange node: messages (the outbox's `MessageSent` logs,
 
 **Historical proofs.** The reference node keeps the state trie of each of the executed blocks in its state history (spec 20 §5.1: the last 1 024 by default, fewer while blocks write heavily, every block on an archive node), so it proves against any of those roots. A relayer submits an anchor no older than that, or keeps the proofs it needs.
 
-**RPC.** Beside the Ethereum methods, `crates/orange-rpc` serves:
+**RPC.** Beside the Ethereum methods, `crates/orange-rpc` serves these. They, certificates and light clients count in heights; for a proof from `eth_getProof` against a light client's root, a relayer asks for block `base + height` (`proof_block`, `base` from `orange_status`, spec 20 §3.7). The other way round, a `MessageSent` log or receipt names its block by number: the height to certify and prove it at is `blockNumber − base` or later.
 
 | Method | Params | Result |
 |---|---|---|

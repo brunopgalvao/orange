@@ -27,10 +27,7 @@ impl Rpc {
     ) -> Result<Option<BlockHeader>, RpcError> {
         let param = param_str(params, 0)?;
         match by {
-            By::Number => {
-                let height = self.resolve_block(param)?;
-                Ok(self.header_at(height)?.map(|(header, _)| header))
-            }
+            By::Number => Ok(self.block_named(param)?.map(|(header, _)| header)),
             By::Hash => self.header_by_hash(&parse_hash(param)?),
         }
     }

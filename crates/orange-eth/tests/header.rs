@@ -77,12 +77,12 @@ fn orange_header_matches_alloy() {
         base_fee: 7,
         beneficiary: [8; 20],
     };
-    let header = Header::of(&block);
+    let header = Header::of(&block, 0);
     assert_eq!(header.timestamp, 1_760_000_123);
     assert_eq!(header.number, 77);
     assert_eq!(header.withdrawals_root, EMPTY_ROOT);
     let theirs = alloy_header(&header);
-    assert_eq!(block_hash(&block, keccak), theirs.hash_slow().0);
+    assert_eq!(block_hash(&block, 0, keccak), theirs.hash_slow().0);
     let mut encoded = Vec::new();
     alloy_rlp::Encodable::encode(&theirs, &mut encoded);
     assert_eq!(header.rlp(), encoded);
@@ -91,7 +91,7 @@ fn orange_header_matches_alloy() {
         logs_bloom: Vec::new(),
         ..block
     };
-    assert_eq!(Header::of(&template).logs_bloom, [0; 256]);
+    assert_eq!(Header::of(&template, 0).logs_bloom, [0; 256]);
 }
 
 fn hex(s: &str) -> Vec<u8> {

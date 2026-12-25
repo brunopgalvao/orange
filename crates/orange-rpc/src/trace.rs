@@ -409,6 +409,7 @@ impl Rpc {
         options: &Tracer,
     ) -> Result<Vec<TxTrace>, RpcError> {
         let height = header.height;
+        let number = self.number(height);
         let parent = height.saturating_sub(1);
         if height > 0 && parent < self.node().oldest_state() {
             let root = self.header_at(parent)?.unwrap_or_default().0.state_root;
@@ -425,7 +426,7 @@ impl Rpc {
         };
         let Some(traces) = traces else {
             return Err(RpcError::server(format!(
-                "the body of block {height} is no longer kept by this node, which cannot trace it"
+                "the body of block {number} is no longer kept by this node, which cannot trace it"
             )));
         };
         let expected: Vec<[u8; 32]> = header
@@ -438,7 +439,7 @@ impl Rpc {
         let hashes: Vec<[u8; 32]> = traces.iter().map(|t| t.tx_hash).collect();
         if hashes != expected {
             return Err(RpcError::server(format!(
-                "trace diverged from block {height}: it executed other transactions than the block records"
+                "trace diverged from block {number}: it executed other transactions than the block records"
             )));
         }
         let receipts = self.receipts_of(header)?;
@@ -447,7 +448,7 @@ impl Rpc {
         for (trace, (_, receipt)) in traces.iter().zip(recorded) {
             if (trace.gas_used, trace.status) != (receipt.gas_used, receipt.status) {
                 return Err(RpcError::server(format!(
-                    "trace diverged from block {height}: transaction {} used {} gas with status {}, its receipt records {} with status {}",
+                    "trace diverged from block {number}: transaction {} used {} gas with status {}, its receipt records {} with status {}",
                     data(&trace.tx_hash),
                     trace.gas_used,
                     trace.status,
@@ -493,6 +494,11 @@ impl Rpc {
     pub(crate) fn trace_block_by(&mut self, by: By, params: &[Value]) -> Result<Value, RpcError> {
         let options = tracer_of(params.get(1))?;
         let Some(header) = self.named_block(by, params)? else {
+            if matches!(by, By::Number) {
+                // One before the genesis block is refused as state methods
+                // refuse it.
+                self.resolve_known(param_str(params, 0)?)?;
+            }
             return Err(RpcError::server(match by {
                 By::Number => "block not found",
                 By::Hash => "header for hash not found",

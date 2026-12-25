@@ -104,6 +104,42 @@ pub struct GenesisParams {
     /// Encoded after the name only when it is not zero, the time and the
     /// name then encoded even when absent.
     pub admission: Address,
+    /// The chain this one continues (spec 20 §3.7), none by default.
+    /// Encoded after the admission contract only when its `hash` is not
+    /// zero, the fields before it then encoded even when absent.
+    pub ancestor: Ancestor,
+}
+
+record! {
+    /// The last block of the chain a chain continues (spec 20 §3.7): what
+    /// Ethereum tools and contracts see starts at the block after it.
+    #[derive(Copy)]
+    Ancestor {
+        /// The block's number, below 2^63.
+        number: u64,
+        /// The block's hash; zero for no ancestor.
+        hash: Hash,
+    }
+}
+
+impl Ancestor {
+    /// What a height is behind its Ethereum block number: `number + 1`, and
+    /// 0 without an ancestor.
+    #[must_use]
+    pub fn base(&self) -> u64 {
+        if self.hash == [0; 32] {
+            0
+        } else {
+            self.number.saturating_add(1)
+        }
+    }
+
+    /// Whether `kernel_init` accepts it: a number below 2^63, so that a
+    /// block number never overflows, and not a number without a hash.
+    #[must_use]
+    pub fn valid(&self) -> bool {
+        self.number < 1 << 63 && (self.number == 0 || self.hash != [0; 32])
+    }
 }
 
 /// The longest chain name, in bytes.
@@ -136,7 +172,8 @@ impl Encode for GenesisParams {
         self.bridge_in.encode(e);
         self.governance.encode(e);
         self.fees.encode(e);
-        let admission = self.admission != [0; 20];
+        let ancestor = self.ancestor.hash != [0; 32];
+        let admission = self.admission != [0; 20] || ancestor;
         if self.genesis_time != 0 || !self.name.is_empty() || admission {
             self.genesis_time.encode(e);
         }
@@ -146,13 +183,17 @@ impl Encode for GenesisParams {
         if admission {
             self.admission.encode(e);
         }
+        if ancestor {
+            self.ancestor.encode(e);
+        }
     }
 }
 
 impl Decode for GenesisParams {
     /// Parameters that end after `fees` have no genesis time, zero, and
-    /// parameters that end after the time no name, and parameters that end
-    /// after the name no admission contract.
+    /// parameters that end after the time no name, parameters that end
+    /// after the name no admission contract, and parameters that end after
+    /// the admission contract no ancestor.
     fn decode(d: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         let mut p = GenesisParams {
             slot_ms: d.get()?,
@@ -166,6 +207,7 @@ impl Decode for GenesisParams {
             genesis_time: 0,
             name: Vec::new(),
             admission: [0; 20],
+            ancestor: Ancestor::default(),
         };
         if d.remaining() != 0 {
             p.genesis_time = d.get()?;
@@ -175,6 +217,9 @@ impl Decode for GenesisParams {
         }
         if d.remaining() != 0 {
             p.admission = d.get()?;
+        }
+        if d.remaining() != 0 {
+            p.ancestor = d.get()?;
         }
         Ok(p)
     }
@@ -214,7 +259,7 @@ record! {
         /// Height.
         height: u64,
         /// Parent block hash: block 1's is the genesis block's hash; the
-        /// genesis block's is zero (spec 20 §3.1).
+        /// genesis block's is its ancestor's, zero without one (spec 20 §3.1).
         parent_hash: Hash,
         /// Timestamp in milliseconds.
         timestamp_ms: u64,
@@ -495,6 +540,9 @@ pub mod reason {
 pub mod keys {
     /// `meta/chain_id` → u64.
     pub const CHAIN_ID: &[u8] = b"meta/chain_id";
+    /// `meta/ancestor` → [`Ancestor`](super::Ancestor), the chain this one
+    /// continues (spec 20 §3.7); absent without one.
+    pub const ANCESTOR: &[u8] = b"meta/ancestor";
     /// `meta/height` → u64, last executed height.
     pub const HEIGHT: &[u8] = b"meta/height";
     /// `local/finalized` → u64. Under [`LOCAL`], so outside the commitment:
@@ -1315,6 +1363,10 @@ mod tests {
             genesis_time: 1_792_800_000,
             name: b"tangerine".to_vec(),
             admission: [6; 20],
+            ancestor: Ancestor {
+                number: 41,
+                hash: [7; 32],
+            },
         });
         // Without a time the parameters encode as before the field existed,
         // and such an encoding reads as no time.
@@ -1355,6 +1407,41 @@ mod tests {
             name: b"tangerine".to_vec(),
             ..timed.clone()
         });
+        // An ancestor comes last, everything optional before it then encoded
+        // even when absent; parameters without one encode as before.
+        let ancestor = Ancestor {
+            number: 41,
+            hash: [7; 32],
+        };
+        let continued = GenesisParams {
+            ancestor,
+            ..untimed.clone()
+        };
+        let bytes = continued.to_bytes();
+        assert_eq!(bytes.len(), untimed.to_bytes().len() + 8 + 1 + 20 + 40);
+        assert!(bytes.starts_with(&untimed.to_bytes()));
+        assert!(bytes.ends_with(&ancestor.to_bytes()));
+        roundtrip(&continued);
+        assert!(GenesisParams::from_bytes(&bytes[..bytes.len() - 1]).is_err());
+        let admitted = GenesisParams {
+            admission: [6; 20],
+            ..untimed.clone()
+        };
+        assert_eq!(
+            admitted.to_bytes().len(),
+            untimed.to_bytes().len() + 8 + 1 + 20
+        );
+        roundtrip(&admitted);
+        // Heights are behind block numbers by the ancestor's number plus one.
+        assert_eq!(ancestor.base(), 42);
+        assert_eq!(Ancestor::default().base(), 0);
+        let of = |number, hash| Ancestor { number, hash };
+        assert_eq!(of(0, [7; 32]).base(), 1);
+        assert_eq!(of(u64::MAX, [7; 32]).base(), u64::MAX);
+        assert!(ancestor.valid() && of(0, [0; 32]).valid() && of(0, [7; 32]).valid());
+        assert!(of((1 << 63) - 1, [7; 32]).valid());
+        assert!(!of(1 << 63, [7; 32]).valid());
+        assert!(!of(1, [0; 32]).valid());
         assert!(valid_chain_name(b""));
         assert!(valid_chain_name(b"tangerine"));
         assert!(valid_chain_name(b"t-2-x"));
@@ -1471,6 +1558,7 @@ mod tests {
             keys::HEIGHT,
             keys::FINALIZED,
             keys::LAST_HASH,
+            keys::ANCESTOR,
             keys::BLOCK,
             keys::BLOCK_HASH,
             keys::BLOCK_NUMBER,

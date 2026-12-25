@@ -26,7 +26,8 @@ pub const MAX_FILTERS: usize = 1024;
 /// What a filter reports.
 #[derive(Debug)]
 enum Kind {
-    /// Logs that match, within the filter's numeric block bounds.
+    /// Logs that match, within the filter's numeric block bounds, which are
+    /// block numbers and may lie before the genesis block.
     Logs {
         filter: Filter,
         from: Option<u64>,
@@ -67,21 +68,22 @@ impl Default for Filters {
     }
 }
 
-/// A numeric block bound of a filter range: a tag that moves with the head
-/// bounds nothing.
-pub(crate) fn bound(tag: Option<&str>) -> Result<Option<u64>, RpcError> {
-    match tag {
-        None | Some("latest" | "pending" | "safe" | "finalized") => Ok(None),
-        Some("earliest") => Ok(Some(0)),
-        Some(hex) => parse_quantity(hex).map(Some),
-    }
-}
-
 fn not_found() -> RpcError {
     RpcError::server("filter not found")
 }
 
 impl Rpc {
+    /// A numeric block bound of a filter range, a block number: `earliest`
+    /// is the genesis block's, and a tag that moves with the head bounds
+    /// nothing.
+    pub(crate) fn bound(&self, tag: Option<&str>) -> Result<Option<u64>, RpcError> {
+        match tag {
+            None | Some("latest" | "pending" | "safe" | "finalized") => Ok(None),
+            Some("earliest") => Ok(Some(self.number(0))),
+            Some(hex) => parse_quantity(hex).map(Some),
+        }
+    }
+
     /// Drops the filters not polled within [`Rpc::filter_timeout`].
     fn sweep(&mut self, now: Instant) {
         let timeout = self.filter_timeout;
@@ -99,7 +101,7 @@ impl Rpc {
                 self.max_filters
             )));
         }
-        let next = self.block_number()? + 1;
+        let next = self.head()? + 1;
         let filters = &mut self.filters;
         filters.count += 1;
         let mut preimage = filters.seed.to_be_bytes().to_vec();
@@ -118,7 +120,7 @@ impl Rpc {
     pub(crate) fn new_log_filter(&mut self, params: &[Value]) -> Result<Value, RpcError> {
         let filter = Filter::parse(params.first())?;
         let (from, to) = match &filter.blocks {
-            Blocks::Range(from, to) => (bound(from.as_deref())?, bound(to.as_deref())?),
+            Blocks::Range(from, to) => (self.bound(from.as_deref())?, self.bound(to.as_deref())?),
             Blocks::Hash(_) => (None, None),
         };
         if let (Some(from), Some(to)) = (from, to)
@@ -181,24 +183,28 @@ impl Rpc {
 
     fn changes(&mut self, installed: &mut Installed) -> Result<Vec<Value>, RpcError> {
         let start = installed.next;
-        let head = self.block_number()?;
+        let head = self.head()?;
         let end = head.min(start.saturating_add(self.max_log_range.saturating_sub(1)));
         // The first height the next poll reports, once this one succeeds.
         let mut next = start.max(end + 1);
         let out = match &mut installed.kind {
             Kind::Logs { filter, from, to } => {
-                let lo = start.max(from.unwrap_or(0));
-                let hi = end.min(to.unwrap_or(u64::MAX));
-                if matches!(filter.blocks, Blocks::Hash(_)) || lo > hi {
-                    Vec::new()
-                } else {
-                    let (logs, _, last) = self.scan_logs(filter, lo, hi)?;
-                    // A scan cut short at `max_logs` or `max_response_bytes`
-                    // leaves the rest to the next poll.
-                    if last < hi {
-                        next = last + 1;
+                let lo = self.number(start).max(from.unwrap_or(0));
+                let hi = self.number(end).min(to.unwrap_or(u64::MAX));
+                match (self.height(lo), self.height(hi)) {
+                    (Some(lo), Some(hi))
+                        if lo <= hi && !matches!(filter.blocks, Blocks::Hash(_)) =>
+                    {
+                        let (logs, _, last) = self.scan_logs(filter, lo, hi)?;
+                        // A scan cut short at `max_logs` or
+                        // `max_response_bytes` leaves the rest to the next
+                        // poll.
+                        if last < hi {
+                            next = last + 1;
+                        }
+                        logs
                     }
-                    logs
+                    _ => Vec::new(),
                 }
             }
             Kind::Blocks => {

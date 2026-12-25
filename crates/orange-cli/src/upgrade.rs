@@ -103,6 +103,20 @@ fn landed(receipt: &Value, what: &str) -> Result<u64, String> {
     quantity(&receipt["blockNumber"])
 }
 
+/// What the chain's block numbers are ahead of its heights, and the head's
+/// height (spec 20 §3.7). A node of a release before `orange_status` is on a
+/// chain without an ancestor, whose block numbers are heights.
+fn heights(rpc: &str) -> Result<(u64, u64), String> {
+    match call(rpc, "orange_status", &json!([])) {
+        Ok(status) => Ok((quantity(&status["base"])?, quantity(&status["height"])?)),
+        Err(e) if e.contains("method not found") => {
+            let head = quantity(&call(rpc, "eth_blockNumber", &json!([]))?)?;
+            Ok((0, head))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Stages `code` and proposes it; see the module documentation.
 ///
 /// # Errors
@@ -138,6 +152,9 @@ pub fn submit(
             "--delay {delay} is below the chain's upgradeDelay of {min_delay} blocks: the kernel refuses such a proposal"
         ));
     }
+    // Receipts count in block numbers, the kernel's activation heights in
+    // heights, which are `base` below them (spec 20 §3.7).
+    let (base, _) = heights(rpc)?;
     let chain_id = quantity(&call(rpc, "eth_chainId", &json!([]))?)?;
     let gas_price = u128::from(quantity(&call(rpc, "eth_gasPrice", &json!([]))?)?);
     let account = json!([data(&sender), "pending"]);
@@ -161,13 +178,13 @@ pub fn submit(
     for (index, hash) in hashes.iter().enumerate() {
         let what = format!("chunk {index}");
         let receipt = wait_receipt(rpc, hash, &what, deadline)?;
-        blocks.push(landed(&receipt, &what)?);
+        blocks.push(landed(&receipt, &what)?.saturating_sub(base));
     }
     let delay = delay.unwrap_or(min_delay).max(1);
     let mut slack = SLACK;
     let mut resent = 0;
     let (proposed_at, activation_height) = loop {
-        let head = quantity(&call(rpc, "eth_blockNumber", &json!([]))?)?;
+        let (_, head) = heights(rpc)?;
         let activation_height = head + delay + slack;
         let propose = Action::Propose {
             code_hash,
@@ -179,14 +196,14 @@ pub fn submit(
         let hash = call(rpc, "eth_sendRawTransaction", &json!([data(&raw)]))?;
         let receipt = wait_receipt(rpc, hash.as_str().unwrap_or_default(), "proposal", deadline)?;
         let reverted = match landed(&receipt, "proposal") {
-            Ok(block) => break (block, activation_height),
+            Ok(block) => break (block.saturating_sub(base), activation_height),
             Err(reverted) => reverted,
         };
         // The kernel takes a proposal only from a block at least `min_delay`
         // (one at the least) before its activation height (spec 13 §3).
         // One that landed too late for that is sent again from the head
         // seen now, with twice the slack; any other revert is final.
-        let block = quantity(&receipt["blockNumber"])?;
+        let block = quantity(&receipt["blockNumber"])?.saturating_sub(base);
         if activation_height >= block + min_delay.max(1) {
             return Err(reverted);
         }
@@ -207,7 +224,7 @@ pub fn submit(
         }
     };
     Ok(format!(
-        "code hash  {}\nstaged     {} chunks ({} bytes) in blocks {}..{}{resent}\nproposed   block {proposed_at}\nactivation {activation_height}",
+        "code hash  {}\nstaged     {} chunks ({} bytes) at heights {}..{}{resent}\nproposed   height {proposed_at}\nactivation {activation_height}",
         data(&code_hash),
         chunks.len(),
         code.len(),
