@@ -230,6 +230,7 @@ interface IOrangeGovernance {
     function setMode(uint8 mode) external;                                           // 0x21175b4a
     function setParams(uint64 votingBlocks, uint64 timelockBlocks, uint64 quorumBps, uint256 deposit) external; // 0x94bc43b4
     function setFeeParams(uint64 denominator, uint64 elasticity, uint64 minBaseFee, address treasury) external; // 0x92106b6c (23 §5)
+    function setBulkLane(address to, bytes4 selector, uint32 maxBytes, uint64 maxGas, uint32 maxTxs, uint32 bodyBlocks) external; // 0x3b98927e (06 §5.2)
     function reject(uint64 id) external;                                             // 0x5044a760
     event ProposalSubmitted(uint64 indexed id, address indexed proposer, address indexed target, bytes data, uint64 votingEnd);
     event Voted(uint64 indexed id, address indexed voter, bool support, uint64 weight);
@@ -240,11 +241,12 @@ interface IOrangeGovernance {
     event ModeSet(uint8 mode);
     event ParamsSet(uint64 votingBlocks, uint64 timelockBlocks, uint64 quorumBps, uint256 deposit);
     event FeeParamsSet(uint64 denominator, uint64 elasticity, uint64 minBaseFee, address treasury);
+    event BulkLaneSet(address to, bytes4 selector, uint32 maxBytes, uint64 maxGas, uint32 maxTxs, uint32 bodyBlocks);
     event CallExecuted(uint64 indexed id, address indexed target, bool success, uint64 gasUsed, bytes output);
 }
 ```
 
-Calldata is a governance call only in its canonical encoding: zero high bytes in every word, `vote`'s `bool` word 0 or 1, `submit`'s offset word 64 and `submitCall`'s 128, the `bytes` argument at most `MAX_PROPOSAL_DATA = 32 768` bytes (room for a mainnet light-client checkpoint, 18 §3.4, within one storage value), padded with zeros to a whole word, and nothing after the arguments.
+Calldata is a governance call only in its canonical encoding: zero high bytes in every word (zero low bytes after `setBulkLane`'s `bytes4`), `vote`'s `bool` word 0 or 1, `submit`'s offset word 64 and `submitCall`'s 128, the `bytes` argument at most `MAX_PROPOSAL_DATA = 32 768` bytes (room for a mainnet light-client checkpoint, 18 §3.4, within one storage value), padded with zeros to a whole word, and nothing after the arguments.
 
 An *action* is the pair `(target, data)` that `submit` carries: calldata to a system address. The actions a proposal may carry, and their tracks:
 
@@ -252,7 +254,7 @@ An *action* is the pair `(target, data)` that `submit` carries: calldata to a sy
 |---|---|---|
 | the governance address | `propose(bytes32,uint64,uint64)` (§3) | normal |
 | the governance address | `cancel(bytes32)` (§3) | **fast** |
-| the governance address | `setGuardian(address)`, `setParams(uint64,uint64,uint64,uint256)`, `setFeeParams(uint64,uint64,uint64,address)` (23 §5) | normal |
+| the governance address | `setGuardian(address)`, `setParams(uint64,uint64,uint64,uint256)`, `setFeeParams(uint64,uint64,uint64,address)` (23 §5), `setBulkLane(address,bytes4,uint32,uint64,uint32,uint32)` (06 §5.2) | normal |
 | the governance address | `setMode(uint8)` | key track only (§9.6) |
 | the governance address | `reject(uint64)` | **fast**; stake track only |
 | the module address (16 §4.2) | `install(address,bytes32,uint64,bytes)` | normal |
@@ -329,7 +331,7 @@ A governance call *can run* in the block at height `h` (for admission, the execu
 | `execute(id)` | never | no value; proposal `id` is open, passed, and `executable_at ≤ h ≤ expires_at` |
 | `veto(id)` | never | the sender is the guardian, no value; proposal `id` is open, on the normal track, and its action is not `setGuardian` |
 | `pause(target)` | never | the sender is the guardian, no value; `target` is the verifier address and the bridge is on (its address holds a module designator) |
-| `setGuardian`, `setMode`, `setParams`, `setFeeParams`, `reject` sent directly | never | never |
+| `setGuardian`, `setMode`, `setParams`, `setFeeParams`, `setBulkLane`, `reject` sent directly | never | never |
 
 A transaction to the module address (16 §4.2) can run only under the key track, from the governance key, with no value and an `install` as calldata. A governance call's gas limit must cover its intrinsic gas plus its *surcharge*: `GOVERNANCE_GAS`, plus `gas` for a `submitCall`, plus the proposal's `gas` for an `execute` of an open proposal that carries a governed call. One whose gas limit is below that is refused at admission with reason 6 (`GAS_TOO_LOW`), before any other check; one that cannot run, to either address, with reason 12 (§2.3).
 
@@ -352,6 +354,7 @@ An action executes against the state at that point in the block, at that block's
 - a bridge action as a call to the native contract at `target` (16 §5) made by the *governance authority*: the governance key under the key track, the governance address itself under the stake track, which is the account the two modules' configuration names as their governance (18 §4.1, §9.6). The module runs sandboxed with `ACTION_GAS = 2^26` VM gas of the kernel's own, with no value, and its writes are applied if it returns; a module that reverts, fails or is not there (the bridge is off, or the light client's gate is not yet active) fails the action. Nothing is charged to anyone beyond the surcharge: the actions are bounded by the voting and by the proposal bound.
 - `reject(id)` prunes proposal `id`, its deposit returned, and fails unless it is open and on the normal track;
 - `setGuardian(guardian)` records the guardian (zero: none) and emits `GuardianSet`; `setParams(voting, timelock, quorum, deposit)` fails unless `voting ≥ 1` and `1 ≤ quorum ≤ 10 000`, else records the rules under the mode in force and emits `ParamsSet`; `setFeeParams` fails unless its parameters are workable (23 §2), else records them, in force from the next block, and emits `FeeParamsSet` (23 §5); `setMode` is §9.6's.
+- `setBulkLane(to, selector, maxBytes, maxGas, maxTxs, bodyBlocks)` sets the bulk lane (06 §5.2), in force from the next block, and emits `BulkLaneSet` with its arguments. It fails, changing nothing, unless `to` is no system address (§9.2), `131 072 ≤ maxBytes ≤ 524 288` (one transaction of the longest a pool takes, 14 §2, and half of what a leader takes), `21 000 ≤ maxGas ≤ 15 000 000` (what any transaction needs, and half the block gas limit), `1 ≤ maxTxs ≤ max_txs / 4`, rounded down, with the chain's `max_txs`, and `bodyBlocks ≥ 1 024` (as long as nodes keep past states and proposals by default, 20 §5.1, 22 §8.1). With `to` zero it removes the lane, whatever the other arguments, and emits `BulkLaneSet` with every argument zero; the bodies that wait to be cut still are.
 
 A **governed call** runs as a transaction from the governance address to `target` with `value`, calldata `data` and gas limit `gas`, at a gas price of zero, without a nonce check, against the state at that point in the block (the governance address's nonce counts up like any caller's). It needs `value` from what the governance address holds beyond the deposits of the open proposals, counted after the executed one is pruned; if it holds less, the call does not run and `CallExecuted` reports failure with `gasUsed` 0. Otherwise the call's state changes stand if it succeeds and are undone, value transfer included, if it reverts, halts or runs out of gas. `gasUsed` is the gas the call used, intrinsic gas included (0 for a call that cannot start, such as one whose `gas` is below its intrinsic gas); it adds to the gas used of the transaction that ran it, is charged to that transaction's sender at its price and routed like every fee (23 §4), as the surcharge is. The sender pays for the call's whole `gas` at that price before the call runs, as a transaction buys its gas up front, and gets back what the call did not use, so that a call that spends the sender's balance cannot leave its gas unpaid; a sender that holds less than that has the call not run, and `CallExecuted` reports failure with `gasUsed` 0. `output` is the call's return or revert data, at most its first `MAX_CALL_OUTPUT = 1 024` bytes. A message call that reaches the governance address from the target, or from anything the target calls, is a plain transfer to an account without code (§2), so a governed call cannot act through governance again.
 

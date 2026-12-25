@@ -4,7 +4,7 @@
 
 A file is stored in chunks of up to 64 KiB in chain state and addressed only by the hash of its content. Two parts share the work: a contract, the *gateway*, which decides who may store what, for how long and at what price, and the kernel module `file-store`, which keeps the bytes and decides nothing.
 
-This document specifies the id of a file and the proofs of its chunks (§2), the module (§3), what its calls cost (§4), and `FileStorage`, the gateway (§5). A chain may install the module for a gateway of its own. It does not specify a share of each block for uploads, which does not exist in this version. A chain SHOULD NOT open file storage to the public before it has one, because uploads could crowd out other transactions, and because the kernel never removes a transaction's raw bytes from state: where it stored them, an upload's calldata outlives the file. (This kernel version stores only raw transactions of up to 65 536 bytes, one storage value, so not those that carry a full chunk.)
+This document specifies the id of a file and the proofs of its chunks (§2), the module (§3), what its calls cost (§4), and `FileStorage`, the gateway (§5). A chain may install the module for a gateway of its own. The share of each block that uploads get is the bulk lane's (06 §5.2), which governance sets for the gateway's `put`. A chain SHOULD NOT open file storage to the public before it has one, because uploads could crowd out other transactions, and because without a lane the kernel never removes a transaction's raw bytes from state: an upload's calldata outlives the file.
 
 The constants, the id functions and the module's calls are in `orange_abi::files`; the module is `guest/modules/file-store`; the gateway's contracts are in `contracts/files`.
 

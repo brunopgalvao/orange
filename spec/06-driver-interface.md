@@ -102,7 +102,7 @@ struct Genesis     { chain_id: u64, fee_schedule: bytes, modules: vec<ModuleInst
 struct ModuleInstall { address: [20], code_hash: [32], capabilities: u64, init: bytes }
 ```
 
-`header`, `txs`, `receipts`, `participation`, `fee_params`, and `validators` are opaque to this document; the kernel defines them (for a Type 2 kernel, `txs` are RLP-encoded Ethereum transactions and `receipts` Ethereum receipts). `kernel_stf_validate_tx` implements the reserve-balance admission rule against the state as of `height − exec_lag_k`; `kernel_stf_execute_block` executes against the state produced by the previous executed block and returns the root the driver places in the header of block `height + exec_lag_k`; for the reference kernel that is the state commitment of 10, as `storage_commit` reports it during the block. The reference kernel asks for it after recording the evidence the block carries (08 §9) and writing the block's receipts, and before storing the header, its hash index, the height and the last hash, so the root covers the block's evidence records and transactions but not that bookkeeping, which the next block's root covers; a block with neither transactions, nor newly kept evidence, nor writes by kernel module hooks (16 §7) commits to the state the block before left. A proof against a header therefore comes from the state as it was when the kernel asked for the root, not the state after the block.
+`header`, `txs`, `receipts`, `participation`, `fee_params`, and `validators` are opaque to this document; the kernel defines them (for a Type 2 kernel, `txs` are RLP-encoded Ethereum transactions and `receipts` Ethereum receipts). `kernel_stf_validate_tx` implements the reserve-balance admission rule against the state as of `height − exec_lag_k`; `kernel_stf_execute_block` executes against the state produced by the previous executed block and returns the root the driver places in the header of block `height + exec_lag_k`; for the reference kernel that is the state commitment of 10, as `storage_commit` reports it during the block. The reference kernel asks for it after recording the evidence the block carries (08 §9) and writing the block's receipts, and before storing the header, its hash index, the height and the last hash, so the root covers the block's evidence records and transactions but not that bookkeeping, which the next block's root covers; a block with neither transactions, nor newly kept evidence, nor writes by kernel module hooks (16 §7), and at which no bodies fall due (§5.2), commits to the state the block before left. A proof against a header therefore comes from the state as it was when the kernel asked for the root, not the state after the block.
 
 ### 5.1 Validation ahead of the state
 
@@ -111,6 +111,49 @@ A mempool holds transactions that cannot run yet because others of the same send
 The host computes `ahead` from its pool. For a transaction with nonce `n` from a sender whose account nonce is `s`: when `n > s`, `nonces = n − s` and `reserved` is the saturating sum of the costs of the pool's transactions of that sender with nonces in `[s, n)`; otherwise both are zero, and a transaction with `n < s` is rejected for its nonce.
 
 The kernel cannot check what `ahead` claims and does not need to. Only admission reads it: `kernel_stf_execute_block` checks every transaction against the state the transactions before it in the block left, and the reference kernel's `kernel_stf_build_block` checks it against its sender's account as the transactions it selected before leave it, their nonces and worst-case costs. Neither that builder nor the reference driver, which proposes the host pool's order (14 §3), runs code, so neither foresees all that earlier transactions do to other accounts. An EIP-7702 authorization moves its authority's nonce: the pool's take leaves out the authority's transactions after it (14 §3), `kernel_stf_build_block` does not. A delegated account's code can spend its balance, or create a contract and so move its nonce, during another sender's transaction, which neither foresees. A transaction selected after such a change cannot run: the block records it with the failed receipt of codex ADR 0022, and nothing else changes. A host that reports `ahead` wrongly admits transactions that will not run, or refuses ones that would; it cannot make a block invalid or change what a valid block does. The reference kernel's `reason` codes for a rejection are those of `orange_abi::chain::reason`.
+
+### 5.2 The bulk lane
+
+The *bulk lane* is a hard share of every block for the calls of one function of one contract, such as the upload of a file's chunk (24 §5), and the removal of those transactions' calldata from state some blocks later. A chain has no lane until governance sets one (`setBulkLane`, 13 §9.5); until then every rule here is void and the kernel reads one absent key a block for it.
+
+```
+struct BulkLane  { to: [20], selector: [4], max_bytes: u32, max_gas: u64, max_txs: u32, body_blocks: u32 }
+struct DueBodies { height: u64, hashes: vec<[32]> }
+```
+
+| Key | Value |
+|---|---|
+| `bulk/lane` | `BulkLane`; absent on a chain that never had a lane, and with every field zero once the lane was removed |
+| `bulk/due/` ‖ height (big-endian u64) | `vec<DueBodies>`, the blocks whose lane transactions' bodies are cut at that height, each with the hashes it listed; past one storage value it is kept in pieces (15 §7.1) |
+
+Both are committed keys (10 §2), so a snapshot (22 §7) carries the cuts still to make, and a kernel upgrade leaves them to the next kernel.
+
+**Lane transactions.** A transaction of any type is a *lane transaction* when its `to` is the lane's `to` and its calldata starts with the lane's `selector`. What a contract calls while a transaction runs is never one: a contract that must not be reached around the lane checks that its caller is the transaction's sender and has no code, as `FileStorage` does (24 §5).
+
+**The limits.** The lane in force during a block is the one the block before left: a `setBulkLane` in block `h` counts from `h + 1`. Over the lane transactions of a block that *ran*, reverted ones included, the raw bytes sum to at most `max_bytes`, the gas limits to at most `max_gas`, and their number is at most `max_txs`. A lane transaction that would pass any of the three cannot run. It is treated as every other transaction that cannot (20 §3.2): no nonce, balance, authorization or fee changes; the block records it with a failed receipt, or not at all if it has a receipt already; and a later block may run it. It uses nothing of the lane, and neither does one that cannot run for another reason, so a smaller one after it may still fit. `kernel_stf_build_block` leaves out what would pass a limit.
+
+Voters do not check the lane, as they check no other rule that needs the state: a leader that proposes more than fits wastes its own block, whose excess does not run.
+
+**The cut.** At the end of the block at height `h`, after everything else the block does and before the state commitment:
+
+1. the lane transactions the block recorded, run or not, are added as one `DueBodies` of height `h` to the list at `h + body_blocks`, by the lane in force during the block;
+2. the first `CUT_BLOCKS` = 2 entries of the list at `h` are cut and the list is deleted; entries past those two go, in order, in front of the list at `h + 1`.
+
+Two blocks' bodies fall due together only when governance lowered `body_blocks`, and the bound keeps the work of a block to what two blocks could list, whatever it did. To cut an entry is to replace, for each hash whose receipt has the entry's height, the raw transaction in state by its stub. A receipt of another height means a later block recorded the transaction again: its body falls due with that block. The cut deletes every piece of the body before it writes the stub, which goes in pieces itself where a long access list makes it longer than one value.
+
+The cut of two blocks that each list 17 000 small lane transactions, more bytes than a proposal may have (08 §5), took 960 574 479 VM gas, under 3% of the block's kernel gas (19 §5.1) and less than half of what listing one of them took; of two blocks full of long access lists 179 873 719, and of two full of calldata at most 14 057 641 (measured on 2026-12-25 on the native backend).
+
+```
+stub = 0x7F ‖ input_len (little-endian u32) ‖ the raw transaction with its calldata cut to the first 4 bytes
+```
+
+`input_len` is the length of the whole calldata, and the RLP lengths are those of the shortened transaction. The stub keeps every other field, the signature, the access list and the authorizations included. A transaction whose stub would not be shorter than itself stays whole. No transaction starts with `0x7F`, but a leader can have bytes recorded that are no transaction: what is stored is a stub only if it starts with `0x7F` and its `keccak256` is not the hash it is stored under.
+
+The cut happens whatever became of the lane since: changing or removing it leaves the lists as they are. Receipts, headers, `transactionsRoot` and the block's list of hashes never change; a proof of the calldata against `transactionsRoot` stays valid for whoever kept the bytes. 20 §3.6 says what a node answers once a body is gone.
+
+The query `bulk_lane` takes nothing and returns the `BulkLane` in force after the last block, with status 1 when there is none.
+
+Limits of this version: a leader's take from its pool does not count the lane, so an honest leader can propose more lane transactions than fit, which are then recorded as failed at no charge to their senders and must be sent again. Governance SHOULD NOT set a lane before the nodes of the chain take their pool's transactions by it.
 
 ## 6. Faults and resource limits
 
