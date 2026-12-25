@@ -3,23 +3,35 @@
 //! the upgrade address; the host prepares it ahead of time and switches at
 //! exactly the activation height, on one node and across four validators,
 //! keeping chain state, finality and the driver's state; a validator that
-//! crashes across the activation height catches up through it; and a switch
-//! that cannot complete halts the node.
+//! crashes across the activation height catches up through it; a switch
+//! that cannot complete halts the node; and a chain with history, started
+//! on a kernel of an earlier source, moves to the current one.
 
 mod support;
 
-use orange_abi::chain::{BlockHeader, Receipt, SimplexState, reason};
+use orange_abi::bridge::{self, FinalityProof};
+use orange_abi::chain::{BlockHeader, GenesisParams, Receipt, SimplexState, reason};
+use orange_abi::codec::Seq;
+use orange_abi::governance::{
+    self as gov, Call, GOVERNANCE_ADDRESS, GovernanceParams, ProposalView, mode, status,
+};
+use orange_abi::rotation::{self, Handoff};
+use orange_abi::staking::{
+    self, Delegation, DelegationEntry, GWEI, KeySetRecord, STAKING_ADDRESS, StakingAction,
+    StakingStatus, epoch_of,
+};
 use orange_abi::types::{Block, Effect, Genesis, MigrateArgs};
 use orange_abi::{Decode, Encode};
 use orange_host::hash::keccak256;
-use orange_node::{Node, NodeConfig, NodeError, Sim, SubmitError, Switch};
+use orange_node::{Node, NodeConfig, NodeError, Sim, StoreConfig, SubmitError, Switch};
+use orange_scratch::Scratch;
 use orange_upgrade::action::{cancelled_log, proposed_log};
 use orange_upgrade::{Action, EnactedUpgrade, UPGRADE_ADDRESS, gate, query};
 use orange_vm::host::Capability;
 use orange_vm::status::Termination;
 use support::{
-    SLOT_MS, STAGE_GAS, Wallet, alice, genesis, governance, governed, include, keys, run_until,
-    stage_actions, tiny_kernel, v1, v2,
+    CHAIN_ID, SLOT_MS, STAGE_GAS, Wallet, alice, genesis, governance, governed, include, keys,
+    run_until, stage_actions, staking_genesis, tiny_kernel, v1, v2,
 };
 
 const ETHER: u128 = support::ETHER;
@@ -673,4 +685,418 @@ fn a_failed_upgrade_proposed_again_alerts_again() {
             "no runnable kernel at height {h}: {alert}"
         )))
     );
+}
+
+/// The kernel a live chain runs: `kernel.elf` as committed in 84cb5c1, the
+/// first whose proposal hash is today's (spec 08 §4), as the module such a
+/// chain started from. `tools/build-guest.sh` never rebuilds it. That is
+/// the point: a change to the kernel that a running chain cannot switch to
+/// (a record it no longer reads, a message it no longer takes) fails
+/// [`a_chain_moves_from_an_older_kernel_to_the_current_one`], and is to be
+/// fixed, by reading the old form too or by a gate, not by a new fixture.
+///
+/// Only when a break is deliberate, because no chain is live, is the
+/// fixture obsolete. Then, in the commit that breaks:
+///
+/// 1. build the guests, and replace it with the kernel that breaks:
+///    `cargo run --release -p orange-recompile -- \
+///    crates/orange-node/tests/fixtures/kernel.elf \
+///    crates/orange-node/tests/fixtures/kernel_running.orange`;
+/// 2. name here the commit it is built from and why the old one had to go.
+///
+/// Once a chain is live, this is the kernel that chain runs, and never one
+/// it does not.
+const RUNNING: &[u8] = include_bytes!("fixtures/kernel_running.orange");
+
+const COUNTER: &str = include_str!("fixtures/Counter.bin");
+
+fn unhex(s: &str) -> Vec<u8> {
+    let digits = s.trim().as_bytes();
+    digits
+        .chunks(2)
+        .map(|b| u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap())
+        .collect()
+}
+
+/// `selector(signature)` and one word.
+fn calldata(signature: &str, value: u8) -> Vec<u8> {
+    [
+        &keccak256(signature.as_bytes())[..4],
+        &gov::word(value.into()),
+    ]
+    .concat()
+}
+
+fn staking_status(node: &mut Node) -> StakingStatus {
+    let r = node.query(staking::query::STAKING, &[]).unwrap();
+    StakingStatus::from_bytes(&r.body).unwrap()
+}
+
+fn active_key(node: &mut Node) -> Option<KeySetRecord> {
+    staking_status(node).active
+}
+
+fn proposal(node: &mut Node, id: u64) -> Option<ProposalView> {
+    let r = node.query(gov::query::PROPOSAL, &id.to_bytes()).unwrap();
+    (r.status == 0).then(|| ProposalView::from_bytes(&r.body).unwrap())
+}
+
+/// The delegation of `account`, which has one.
+fn delegation(node: &mut Node, account: &[u8; 20]) -> Delegation {
+    let r = node.query(staking::query::DELEGATIONS, account).unwrap();
+    let entries = Seq::<DelegationEntry>::from_bytes(&r.body).unwrap();
+    entries.0[0].delegation.clone()
+}
+
+/// The threshold certificate `node` stored for `height`, checked under the
+/// group key of `keys` it names; its key set, or `None` without one.
+fn certified_by(node: &mut Node, height: u64, keys: &[KeySetRecord]) -> Option<u64> {
+    let r = node
+        .query(bridge::query::FINALITY_PROOF, &height.to_bytes())
+        .unwrap();
+    let proof = (r.status == 0).then(|| FinalityProof::from_bytes(&r.body).unwrap())?;
+    let cert = orange_bls::certificate::CertificateV2::from_bytes(&proof.certificate).unwrap();
+    let key = keys.iter().find(|k| k.id == cert.key_id).unwrap();
+    assert!(cert.verify(CHAIN_ID, &group_key(key)), "height {height}");
+    Some(cert.key_id)
+}
+
+fn group_key(set: &KeySetRecord) -> orange_bls::PublicKey {
+    orange_bls::PublicKey::from_bytes(set.key_set[..96].try_into().unwrap()).unwrap()
+}
+
+/// Every header up to the lowest head, the same on every node: the state
+/// roots and, through the parents' hashes, everything else.
+fn agreed_headers(sim: &mut Sim) -> Vec<BlockHeader> {
+    let heads: Vec<u64> = sim
+        .nodes
+        .iter_mut()
+        .map(|n| n.block_number().unwrap())
+        .collect();
+    let lowest = *heads.iter().min().unwrap();
+    let mut chains = sim.nodes.iter_mut().map(|n| {
+        (1..=lowest)
+            .map(|h| n.block_by_number(h).unwrap().unwrap())
+            .collect::<Vec<_>>()
+    });
+    let first = chains.next().unwrap();
+    for (i, chain) in chains.enumerate() {
+        assert_eq!(chain, first, "node {} disagrees with node 0", i + 1);
+    }
+    first
+}
+
+/// Runs the network until every node in `live` has finalized `height`.
+fn sim_finalize(sim: &mut Sim, live: &[usize], height: u64) {
+    let reached = sim
+        .run_until(400 * SLOT_MS, |s| {
+            live.iter()
+                .all(|&i| s.nodes[i].finalized_height().unwrap() >= height)
+        })
+        .unwrap();
+    assert!(reached, "{height}: {:?}", sim.finalized_heights().unwrap());
+}
+
+/// A chain with history and work under way, on the kernel [`RUNNING`], moves
+/// to the current source: what the old kernel stored the new one reads and
+/// carries on with, while one validator is down across the switch.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn a_chain_moves_from_an_older_kernel_to_the_current_one() {
+    const EPOCH: u64 = 8;
+    let validators = keys(4);
+    let mut genesis = staking_genesis(&validators);
+    let mut params = GenesisParams::from_bytes(&genesis.params).unwrap();
+    params.staking.epoch_blocks = EPOCH;
+    params.staking.dkg_phase_blocks = 2;
+    params.upgrades = governed(2, 0);
+    params.governance = GovernanceParams {
+        mode: mode::KEY,
+        voting_blocks: 40,
+        timelock_blocks: 2,
+        quorum_bps: 5_000,
+        deposit: ETHER,
+    };
+    genesis.params = params.to_bytes();
+    let template = NodeConfig {
+        now_ms: 10_000,
+        ..NodeConfig::default()
+    };
+    // Validators 0 and 3, which restart, keep their chain on disk; four
+    // disks would spend most of the test's time on syncs.
+    let dirs = ["older-0", "older-3"].map(|name| Scratch::new("node-upgrade", name));
+    let disk = |i: usize| StoreConfig::Disk(dirs[i].to_path_buf());
+    let memory = StoreConfig::default;
+    let stores = [disk(0), memory(), memory(), disk(1)];
+    let mut sim =
+        Sim::with_stores(RUNNING, &genesis, &validators, 0, &template, 30, &stores).unwrap();
+    let (all, live) = ([0, 1, 2, 3], [0, 1, 2]);
+    let (key, alice, bob) = (governance(), alice(), Wallet::new(2));
+    let val: Vec<Wallet> = validators
+        .iter()
+        .map(|k| Wallet::from_key(k.clone()))
+        .collect();
+    let governs = |w: &Wallet, nonce: u64, call: &Call| {
+        w.tx(nonce, GOVERNANCE_ADDRESS, 0, STAGE_GAS, &call.encode())
+    };
+    let stakes = |w: &Wallet, nonce: u64, value: u128, action: &StakingAction| {
+        w.tx(nonce, STAKING_ADDRESS, value, 200_000, &action.encode())
+    };
+
+    // History under the old kernel: a contract, a transfer, a transaction
+    // longer than one storage value, a delegation, and the upload. The
+    // delegation leaves validator 0 so much stake that any quorum with it
+    // holds a threshold of the key's shares, rounded down as they are (spec
+    // 15 §6.8), and no quorum forms without it.
+    let init = [&unhex(COUNTER)[..], &gov::word(5)].concat();
+    let behind = val[0].address;
+    let mut old: Vec<Vec<u8>> = vec![
+        alice.create(0, 3_000_000, &init),
+        alice.tx(1, bob.address, ETHER, 21_000, &[]),
+        alice.tx(2, bob.address, 1, 4_500_000, &vec![0; 100_000]),
+        stakes(
+            &alice,
+            3,
+            1_200 * GWEI,
+            &StakingAction::Delegate { validator: behind },
+        ),
+    ];
+    let code = v2();
+    let code_hash = keccak256(code);
+    for (nonce, action) in (0..).zip(stage_actions(code)) {
+        old.push(key.action(nonce, &action));
+    }
+    for raw in &old {
+        assert_eq!(sim_include(&mut sim, &all, raw).status, 1);
+    }
+    let contract = sim.nodes[0]
+        .receipt(&keccak256(&old[0]))
+        .unwrap()
+        .unwrap()
+        .contract
+        .unwrap();
+    old.push(alice.tx(4, contract, 0, 100_000, &calldata("increment(uint256)", 1)));
+    let receipt = sim_include(&mut sim, &all, &old[old.len() - 1]);
+    assert_eq!((receipt.status, receipt.logs.0.len()), (1, 1));
+    let mut nonce = u64::try_from(stage_actions(code).len()).unwrap();
+
+    // The upgrade activates inside a DKG run: two blocks after its first
+    // phase, with messages of the run on the chain and none of its key.
+    let mut h = sim.nodes[0].block_number().unwrap() + 14;
+    while h % EPOCH != 3 {
+        h += 1;
+    }
+    let mut send = |sim: &mut Sim, live: &[usize], raw: Vec<u8>| {
+        let receipt = sim_include(sim, live, &raw);
+        assert_eq!(receipt.status, 1, "at {}", receipt.height);
+        old.push(raw);
+        receipt
+    };
+    send(&mut sim, &all, key.action(nonce, &propose(code_hash, h)));
+    nonce += 1;
+    // The key hands governance to the stake, and a validator proposes a call.
+    let switch = Call::Submit {
+        target: GOVERNANCE_ADDRESS,
+        data: Call::SetMode { mode: mode::STAKE }.encode(),
+    };
+    send(&mut sim, &all, governs(&key, nonce, &switch));
+    let submit = Call::SubmitCall {
+        target: contract,
+        value: 0,
+        gas: 100_000,
+        data: calldata("increment(uint256)", 7),
+    };
+    let submitted = send(&mut sim, &all, governs(&val[0], 0, &submit)).height;
+    // Validators 0 and 3 vote, and a delegator against its validator, 0; it
+    // then takes back a third of its stake, which is unbonding across the
+    // switch.
+    let vote = |support: bool| Call::Vote { id: 1, support };
+    send(&mut sim, &all, governs(&val[0], 1, &vote(false)));
+    send(&mut sim, &all, governs(&val[3], 0, &vote(true)));
+    send(&mut sim, &all, governs(&alice, 5, &vote(true)));
+    let undelegate = StakingAction::Undelegate {
+        validator: behind,
+        amount: 400 * GWEI,
+    };
+    let undelegated = send(&mut sim, &all, stakes(&alice, 6, 0, &undelegate)).height;
+    let unbonding = Delegation {
+        stake: 800 * GWEI,
+        unbonding: 400 * GWEI,
+        release_epoch: epoch_of(undelegated, EPOCH) + 5,
+    };
+    assert_eq!(delegation(&mut sim.nodes[0], &alice.address), unbonding);
+    let open = proposal(&mut sim.nodes[0], 1).unwrap();
+    assert_eq!((open.yes, open.no, open.total), (1_800, 1_000, 4_800));
+    assert_eq!((open.votes.0.len(), open.delegators.0.len()), (2, 1));
+    assert_eq!(open.proposal.voting_end, submitted + 40);
+
+    // Validator 3 goes down with the upgrade pending. What the others hold
+    // now is what they must still serve afterwards.
+    let before = agreed_headers(&mut sim);
+    assert!((before.len() as u64) < h, "the switch came too soon");
+    let receipts: Vec<Receipt> = old
+        .iter()
+        .map(|raw| sim.nodes[0].receipt(&keccak256(raw)).unwrap().unwrap())
+        .collect();
+    sim.crash(3);
+    let reached = sim
+        .run_until(100 * SLOT_MS, |s| s.nodes[0].kernel_hash() == code_hash)
+        .unwrap();
+    assert!(reached, "{:?}", sim.finalized_heights().unwrap());
+    let old_key = active_key(&mut sim.nodes[0]).unwrap();
+    assert!(old_key.id < epoch_of(h, EPOCH), "the run was over by {h}");
+    let view = proposal(&mut sim.nodes[0], 1).unwrap();
+    assert_eq!(view, open, "the new kernel reads the open proposal alike");
+
+    // The others vote under the new kernel.
+    for i in [1, 2] {
+        let receipt = sim_include(&mut sim, &live, &governs(&val[i], 0, &vote(true)));
+        assert_eq!(receipt.status, 1);
+        assert!(receipt.height > h);
+    }
+    // Validator 3 comes back from its disk with the old kernel, executes
+    // through `h`, switches there and catches up.
+    sim.revive(3, RUNNING, &genesis).unwrap();
+    assert_ne!(sim.nodes[3].kernel_hash(), code_hash);
+    let head = sim.nodes[0].finalized_height().unwrap();
+    sim_finalize(&mut sim, &all, head + 2);
+    for (i, node) in sim.nodes.iter_mut().enumerate() {
+        let switches: Vec<Switch> = node
+            .upgrades()
+            .switches
+            .iter()
+            .map(|s| Switch {
+                held: 0,
+                ..s.clone()
+            })
+            .collect();
+        let switch = Switch {
+            height: h,
+            code_hash,
+            from_version: 1,
+            to_version: 2,
+            held: 0,
+        };
+        assert_eq!(switches, [switch], "node {i}");
+        assert!([h - 1, h, h + 1].iter().all(|f| node.finalized.contains(f)));
+        assert_eq!(node.kernel_version().unwrap(), 2, "node {i}");
+    }
+    agreed_headers(&mut sim);
+
+    // The vote ends: every ballot counts, whichever kernel took it.
+    sim_finalize(&mut sim, &all, open.proposal.executable_at - 1);
+    for node in &mut sim.nodes {
+        let p = proposal(node, 1).unwrap().proposal;
+        assert_eq!(
+            (p.status, p.yes, p.no, p.total),
+            (status::PASSED, 3_800, 1_000, 4_800)
+        );
+    }
+    let execute = governs(&bob, 0, &Call::Execute { id: 1 });
+    let receipt = sim_include(&mut sim, &all, &execute);
+    assert_eq!(
+        (receipt.status, &receipt.logs.0[0]),
+        (1, &gov::executed_log(1))
+    );
+    for node in &mut sim.nodes {
+        assert_eq!(
+            node.storage(&contract, &[0; 32]).unwrap(),
+            gov::word(5 + 1 + 7)
+        );
+        assert_eq!(proposal(node, 1), None);
+    }
+
+    // The run that spans the switch makes its key, which the old kernel's
+    // hands off to; so does a run all of the new kernel's, and blocks are
+    // certified under its key.
+    let rotated = sim
+        .run_until(200 * SLOT_MS, |s| {
+            s.nodes
+                .iter_mut()
+                .all(|n| active_key(n).unwrap().id > epoch_of(h, EPOCH))
+        })
+        .unwrap();
+    assert!(rotated, "{:?}", sim.finalized_heights().unwrap());
+    let r = sim.nodes[3]
+        .query(rotation::query::HANDOFF, &old_key.id.to_bytes())
+        .unwrap();
+    assert_eq!(r.status, 0);
+    let handoff = Handoff::from_bytes(&r.body).unwrap();
+    assert!(handoff.height > h && handoff.to == epoch_of(h, EPOCH));
+    let signature =
+        orange_bls::Signature::from_bytes(&handoff.signature.clone().try_into().unwrap()).unwrap();
+    assert!(group_key(&old_key).verify(&handoff.message(CHAIN_ID), &signature));
+    let new_key = active_key(&mut sim.nodes[0]).unwrap();
+    let next = sim.nodes[0].finalized_height().unwrap() + 2;
+    let sets = [old_key.clone(), new_key.clone()];
+    let certified = sim
+        .run_until(40 * SLOT_MS, |s| {
+            certified_by(&mut s.nodes[0], next, &sets) == Some(new_key.id)
+        })
+        .unwrap();
+    assert!(certified, "block {next} under key set {}", new_key.id);
+    for height in [h - 1, h] {
+        let by = certified_by(&mut sim.nodes[0], height, &sets);
+        assert_eq!(by, Some(old_key.id), "height {height}");
+    }
+
+    // Validators 0 and 3 stop, and with them the chain. Each restarts from
+    // its disk, given the genesis kernel, and the chain goes on under the
+    // new one.
+    let heads = sim.finalized_heights().unwrap();
+    let restarted = [0, 3];
+    for i in restarted {
+        sim.crash(i);
+    }
+    sim.advance(5 * SLOT_MS).unwrap();
+    for i in restarted {
+        sim.revive(i, RUNNING, &genesis).unwrap();
+        assert_eq!(sim.nodes[i].kernel_hash(), code_hash, "node {i}");
+        assert_eq!(sim.nodes[i].finalized_height().unwrap(), heads[i]);
+    }
+    sim_finalize(&mut sim, &all, heads.iter().max().unwrap() + 3);
+
+    // The stake unbonded before the switch is released on time.
+    assert_eq!(delegation(&mut sim.nodes[0], &alice.address), unbonding);
+    sim_finalize(&mut sim, &all, unbonding.release_epoch * EPOCH + 1);
+    let balance = sim.nodes[0].account(&alice.address).unwrap().balance;
+    let receipt = sim_include(
+        &mut sim,
+        &all,
+        &stakes(&alice, 7, 0, &StakingAction::Withdraw),
+    );
+    assert_eq!(receipt.status, 1);
+    for node in &mut sim.nodes {
+        assert_eq!(
+            node.account(&alice.address).unwrap().balance,
+            balance + 400 * GWEI
+        );
+    }
+
+    // What the old kernel wrote reads back from every node as it was.
+    let headers = agreed_headers(&mut sim);
+    assert_eq!(headers[..before.len()], before);
+    for (i, node) in sim.nodes.iter_mut().enumerate() {
+        for (raw, receipt) in old.iter().zip(&receipts) {
+            let hash = keccak256(raw);
+            assert_eq!(
+                node.receipt(&hash).unwrap().as_ref(),
+                Some(receipt),
+                "node {i}"
+            );
+            assert_eq!(
+                node.transaction(&hash).unwrap().as_ref(),
+                Some(raw),
+                "node {i}"
+            );
+        }
+        assert!(
+            staking_status(node)
+                .records
+                .0
+                .iter()
+                .all(|r| !r.record.jailed)
+        );
+        assert!(node.evidence(0).unwrap().is_empty(), "node {i}");
+    }
 }
