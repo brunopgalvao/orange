@@ -78,6 +78,7 @@
 pub mod bridge;
 pub mod ceremony;
 pub mod client;
+pub mod complaints;
 pub mod devnet;
 pub mod doctor;
 pub mod fees;
@@ -151,7 +152,7 @@ pub const USAGE: &str = "usage:
   orange snapshot export --data-dir <dir> --out <file> [--epoch <n>] | verify --snapshot <file> --genesis <genesis.json> [--trust-key <id>:<0x 96 bytes> | <0x 96 bytes>] | import --snapshot <file> --data-dir <dir> --kernel <kernel> --genesis <genesis.json> [--trust-key <id>:<0x 96 bytes> | <0x 96 bytes>] | trust-key --rpc <addr,...>
   orange gov  submit <target> <0x calldata> | vote <id> yes|no | execute <id> | veto <id> | pause <target> | set-guardian <address> | set-mode stake | set-params <voting> <timelock> <quorumBps> <deposit> | set-fee-params <denominator> <elasticity> <minBaseFee> <treasury|burn> | set-bulk-lane <to> <0x selector> <maxBytes> <maxGas> <maxTxs> <bodyBlocks> | set-bulk-lane none
   orange file id --file <path> | put --file <path> --storage <address> --key-file <path> [--rpc 127.0.0.1:8545] [--periods 1] [--auto-renew] [--window 32] [--timeout <s>] | get --id <0x file id> --storage <address> --out <path> [--rpc 127.0.0.1:8545]
-  orange doctor [--rpc 127.0.0.1:8545] [--max-head-age <s>] [--max-finality-lag <blocks>] [--min-peers <n>] [--max-mempool <txs>] [--max-call-ms <ms>]
+  orange doctor [--rpc 127.0.0.1:8545] [--max-head-age <s>] [--max-finality-lag <blocks>] [--min-peers <n>] [--max-mempool <txs>] [--max-call-ms <ms>] [--min-disk-free <MiB>]
   orange upgrade --kernel <kernel.elf|kernel.orange> (--key <64 hex> | --key-file <path>) [--rpc 127.0.0.1:8545] [--delay <blocks>] [--required-gates <g,g,...>] [--timeout <s>]
   orange devnet init --dir <dir> --kernel <kernel.elf|kernel.orange> [--validators 4] [--chain-id 1337] [--slot-ms 400] [--epoch-blocks 20] [--dkg-phase-blocks 5] [--upgrade-delay 2] [--host 127.0.0.1] [--p2p-port 30301] [--rpc-port 8545] [--seed <64 hex>] [--governance-key <64 hex>] [--force]
   orange devnet up --dir <dir> [--blocks <n>]
@@ -693,11 +694,37 @@ pub fn run_until(
     }
 }
 
-/// Prints a node error; the process keeps running, and answers queries even
-/// when the error halted the node (spec 06 §6, §7.5).
-fn report(result: Result<(), orange_node::NodeError>) {
-    if let Err(e) = result {
-        eprintln!("node error: {e}");
+/// What a running node has said in its log.
+#[derive(Default)]
+struct Reports {
+    complaints: complaints::Complaints,
+    refused_since: Option<Instant>,
+    switches: usize,
+    sync_alert: Option<String>,
+}
+
+impl Reports {
+    /// Prints a node error, one that goes on ever more rarely; the process
+    /// keeps running, and answers queries even when the error halted the
+    /// node (spec 06 §6, §7.5). One of the disk comes with its way out.
+    fn error(&mut self, result: Result<(), orange_node::NodeError>, node: &orange_node::Node) {
+        if let Err(e) = result {
+            let alert = matches!(e, orange_node::NodeError::Store(_)).then(|| node.write_alert());
+            let why = alert.flatten().unwrap_or_else(|| e.to_string());
+            let text = format!("node error: {why}");
+            self.complaints
+                .hear(text, Instant::now(), &mut std::io::stderr());
+        }
+    }
+
+    /// Prints what changed since the last turn: whether the disk takes
+    /// writes again, kernel switches, and the sync alert.
+    fn turn(&mut self, node: &orange_node::Node) {
+        let (now, log) = (Instant::now(), &mut std::io::stderr());
+        let alert = node.write_alert();
+        complaints::report_writes(alert.as_deref(), &mut self.refused_since, now, log);
+        report_switches(node, &mut self.switches);
+        report_sync_alert(node.sync_alert(), &mut self.sync_alert, log);
     }
 }
 
@@ -1235,8 +1262,7 @@ pub(crate) fn run_inner(
     let mut rpc = rpc_for(node, args, command);
     let listener = bind_rpc(rpc_addr, command, (chain_id, &chain_name), key.as_ref())?;
     let mut last_tick = Instant::now();
-    let mut switches_seen = 0usize;
-    let mut alert_seen: Option<String> = None;
+    let mut reports = Reports::default();
     let blocks_seen = Rc::new(Cell::new(0u64));
     let seen = Rc::clone(&blocks_seen);
     // The network and the clock, between requests and between the steps
@@ -1244,18 +1270,20 @@ pub(crate) fn run_inner(
     rpc.set_background(Box::new(move |node: &mut orange_node::Node| {
         let now = epoch + u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         if let Some(t) = transport.as_mut() {
-            report(t.poll(node, now));
+            let polled = t.poll(node, now);
+            reports.error(polled, node);
         }
         if last_tick.elapsed() < Duration::from_millis(20) {
             return;
         }
         last_tick = Instant::now();
-        report(node.tick(now));
+        let ticked = node.tick(now);
+        reports.error(ticked, node);
         // What a timer step did reaches the disk now; a transport does the
         // same before it sends (spec 08 §7).
-        report(node.sync_store());
-        report_switches(node, &mut switches_seen);
-        report_sync_alert(node.sync_alert(), &mut alert_seen, &mut std::io::stderr());
+        let synced = node.sync_store();
+        reports.error(synced, node);
+        reports.turn(node);
         let executed = node.blocks_executed();
         if executed > seen.get()
             && let Some((height, hash)) = node.executed.last()

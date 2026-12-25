@@ -250,6 +250,7 @@ fn alert_thresholds_are_the_doctor_defaults() {
         ("OrangeNoPeers", d.min_peers as f64),
         ("OrangeMempoolBacklog", d.max_mempool as f64),
         ("OrangeKernelCallSlow", d.max_call_seconds),
+        ("OrangeDiskLow", d.min_disk_free as f64),
     ];
     for (alert, limit) in pairs {
         assert!(
@@ -271,6 +272,7 @@ fn alert_thresholds_are_the_doctor_defaults() {
         ("--min-peers", d.min_peers as f64),
         ("--max-mempool", d.max_mempool as f64),
         ("--max-call-ms", d.max_call_seconds),
+        ("--min-disk-free", (d.min_disk_free >> 20) as f64),
     ];
     for (flag, limit) in defaults {
         assert!(

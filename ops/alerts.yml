@@ -93,3 +93,20 @@ groups:
         annotations:
           summary: "{{ $labels.instance }} cannot run what the chain is upgrading to"
           description: "The pending kernel upgrade cannot be enacted by this host (GET /status upgradeAlert says why), or the chain locked in feature gates this release does not support (missingGates). Cancel the upgrade through governance or install a newer host release before the activation height, or the node halts there (spec 13 section 7.2)."
+
+      - alert: OrangeWritesBlocked
+        expr: orange_writes_blocked > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} cannot write to its disk"
+          description: "The disk of the data directory refuses writes, most often because it is full. The node sends no vote it has not on disk, so it takes no part in consensus. GET /status writeAlert says what was refused, and whether the node goes on by itself once there is room or has to be restarted."
+
+      - alert: OrangeDiskLow
+        expr: orange_disk_free_bytes < 2147483648
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.instance }} has {{ $value | humanize1024 }}B of disk left"
+          description: "A node whose disk is full stops. Make room or enlarge the disk before that."
