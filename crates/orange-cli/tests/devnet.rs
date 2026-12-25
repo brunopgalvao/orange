@@ -1497,6 +1497,51 @@ fn the_rehearsal_passes_on_a_four_validator_devnet() {
     }
 }
 
+/// A validator restarted in an earlier epoch than its one live peer, while
+/// no quorum is alive, takes every block that peer finalized (spec 08 §7a).
+/// Before, it stopped short, often at an epoch's last block, until a quorum
+/// was back.
+#[test]
+fn a_restarted_validator_catches_up_without_a_quorum() {
+    let dir = scratch("no-quorum");
+    init(&dir, "4", &["--slot-ms", "200"]);
+    let _stops = Stops(dir.to_path_buf());
+    let d = str_of(&dir);
+    let up = Up::start(&dir);
+    let reach = |node: &str, height: u64| {
+        let height = height.to_string();
+        ok(&[
+            "devnet",
+            "wait",
+            "--dir",
+            d,
+            "--nodes",
+            node,
+            "--finalized",
+            &height,
+            "--timeout",
+            "300",
+        ]);
+    };
+    let stop = |node: &str| ok(&["devnet", "stop", "--dir", d, "--node", node]);
+    reach("3", 4);
+    stop("3");
+    // Two epochs on, in the middle of one.
+    reach("0,1,2", 30);
+    stop("1");
+    stop("2");
+    let rpc = &Devnet::load(&dir).unwrap().nodes[0].rpc;
+    let ahead = client::status(rpc).unwrap().finalized;
+    ok(&["devnet", "start", "--dir", d, "--node", "3"]);
+    reach("3", ahead);
+    // Two of four are no quorum: no chain went on meanwhile. The restarted
+    // validator's votes can still complete a quorum with those the stopped
+    // ones cast before.
+    let after = client::status(rpc).unwrap().finalized;
+    assert!(after <= ahead + 2, "{ahead} to {after}");
+    drop(up);
+}
+
 /// The height of the last `block <n> 0x…` line a node logged in `log`.
 fn last_block(log: &str) -> u64 {
     log.lines()

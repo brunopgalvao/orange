@@ -62,6 +62,9 @@ const AHEAD_PER_SIGNER: usize = 16;
 /// Whether the outstanding sync request was sent for a message nobody
 /// known signed, so any verified trigger may replace it.
 const WEAK_SYNC_KEY: &[u8] = b"simplex/weak_sync";
+/// The last tip found to link to the finalized head through proposals this
+/// node holds (spec 08 §7a), so that a longer chain on it is not walked again.
+const LINKED_KEY: &[u8] = b"simplex/linked";
 /// The height a restarted node re-executes its own finalized blocks up to
 /// (spec 08 §7), while it does; 0 or absent otherwise.
 const REPLAY_KEY: &[u8] = b"simplex/replay";
@@ -938,6 +941,7 @@ impl Ctx {
                 } else {
                     self.count(KIND_VOTE, view, validator, signed);
                 }
+                self.sync_if_unlinked(false);
             }
             ConsensusMessage::Finalize {
                 view,
@@ -953,7 +957,10 @@ impl Ctx {
             ConsensusMessage::Certificate {
                 certificate,
                 proposal,
-            } => self.on_certificate(certificate, proposal),
+            } => {
+                let verified = self.on_certificate(certificate, proposal);
+                self.sync_if_unlinked(!verified);
+            }
             ConsensusMessage::Dkg { envelope } => {
                 for envelope in dkg::receive(self.chain_id, envelope, self.sends_dkg()) {
                     self.broadcast(&ConsensusMessage::Dkg { envelope });
@@ -1368,6 +1375,13 @@ impl Ctx {
     /// out of this node to two certificates and one proposal per validator
     /// per view and timeout period; it does not make the answer smaller than
     /// the message that asked for it.
+    /// A tip this node finalized goes under its finalize certificate when the
+    /// message is of a view this node left, or this node timed its view out:
+    /// the peer may have missed the finalize votes too, and nothing would
+    /// bring them back while no quorum is alive. Not otherwise, since a peer
+    /// that is only a message behind is about to get those votes with their
+    /// partial signatures, and a block finalized without them has no
+    /// threshold certificate there.
     fn forward_certificates(&mut self, view: u64, signer: u32) {
         let Some(peer) = self.peer else { return };
         let signer_id = self
@@ -1377,17 +1391,26 @@ impl Ctx {
             return;
         }
         self.s.answered.0.push(peer);
-        let entry: Option<Certificate> = persist::get(ENTRY_KEY);
-        if let Some(tip) = persist::get::<Certificate>(TIP_KEY)
-            && entry
-                .as_ref()
-                .is_none_or(|e| (e.view, e.hash) != (tip.view, tip.hash))
-        {
-            self.send_certificate(peer, tip);
+        let tip = (view < self.s.view || self.s.timed_out)
+            .then(|| self.tip_finality())
+            .flatten()
+            .or_else(|| persist::get::<Certificate>(TIP_KEY));
+        let entry = persist::get::<Certificate>(ENTRY_KEY).filter(|e| {
+            tip.as_ref()
+                .is_none_or(|t| (e.view, e.hash) != (t.view, t.hash))
+        });
+        for certificate in tip.into_iter().chain(entry) {
+            self.send_certificate(peer, certificate);
         }
-        if let Some(entry) = entry {
-            self.send_certificate(peer, entry);
-        }
+    }
+
+    /// The finalize certificate of the tip, when the tip is this node's
+    /// finalized head and the certificate names it.
+    fn tip_finality(&self) -> Option<Certificate> {
+        (self.s.tip_height == self.s.finalized_height)
+            .then(|| persist::get(&key(b"cert/", &[&self.s.tip_height.to_le_bytes()])))
+            .flatten()
+            .filter(|c: &Certificate| c.hash == self.s.tip_hash)
     }
 
     fn send_certificate(&mut self, peer: Hash, certificate: Certificate) {
@@ -1409,8 +1432,8 @@ impl Ctx {
 
     /// A certificate from a peer: it must pass [`Ctx::verified`], or it is
     /// dropped whole. Certificates of an epoch this node has left teach it
-    /// nothing.
-    fn on_certificate(&mut self, certificate: Certificate, proposal: Option<Proposal>) {
+    /// nothing. Answers whether this one was checked and passed.
+    fn on_certificate(&mut self, certificate: Certificate, proposal: Option<Proposal>) -> bool {
         let Certificate {
             kind,
             view,
@@ -1418,20 +1441,20 @@ impl Ctx {
             votes,
         } = certificate;
         if self.view_epoch(view) < self.epoch {
-            return;
+            return false;
         }
         // Below the current view only a proposal this node lacks can still matter.
         if view < self.s.view && proposal.is_none() {
-            return;
+            return false;
         }
         let names_proposal = hash != ZERO;
         if !(kind == KIND_VOTE || (kind == KIND_FINALIZE && names_proposal)) {
-            return;
+            return false;
         }
         if let Some(p) = &proposal
             && (!names_proposal || p.view != view || hash_of(p) != hash)
         {
-            return;
+            return false;
         }
         let prefix: &[u8] = if kind == KIND_FINALIZE {
             b"fin/"
@@ -1447,10 +1470,10 @@ impl Ctx {
             if kind == KIND_VOTE && names_proposal && view > self.s.tip_view {
                 self.check_notarization(view, &hash);
             }
-            return;
+            return false;
         }
         if !self.verified(kind, view, &hash, &votes.0) {
-            return;
+            return false;
         }
         if let Some(p) = &proposal {
             Self::store_proposal(&hash, p);
@@ -1465,6 +1488,7 @@ impl Ctx {
         } else {
             self.check_timeout(view);
         }
+        true
     }
 
     /// Whether `votes` certify `kind(view, hash)`: at most `n` votes, with
@@ -1926,6 +1950,53 @@ impl Ctx {
         persist::get(&key(b"final/", &[&self.s.finalized_height.to_le_bytes()])).unwrap_or(ZERO)
     }
 
+    /// Asks for finalized blocks when a proposal between the finalized head
+    /// and the tip is missing here (spec 08 §7a). A peer's certificates can
+    /// make its tip this node's without the blocks below it, and while no
+    /// quorum is alive nothing else would ask for them. Checked at every
+    /// vote, not only when the tip moves, because entering a view or an epoch
+    /// abandons the request. A node re-executing its own blocks is not behind
+    /// what it holds, and asks once that is over. `weak` as in
+    /// [`Ctx::send_sync`]: a certificate this node did not verify can come from
+    /// anyone. A tip more than `SYNC_BATCH` heights up is not walked down from:
+    /// a node that lost its chain state can hold a thousand proposals below its
+    /// tip, too many to read in one step.
+    fn sync_if_unlinked(&mut self, weak: bool) {
+        let next = self.s.finalized_height + 1;
+        if self.s.tip_height <= next
+            || self.sync_outstanding(weak)
+            || persist::get::<u64>(REPLAY_KEY).unwrap_or(0) != 0
+        {
+            return;
+        }
+        if self.s.tip_height - next >= SYNC_BATCH {
+            self.send_sync(weak);
+            return;
+        }
+        let linked: Hash = persist::get(LINKED_KEY).unwrap_or(ZERO);
+        if self.s.tip_hash == linked {
+            return;
+        }
+        let mut hash = self.s.tip_hash;
+        while hash != linked {
+            let Some(p) = Self::proposal(&hash) else {
+                self.send_sync(weak);
+                return;
+            };
+            if p.height <= next {
+                break;
+            }
+            hash = p.parent;
+        }
+        persist::set(LINKED_KEY, &self.s.tip_hash);
+    }
+
+    /// Whether a sync request is outstanding that a trigger, `weak` or not,
+    /// does not replace.
+    fn sync_outstanding(&self, weak: bool) -> bool {
+        self.s.sync_pending && (weak || !persist::get::<bool>(WEAK_SYNC_KEY).unwrap_or(false))
+    }
+
     /// Asks the peer of the current input for finalized blocks past ours.
     fn request_sync(&mut self) {
         self.send_sync(false);
@@ -1937,7 +2008,7 @@ impl Ctx {
     /// unverifiable messages and never answers cannot hold up catch-up.
     fn send_sync(&mut self, weak: bool) {
         let Some(peer) = self.peer else { return };
-        if self.s.sync_pending && (weak || !persist::get::<bool>(WEAK_SYNC_KEY).unwrap_or(false)) {
+        if self.sync_outstanding(weak) {
             return;
         }
         persist::set(WEAK_SYNC_KEY, &weak);
@@ -2234,6 +2305,8 @@ pub fn step(input: &Input) -> Seq<Effect> {
                     .max(persist::get(REPLAY_KEY).unwrap_or(0));
             if remembered > executed {
                 c.s.finalized_height = executed;
+                // Found with a higher finalized head: what is between is not known.
+                persist::set(LINKED_KEY, &ZERO);
             } else if executed > c.s.finalized_height {
                 // Chain state is ahead of what the tables remember (a restart
                 // between a block's write and the driver's, or a snapshot): the
