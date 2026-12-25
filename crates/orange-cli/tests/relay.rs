@@ -560,21 +560,16 @@ fn finish(nets: &[Net; 2], sent: &Mutex<Vec<Sent>>) {
     };
     let start = Instant::now();
     loop {
-        let sent = sent.lock().unwrap();
-        let left: Vec<_> = sent.iter().filter(|s| !ended(s)).collect();
+        let left: Vec<String> = {
+            let sent = sent.lock().unwrap();
+            let left = sent.iter().filter(|s| !ended(s));
+            left.map(|s| format!("{} from {}", hex(&s.m.id()), s.from))
+                .collect()
+        };
         if left.is_empty() {
             break;
         }
-        if start.elapsed() > Duration::from_mins(10) {
-            for s in &left {
-                let id = hex(&s.m.id());
-                let (from, status) = (s.from, nets[s.from].status(&s.m));
-                let there = nets[1 - from].received(&s.m);
-                eprintln!("{id} from {from}: status {status}, delivered {there}");
-            }
-            panic!("{} messages left", left.len());
-        }
-        drop(sent);
+        assert!(start.elapsed() < Duration::from_mins(10), "left: {left:?}");
         std::thread::sleep(Duration::from_secs(1));
     }
     eprintln!("all ended {:?} after the last was sent", start.elapsed());

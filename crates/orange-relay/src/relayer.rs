@@ -274,7 +274,7 @@ impl Relayer {
             for host in 0..2 {
                 let (chain, remote) = split(&mut self.chains, host);
                 let link = &mut self.links[host];
-                let mut outcome = link.keep(chain, remote, now_ms, self.holds[host]);
+                let mut outcome = link.keep(chain, remote, now_ms);
                 if outcome.is_ok() && !link.held.is_empty() {
                     outcome = link.check_held(chain, now_ms);
                 }
@@ -293,6 +293,10 @@ impl Relayer {
                 }
             }
             for host in 0..2 {
+                let (chain, remote) = split(&mut self.chains, host);
+                let patience_ms = self.holds[host];
+                let outcome = self.links[host].follow_keys(chain, remote, now_ms, patience_ms);
+                self.check(outcome);
                 let streams = &self.streams;
                 self.links[host].release(|id| streams.iter().any(|s| s.entries.contains_key(id)));
             }

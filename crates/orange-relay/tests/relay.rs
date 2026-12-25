@@ -147,6 +147,27 @@ fn the_clients_follow_every_key_set() {
     assert!(last[0] >= first[0] + 4 && last[1] >= first[1] + 4);
 }
 
+#[test]
+fn a_client_that_never_catches_up_still_gets_roots() {
+    let mut w = World::new(0);
+    let mut r = w.relayer(0, w.config());
+    w.settle(&mut r);
+    w.tick(3 * EPOCH_BLOCKS);
+    let mut s = w.draft(0, b"");
+    s.callback_gas = 100_000;
+    let m = w.app_send(0, &s);
+    // From now on a round takes as long as an epoch: the clients are always
+    // some key sets behind, but not always behind the message.
+    let mut lines = String::new();
+    for _ in 0..16 {
+        w.tick(EPOCH_BLOCKS - 2);
+        lines += &w.work(&mut [&mut r], 1).1;
+        assert!(!current(&w, 1), "{lines}");
+    }
+    assert_eq!(w.status(&m), 2, "{lines}");
+    assert!(!lines.contains("reverted"), "{lines}");
+}
+
 /// The answers of a hook that passes every call but those it names.
 fn hook(
     w: &World,
@@ -211,7 +232,9 @@ fn a_client_that_only_its_owner_can_help_is_reported() {
     });
     let step = ask(&mut w, &mut r);
     assert!(has(&step, "Rotate(1) would fail"), "{step:?}");
-    assert!(!w.delivered(&stuck));
+    // What the key set it holds can prove gets through all the same.
+    assert!(w.delivered(&stuck));
+    let stuck = w.send(1, &w.draft(1, b""));
     w.set_hook(None);
 
     // Paused by its owner, and let go again.

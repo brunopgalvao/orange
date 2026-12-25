@@ -136,6 +136,10 @@ pub struct Link {
     pub closed: bool,
     /// Whether a key handoff is on its way.
     pub rotating: bool,
+    /// Whether the light client could be read, and is not paused.
+    readable: bool,
+    /// Whether only its owner can help the light client to newer keys.
+    stuck: bool,
     /// Roots, the oldest first.
     pub held: Vec<Held>,
     last_root_ms: Option<u64>,
@@ -252,8 +256,8 @@ pub fn retry_at(data: &[u8]) -> Option<u64> {
 }
 
 impl Link {
-    /// Reads the route and the light client at `host`, and moves the client
-    /// along the remote's key sets.
+    /// Reads the route and the light client at `host`, and compares what the
+    /// client holds with the remote.
     ///
     /// # Errors
     /// What is wrong with the link.
@@ -262,9 +266,9 @@ impl Link {
         host: &mut Chain,
         remote: &mut Chain,
         now_ms: u64,
-        patience_ms: u64,
     ) -> Result<(), Problem> {
-        (self.live, self.rotating) = (false, false);
+        (self.live, self.readable) = (false, false);
+        let rotating = std::mem::take(&mut self.rotating);
         self.read_route(host, remote)?;
         let calls = [
             "keyId()",
@@ -291,15 +295,15 @@ impl Link {
                 hex(&self.client)
             )));
         }
-        self.live = true;
+        (self.readable, self.rotating) = (true, rotating);
         // What the client holds is looked at even while its keys cannot
         // follow, and the keys followed whatever it holds.
+        self.live = !self.stuck;
         let honest = self.compare(host, remote, now_ms);
-        let followed = self.follow_keys(host, remote, now_ms, patience_ms);
         if honest.as_ref().is_err_and(|e| e.operator) {
             self.live = false;
         }
-        honest.and(followed)
+        honest
     }
 
     /// Compares the roots that the client was given since the last time with
@@ -445,17 +449,28 @@ impl Link {
 
     /// Hands the client every key set in turn (spec 17 §5): one that stays
     /// behind can be deceived by keys whose holders have left.
-    fn follow_keys(
+    ///
+    /// The last thing in a round: the client takes roots only under the key
+    /// set it holds, so that they go before the handoff. One that always has
+    /// a handoff to take would else never get a root.
+    ///
+    /// # Errors
+    /// What is wrong with the handoff.
+    pub fn follow_keys(
         &mut self,
         host: &mut Chain,
         remote: &mut Chain,
         now_ms: u64,
         patience_ms: u64,
     ) -> Result<(), Problem> {
+        if !self.readable {
+            return Ok(());
+        }
         let active = remote.own("orange_getGroupKey", json!([]))?;
         // Before the first key set there is nothing to follow, and a node
         // that lags answers with an older one.
         let active = quantity64(&active["keyId"]).unwrap_or_default();
+        (self.rotating, self.stuck) = (false, false);
         if active <= self.key_id {
             return Ok(());
         }
@@ -468,7 +483,7 @@ impl Link {
             if state["stranded"] != json!(true) {
                 return Ok(());
             }
-            self.live = false;
+            (self.live, self.stuck) = (false, true);
             let call = state["recovery"]["calldata"].as_str();
             let how = call.map_or_else(
                 || "the chain has no handoff that recovers it yet".to_owned(),
@@ -482,7 +497,7 @@ impl Link {
         }
         let to = quantity64(&found["to"]).unwrap_or_default();
         if to > self.key_id.saturating_add(self.max_key_age) {
-            self.live = false;
+            (self.live, self.stuck) = (false, true);
             return Err(Problem::operator(format!(
                 "{name}: the light client {} holds key set {}, too old for the handoff to {to}: deploy another",
                 hex(&self.client),
@@ -665,7 +680,11 @@ impl Link {
         let Some(lowest) = lowest.map(|h| h.max(latest.saturating_add(1))) else {
             return Ok(0);
         };
-        if soon || on_the_way || self.rotating {
+        // One that comes after a handoff would be of the wrong key set.
+        let handoff = |j: &Job| matches!(j, Job::Rotate(_));
+        let too_late = host.wallet.in_flight().any(handoff);
+        // Before one there may be no other chance for this key set's.
+        if (soon && !self.rotating) || on_the_way || too_late {
             return Ok(0);
         }
         if self.held.len() >= MAX_HELD {
