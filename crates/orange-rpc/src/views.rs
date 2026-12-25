@@ -1,6 +1,7 @@
 //! The JSON shapes of transactions, receipts, logs and blocks, as geth
 //! returns them. Pure functions of what the node stores.
 
+use orange_abi::bulk::BulkLane;
 use orange_abi::chain::{Log, Receipt};
 use orange_eth::Tx;
 use orange_eth::header::Header;
@@ -99,6 +100,22 @@ impl Stored {
         }
         view
     }
+}
+
+/// `orange_getBulkLane()` (spec 20 §3.6): the bulk lane in force for the next
+/// block, `null` without one.
+#[must_use]
+pub fn bulk_lane(lane: Option<&BulkLane>) -> Value {
+    lane.map_or(Value::Null, |lane| {
+        json!({
+            "to": data(&lane.to),
+            "selector": data(&lane.selector),
+            "maxBytes": quantity(u128::from(lane.max_bytes)),
+            "maxGas": quantity(u128::from(lane.max_gas)),
+            "maxTxs": quantity(u128::from(lane.max_txs)),
+            "bodyBlocks": quantity(u128::from(lane.body_blocks)),
+        })
+    })
 }
 
 /// The address a creation by `sender` at `nonce` deploys to:
