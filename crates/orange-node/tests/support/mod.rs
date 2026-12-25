@@ -67,11 +67,20 @@ impl Wallet {
 
     /// A legacy EIP-155 transaction with gas price zero.
     pub fn tx(&self, nonce: u64, to: [u8; 20], value: u128, gas: u64, data: &[u8]) -> Vec<u8> {
+        self.legacy(nonce, &to, value, gas, data)
+    }
+
+    /// The same, creating a contract from `init`.
+    pub fn create(&self, nonce: u64, gas: u64, init: &[u8]) -> Vec<u8> {
+        self.legacy(nonce, &[], 0, gas, init)
+    }
+
+    fn legacy(&self, nonce: u64, to: &[u8], value: u128, gas: u64, data: &[u8]) -> Vec<u8> {
         let fields = |out: &mut Vec<u8>| {
             encode_uint(u128::from(nonce), out);
             encode_uint(0, out);
             encode_uint(u128::from(gas), out);
-            encode_bytes(&to, out);
+            encode_bytes(to, out);
             encode_uint(value, out);
             encode_bytes(data, out);
         };
