@@ -19,6 +19,7 @@ use orange_rlp::{Item, decode as rlp_decode, encode_bytes, encode_item, encode_l
 
 pub mod header;
 pub mod mpt;
+pub mod stub;
 
 /// Gas every transaction pays.
 pub const TX_BASE_GAS: u64 = 21_000;
