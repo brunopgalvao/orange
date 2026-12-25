@@ -299,3 +299,46 @@ fn slot_value(root: &Hash, account: &Address, slot: &Hash, entry: &Value) -> Opt
         .collect();
     SlotValue::new(root, account, slot, value, &elements?)
 }
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    use crate::rpc::Transport;
+
+    /// Answers every call with what a function says.
+    pub struct Script(pub fn(&str) -> Result<Value, Value>);
+
+    impl Transport for Script {
+        fn post(&mut self, _: &str, body: &str) -> Result<String, String> {
+            let calls: Vec<Value> = serde_json::from_str(body).unwrap();
+            let answer = |call: &Value| match (self.0)(call["method"].as_str().unwrap()) {
+                Ok(result) => json!({"id": call["id"], "result": result}),
+                Err(error) => json!({"id": call["id"], "error": error}),
+            };
+            Ok(Value::Array(calls.iter().map(answer).collect()).to_string())
+        }
+    }
+
+    /// A chain at height 0 whose node answers as `script` says.
+    pub fn chain(script: fn(&str) -> Result<Value, Value>) -> Chain {
+        let config = ChainConfig {
+            name: "north".to_owned(),
+            chain_id: 1,
+            rpc: vec!["http://one".to_owned()],
+            messenger: [3; 20],
+            key_file: std::path::PathBuf::new(),
+            daily_budget: 0,
+            max_fee: 1,
+            from_block: 0,
+        };
+        let node = Endpoint::new(Box::new(Script(script)), config.rpc.clone());
+        Chain::new(config, node, Signer::new(&[7; 32]).unwrap(), 1)
+    }
+
+    #[test]
+    fn an_estimate_that_is_no_number_is_a_refusal() {
+        let mut c = chain(|_| Ok(json!("lots")));
+        let e = c.estimate(&[1; 20], &[]).unwrap().unwrap_err();
+        assert_eq!(e.message, "not an amount of gas: \"lots\"");
+    }
+}

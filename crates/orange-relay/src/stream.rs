@@ -260,3 +260,34 @@ pub fn message(
     }
     Ok(found.map(|(_, _, m)| m))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chain::testing::chain;
+
+    #[test]
+    fn beyond_the_limit_the_message_that_failed_most_is_forgotten() {
+        let mut src = chain(|_| Err(json!({"message": "not asked"})));
+        let id = |n: usize| {
+            let mut id = [0; 32];
+            id[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            id
+        };
+        let mut s = Stream {
+            read: Some((0, 1)),
+            ..Stream::default()
+        };
+        let all = (0..MAX_ENTRIES).map(|n| (id(n), Entry::new(0, 9, 0)));
+        s.entries.extend(all);
+        // None failed: it reads no more until some are done.
+        let e = s.scan(&mut src, (2, [4; 20]), 0).unwrap_err();
+        assert!(e.text.contains("100000 messages wait"), "{}", e.text);
+        for (n, failures) in [(7, 1), (8, 3), (9, 2)] {
+            s.entries.get_mut(&id(n)).unwrap().failures = failures;
+        }
+        s.scan(&mut src, (2, [4; 20]), 0).unwrap();
+        assert!(s.entries.len() < MAX_ENTRIES && !s.entries.contains_key(&id(8)));
+        assert!(s.complete(&src, 0));
+    }
+}

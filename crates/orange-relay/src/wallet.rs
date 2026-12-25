@@ -302,7 +302,10 @@ impl<T: Clone> Wallet<T> {
             if latest >= f.until {
                 self.foreign = None;
             } else if now_ms.saturating_sub(f.since_ms) >= 2 * self.resubmit_ms {
-                self.displace(node, now_ms)?;
+                f.since_ms = now_ms;
+                f.tries += 1;
+                let tries = f.tries;
+                self.displace(node, now_ms, tries)?;
             }
         }
         ended.extend(self.settle(node)?);
@@ -312,21 +315,18 @@ impl<T: Clone> Wallet<T> {
 
     /// Replaces the first transaction from before the start by an empty one,
     /// for twice as much each time.
-    fn displace(&mut self, node: &mut Endpoint, now_ms: u64) -> Result<(), String> {
-        let Some(f) = &mut self.foreign else {
-            return Ok(());
-        };
-        f.since_ms = now_ms;
+    fn displace(&mut self, node: &mut Endpoint, now_ms: u64, tries: u32) -> Result<(), String> {
         let fee = self.base_fee.saturating_mul(2).saturating_add(TIP);
-        let fee = fee.saturating_mul(1 << f.tries.min(64)).min(self.max_fee);
-        f.tries += 1;
+        let fee = fee
+            .saturating_mul(1 << (tries - 1).min(64))
+            .min(self.max_fee);
         let tx = Tx {
             nonce: self.latest,
             to: self.signer.address,
             data: Vec::new(),
             gas: 21_000,
             fee,
-            tip: fee.min(TIP << (f.tries - 1).min(32)),
+            tip: fee.min(TIP << (tries - 1).min(32)),
         };
         let before = self.budget;
         if self.budget.take(now_ms, cost(&tx), Class::Keys) {
@@ -351,6 +351,9 @@ impl<T: Clone> Wallet<T> {
                 .batch(&asks)?
                 .into_iter()
                 .filter_map(Result::ok)
+                // One that used no gas did not run: the block holds it all
+                // the same (spec 20 §3.2), and another took its nonce.
+                .filter(|r| quantity64(&r["gasUsed"]).is_some_and(|gas| gas != 0))
                 .find_map(|r| quantity64(&r["status"]))
                 .map_or(End::Replaced, |s| {
                     if s == 1 { End::Done } else { End::Reverted }
@@ -480,8 +483,9 @@ mod tests {
         latest: u64,
         pending: u64,
         balance: u128,
-        /// What a receipt says of every transaction, if there is one.
-        status: Option<u64>,
+        /// The status and gas in the receipt of every transaction, if there
+        /// is one.
+        status: Option<(u64, u64)>,
         /// What the node says to a transaction, if it refuses.
         refuses: Option<&'static str>,
         down: bool,
@@ -504,7 +508,9 @@ mod tests {
                     "eth_getTransactionCount" => json!(format!("{:#x}", a.latest)),
                     "eth_getTransactionReceipt" => a
                         .status
-                        .map_or(Value::Null, |s| json!({"status": format!("{s:#x}")})),
+                        .map_or(Value::Null, |(s, gas)| {
+                            json!({"status": format!("{s:#x}"), "gasUsed": format!("{gas:#x}")})
+                        }),
                     _ => {
                         let raw = unhex(call["params"][0].as_str().unwrap()).unwrap();
                         a.sent.push(orange_eth::decode(&raw).unwrap());
@@ -584,14 +590,18 @@ mod tests {
         assert!(first.last().unwrap().gas_price > 9 * GWEI);
         assert!(w.budget.spent > cost && w.budget.spent <= 2 * 100_000 * 10 * GWEI);
         // One ran, one reverted.
-        (account.borrow_mut().latest, account.borrow_mut().status) = (1, Some(1));
+        (account.borrow_mut().latest, account.borrow_mut().status) = (1, Some((1, 9)));
         assert_eq!(w.sync(&mut node, 0), Ok(vec![(1, End::Done)]));
-        (account.borrow_mut().latest, account.borrow_mut().status) = (2, Some(0));
+        (account.borrow_mut().latest, account.borrow_mut().status) = (2, Some((0, 9)));
         assert_eq!(w.sync(&mut node, 0), Ok(vec![(2, End::Reverted)]));
         // Another program with the same key took the nonce.
         send(&mut w, &mut node, 3).unwrap();
         (account.borrow_mut().latest, account.borrow_mut().status) = (3, None);
         assert_eq!(w.sync(&mut node, 0), Ok(vec![(3, End::Replaced)]));
+        // So it did if a block holds this one without having run it.
+        send(&mut w, &mut node, 4).unwrap();
+        (account.borrow_mut().latest, account.borrow_mut().status) = (4, Some((0, 0)));
+        assert_eq!(w.sync(&mut node, 0), Ok(vec![(4, End::Replaced)]));
     }
 
     #[test]

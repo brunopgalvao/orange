@@ -403,14 +403,11 @@ fn what_cannot_be_delivered_blocks_nobody() {
     let mut r = w.relayer(0, config);
     w.app_mode(1, 1);
     let stuck: Vec<_> = (0..20).map(|_| w.send(0, &w.draft(0, b"no"))).collect();
-    // Promises its recipient more than this relayer pays.
-    let mut dear = transfer(&w, 0, NATIVE, RECIPIENT, 1);
-    dear.dst_gas = 3_900_000;
-    let dear = w.send(0, &dear);
+
     let fine = w.send(0, &transfer(&w, 0, NATIVE, RECIPIENT, 7));
     let (step, lines) = w.settle(&mut r);
     assert!(w.delivered(&fine) && step.open >= 20, "{lines}");
-    assert!(!w.delivered(&dear) || !lines.contains("more than maxMessageGas"));
+
     // They are left alone for longer and longer, and nothing is paid.
     let calls = r.calls();
     let (steps, lines) = w.work(&mut [&mut r], 40);
@@ -421,11 +418,16 @@ fn what_cannot_be_delivered_blocks_nobody() {
     );
     assert!(!lines.contains("delivered"), "{lines}");
     assert_eq!(steps[0].open, step.open);
-    // The recipient mends its ways.
+    // The recipient mends its ways, but one message promises it more than
+    // this relayer pays.
     w.app_mode(1, 0);
+    let mut dear = w.draft(0, b"");
+    dear.dst_gas = 3_900_000;
+    let dear = w.send(0, &dear);
     w.pass(120);
     let (_, lines) = w.settle(&mut r);
     assert!(stuck.iter().all(|m| w.delivered(m)), "{lines}");
+    assert!(!w.delivered(&dear) && lines.contains("more than maxMessageGas"));
 }
 
 #[test]
@@ -783,4 +785,165 @@ fn logs_a_node_refuses_are_asked_for_in_parts_and_then_left() {
     w.settle(&mut r);
     assert!(w.delivered(&late));
     assert_eq!(w.status(&m), 3);
+}
+
+/// Answers `method` on chain `side` with an error, for as long as told.
+fn refuse(w: &World, side: usize, method: &'static str, why: &'static str) -> Rc<Cell<bool>> {
+    let on = Rc::new(Cell::new(true));
+    let refusing = Rc::clone(&on);
+    w.set_hook(Some(Box::new(move |at, _, call, pass| {
+        if refusing.get() && at == side && call["method"] == method {
+            return Some(json!({"id": call["id"], "error": {"message": why}}));
+        }
+        Some(pass())
+    })));
+    on
+}
+
+#[test]
+fn a_node_that_promises_too_much_is_paid_for_three_times() {
+    let mut w = World::new(0);
+    let mut r = w.relayer(0, w.config());
+    w.settle(&mut r);
+    let mut s = w.draft(0, b"");
+    s.deadline = w.now() + 3 * 3_600;
+    let m = w.send(0, &s);
+    let messengers = [0, 1].map(|i| json!(orange_relay::rpc::hex(&w.contracts[i].messenger)));
+    hook(&w, move |side, _, method, params| {
+        let lies = method == "eth_estimateGas" && params[0]["to"] == messengers[side];
+        // For the timeout, less by what is added for a callback.
+        lies.then(|| Some(json!(["0x9000", "0x11170"][side])))
+    });
+    let reverted = |lines: &str| lines.matches("reverted, not done: message").count();
+    let (step, lines) = w.settle(&mut r);
+    assert_eq!((reverted(&lines), step.open), (3, 1), "{lines}");
+    let (_, lines) = w.work(&mut [&mut r], 40);
+    assert_eq!(reverted(&lines), 0, "{lines}");
+    // Once an hour from then on. Its timeout is no different.
+    w.pass(3_600);
+    let (_, lines) = w.settle(&mut r);
+    assert_eq!(reverted(&lines), 1, "{lines}");
+    w.pass(2 * 3_600);
+    let (step, lines) = w.settle(&mut r);
+    assert_eq!((reverted(&lines), step.open), (3, 1), "{lines}");
+    w.set_hook(None);
+    w.pass(3_600);
+    w.settle(&mut r);
+    assert_eq!(w.status(&m), 3);
+}
+
+#[test]
+fn what_a_node_refuses_is_asked_for_again() {
+    let mut w = World::new(0);
+    let mut r = w.relayer(0, w.config());
+    w.settle(&mut r);
+    // The destination takes no transactions, tries none, has no receipts;
+    // the source proves nothing, certifies nothing, or lost the message.
+    for (side, method, why, complaint) in [
+        (1, "eth_sendRawTransaction", "pool is full", "pool is full"),
+        (1, "eth_estimateGas", "out of order", "out of order"),
+        (0, "eth_getProof", "state is pruned", ""),
+        (0, "orange_getCoveringProof", "not today", "not today"),
+    ] {
+        let m = w.send(0, &w.draft(0, b""));
+        let on = refuse(&w, side, method, why);
+        let (_, lines) = w.work(&mut [&mut r], 6);
+        assert!(lines.contains(complaint), "{method}: {lines}");
+        assert!(!w.delivered(&m), "{method}: {lines}");
+        on.set(false);
+        w.pass(60);
+        w.settle(&mut r);
+        assert!(w.delivered(&m), "{method}");
+    }
+    let m = w.send(0, &w.draft(0, b""));
+    hook(&w, |_, _, method, params| {
+        (method == "eth_getLogs" && !params[0]["topics"][1].is_null()).then(|| Some(json!([])))
+    });
+    let (_, lines) = w.work(&mut [&mut r], 12);
+    assert!(lines.contains("the node does not have it"), "{lines}");
+    hook(&w, |_, _, method, _| {
+        (method == "eth_getTransactionReceipt").then_some(Some(Value::Null))
+    });
+    w.pass(60);
+    let (_, lines) = w.settle(&mut r);
+    assert!(lines.contains("outcome unknown"), "{lines}");
+    assert!(w.delivered(&m));
+}
+
+#[test]
+fn updates_too_dear_for_a_query_are_sent_untried() {
+    let mut w = World::new(0);
+    let mut r = w.relayer(0, w.config());
+    w.settle(&mut r);
+    let m = w.send(0, &w.draft(0, b""));
+    let clients = [0, 1].map(|i| json!(orange_relay::rpc::hex(&w.contracts[i].client)));
+    w.set_hook(Some(Box::new(move |side, _, call, pass| {
+        if call["method"] == "eth_estimateGas" && call["params"][0]["to"] == clients[side] {
+            let why = "execution aborted: the message ran past the node's query budget";
+            return Some(json!({"id": call["id"], "error": {"message": why}}));
+        }
+        Some(pass())
+    })));
+    let (_, lines) = w.settle(&mut r);
+    assert!(w.delivered(&m) && !lines.contains("reverted"), "{lines}");
+}
+
+#[test]
+fn a_message_without_a_proof_for_minutes_is_a_problem() {
+    let mut w = World::new(0);
+    let mut r = w.relayer(0, w.config());
+    w.settle(&mut r);
+    w.send(0, &w.draft(0, b""));
+    hook(&w, |_, _, method, _| {
+        (method == "orange_getCoveringProof").then_some(Some(Value::Null))
+    });
+    w.work(&mut [&mut r], 2);
+    w.pass(200);
+    let (steps, lines) = w.work(&mut [&mut r], 1);
+    assert!(has(&steps[0], "no certificate and proof"), "{lines}");
+}
+
+#[test]
+fn contracts_that_are_not_what_the_route_says_are_reported() {
+    let mut w = World::new(0);
+    let mut r = w.relayer(0, w.config());
+    let say = |w: &World, signature: &str, answer: String| {
+        let selector = orange_relay::rpc::hex(&abi::call(signature, &[])[..4]);
+        hook(w, move |side, _, method, params| {
+            let data = params[0]["data"].as_str().unwrap_or_default();
+            let asked = side == 1 && method == "eth_call" && data.starts_with(&selector);
+            asked.then(|| Some(json!(answer)))
+        });
+    };
+    for (signature, answer, why) in [
+        (
+            "routeOf(uint64)",
+            format!("0x{}", "0".repeat(640)),
+            "has no route to chain 1001",
+        ),
+        ("delay()", "0x".to_owned(), "is no OrangeStateVerifier"),
+        ("maxKeyAge()", "0x".to_owned(), "is no light client"),
+    ] {
+        say(&w, signature, answer);
+        let step = w.work(&mut [&mut r], 1).0.remove(0);
+        assert!(has(&step, why), "{why}: {step:?}");
+        assert!(step.problems.iter().any(|p| p.operator));
+    }
+    // One whose clock cannot be moved.
+    w.set_hook(None);
+    w.app_mode(1, 1);
+    let mut s = w.draft(0, b"");
+    s.deadline = w.now() + 70;
+    w.send(0, &s);
+    w.settle(&mut r);
+    let poke = orange_relay::rpc::hex(&abi::call("poke()", &[]));
+    w.set_hook(Some(Box::new(move |_, _, call, pass| {
+        if call["method"] == "eth_estimateGas" && call["params"][0]["data"] == json!(poke) {
+            return Some(json!({"id": call["id"], "error": {"message": "not now"}}));
+        }
+        Some(pass())
+    })));
+    w.pass(75);
+    let step = w.work(&mut [&mut r], 1).0.remove(0);
+    assert!(has(&step, "poke would fail: not now"), "{step:?}");
 }

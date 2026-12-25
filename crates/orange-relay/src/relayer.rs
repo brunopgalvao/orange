@@ -18,7 +18,7 @@ use crate::wallet::{Class, End, Refused, Signer};
 const LOOKS: usize = 512;
 /// Most transactions of one key on their way.
 const MAX_IN_FLIGHT: usize = 16;
-/// Reverted transactions after which a message is no longer paid for.
+/// Reverted transactions after which a message is paid for once an hour.
 const MAX_PAID: u32 = 3;
 /// Seconds before its deadline from which a delivery is not tried: it would
 /// be too late.
@@ -63,6 +63,12 @@ pub struct Relayer {
 fn split<T>(both: &mut [T; 2], i: usize) -> (&mut T, &mut T) {
     let [a, b] = both;
     if i == 0 { (a, b) } else { (b, a) }
+}
+
+/// A slot as an integer, `u64::MAX` if it is larger.
+fn number(slot: &Hash) -> u64 {
+    let low = u64::from_be_bytes(slot[24..].try_into().expect("8 bytes"));
+    if slot[..24] == [0; 24] { low } else { u64::MAX }
 }
 
 fn short(id: &Hash) -> String {
@@ -339,18 +345,13 @@ impl Relayer {
         let mut there: Vec<Hash> = ids.iter().map(received_slot).collect();
         there.push(CLOCK_SLOT);
         let mut received = dst.slots(&there)?;
-        let clock = received.pop().unwrap_or_default();
-        let clock = u64::from_be_bytes(clock[24..].try_into().expect("8 bytes"));
+        let clock = number(&received.pop().unwrap_or_default());
         let (time, source_base) = (dst.time, src.base);
-        let mut one = [0; 32];
-        one[31] = 1;
         let mut poke = false;
         let mut lost = [false; 2];
         for (id, (sent, received)) in ids.iter().zip(sent.iter().zip(&received)) {
             let entries = &mut self.streams[source].entries;
-            let Some(entry) = entries.get_mut(id) else {
-                continue;
-            };
+            let entry = entries.get_mut(id).expect("the ids are of entries");
             entry.old = false;
             let delivered = *received != [0; 32];
             let confirm = match self.config.confirm {
@@ -359,13 +360,13 @@ impl Relayer {
                 Confirm::Always => true,
             };
             let expired = time >= entry.deadline;
-            let over = *sent != one
+            let over = number(sent) != 1
                 || (delivered && !confirm)
                 || (!delivered && expired && !self.config.timeouts);
             if std::mem::take(&mut entry.raced) {
                 match entry.phase {
                     Some(Phase::Deliver) if delivered => lost[destination] = true,
-                    Some(_) if *sent != one => lost[source] = true,
+                    Some(_) if number(sent) != 1 => lost[source] = true,
                     _ => {}
                 }
             }
@@ -383,13 +384,25 @@ impl Relayer {
             } else if expired {
                 (source, Phase::TimeOut, 0)
             } else {
-                if left <= MARGIN || entry.paid >= MAX_PAID || self.links[destination].closed {
+                if left <= MARGIN || self.links[destination].closed {
                     entry.next_ms = now_ms + left.min(3_600) * 1_000;
                     continue;
                 }
-                (destination, Phase::Deliver, entry.block - source_base)
+                (
+                    destination,
+                    Phase::Deliver,
+                    entry.block.saturating_sub(source_base),
+                )
             };
             entry.wait_for(phase, now_ms);
+            if entry.paid >= MAX_PAID {
+                // The node said each time that it would go through. Once
+                // more in an hour, or when the deadline changes what to do.
+                entry.paid -= 1;
+                let wait = if phase == Phase::Deliver { left } else { 3_600 };
+                entry.next_ms = now_ms + wait.min(3_600) * 1_000;
+                continue;
+            }
             wants[host].push(Want {
                 id: *id,
                 phase,
@@ -495,11 +508,9 @@ impl Relayer {
         held: &crate::link::Held,
         now_ms: u64,
     ) -> Result<(), Problem> {
-        let Some(entry) = self.streams[source].entries.get(&want.id).cloned() else {
-            return Ok(());
-        };
+        let block = self.streams[source].entries[&want.id].block;
         let to = self.config.chains[1 - source].chain_id;
-        let Some(m) = message(&mut self.chains[source], &want.id, entry.block, to)? else {
+        let Some(m) = message(&mut self.chains[source], &want.id, block, to)? else {
             self.put_off(source, want, now_ms, None, "the node does not have it");
             return Ok(());
         };
@@ -565,12 +576,7 @@ impl Relayer {
         self.entry(source, &want.id, |e| {
             first = e.failures == 0;
             e.back_off(now_ms);
-            // One that was paid for in vain too often is seldom tried again.
-            let wait_ms = if e.paid >= MAX_PAID {
-                Some(3_600_000)
-            } else {
-                wait_ms
-            };
+
             if let Some(ms) = wait_ms {
                 e.next_ms = now_ms + ms;
             }

@@ -150,6 +150,10 @@ fn upkeep(
         Err(e) if e.data.is_empty() && e.message.starts_with(PAST_BUDGET) => VERIFY_GAS,
         Err(e) => {
             let why = explain(&e.data, &e.message);
+            if DONE.contains(&why.as_str()) {
+                // Another relayer was faster by a block.
+                return Ok(());
+            }
             return Err(format!("{name}: {job:?} would fail: {why}").into());
         }
     };
@@ -170,8 +174,12 @@ pub fn refusal(name: &str, refused: Refused) -> Problem {
     }
 }
 
+/// The errors that say that what was to be done is done.
+const DONE: [&str; 3] = ["NotNewer", "NotMonotonic", "AlreadyObserved"];
+
 /// The errors a relayer meets, by their signature.
-const ERRORS: [&str; 24] = [
+const ERRORS: [&str; 25] = [
+    "NotNewer()",
     "AlreadyDelivered(bytes32)",
     "NotProven(bytes32)",
     "Expired(uint64)",
@@ -388,13 +396,12 @@ impl Link {
         let out = host.view(&calls)?;
         let mut forged = None;
         let mut observe = None;
-        let mut state = out.chunks(3);
+        let mut at = 0;
         let (latest, delay, time) = (self.latest, self.delay, host.time);
         let flying: Vec<Job> = host.wallet.in_flight().copied().collect();
         self.held.retain_mut(|h| {
-            let Some([root, revoked, observed]) = state.next() else {
-                return false;
-            };
+            let [root, revoked, observed] = [&out[at], &out[at + 1], &out[at + 2]];
+            at += 3;
             if root[..] == [0; 32] {
                 // Not there yet, or another root took its place.
                 let settling = now_ms.saturating_sub(h.at_ms) < SETTLE_MS;
@@ -595,4 +602,43 @@ fn calldata(remote: &mut Chain, answer: &Value, function: &str) -> Result<Vec<u8
         remote.node.rotate();
         e
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chain::testing::chain;
+
+    #[test]
+    fn what_another_relayer_did_first_is_no_problem() {
+        let mut host = chain(|_| {
+            let data = hex(&abi::call("NotNewer()", &[]));
+            Err(json!({"message": "execution reverted", "data": data}))
+        });
+        let call = ([1; 20], vec![]);
+        let done = upkeep(&mut host, 0, call.clone(), Class::Keys, Job::Rotate(1));
+        assert_eq!(done, Ok(()));
+        let mut host = chain(|_| Err(json!({"message": "execution reverted"})));
+        let failed = upkeep(&mut host, 0, call, Class::Keys, Job::Rotate(1));
+        assert_eq!(
+            failed.unwrap_err().text,
+            "north: Rotate(1) would fail: execution reverted"
+        );
+    }
+
+    #[test]
+    fn a_root_holds_a_limited_number_of_proofs() {
+        let mut remote = chain(|_| Err(json!({"message": "not asked"})));
+        let mut link = Link::default();
+        assert_eq!(link.take(&mut remote, 5, [1; 32], &[], 0), Ok(true));
+        for n in 0..=2 * MAX_SLOTS {
+            let mut slot = [0; 32];
+            slot[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            let (value, proof) = ([0; 32], vec![]);
+            let held = &mut link.held[0];
+            held.slots.insert(slot, SlotValue { value, proof });
+        }
+        assert_eq!(link.take(&mut remote, 5, [1; 32], &[], 0), Ok(true));
+        assert!(link.held.len() == 1 && link.held[0].slots.is_empty());
+    }
 }
