@@ -49,8 +49,9 @@ pub const MAX_TX_BYTES: usize = 128 << 10;
 /// [`MAX_TX_BYTES`], which could carry about 1 400 of them, costs to read.
 pub const MAX_AUTHORIZATIONS: usize = 64;
 /// The transactions of the bulk lane (spec 06 §5.2) hold at most this
-/// fraction of [`PoolLimits::max_bytes`] (spec 14 §4): about a thousand cheap
-/// uploads would otherwise fill the pool by their bytes.
+/// fraction of [`PoolLimits::max_bytes`] and of [`PoolLimits::max_txs`] (spec
+/// 14 §4): about a thousand cheap uploads would otherwise fill the pool by
+/// their bytes, and small ones, of which a block runs a few, by their number.
 pub const LANE_SHARE_DIVISOR: usize = 4;
 /// The least increase, in percent, of both fee fields that lets a transaction
 /// replace one with the same sender and nonce: geth's default price bump.
@@ -368,6 +369,8 @@ pub struct Mempool {
     lane: Option<BulkLane>,
     /// Bytes of the lane's transactions.
     lane_bytes: usize,
+    /// Number of the lane's transactions.
+    lane_txs: usize,
     arrivals: u64,
     /// Capacity; see [`PoolLimits`].
     pub limits: PoolLimits,
@@ -413,6 +416,12 @@ impl Mempool {
         self.lane_bytes
     }
 
+    /// Number of the bulk lane's transactions held.
+    #[must_use]
+    pub fn lane_txs(&self) -> usize {
+        self.lane_txs
+    }
+
     /// Whether `tx` is a transaction of the bulk lane in force.
     #[must_use]
     pub fn in_lane(&self, tx: &PoolTx) -> bool {
@@ -431,12 +440,14 @@ impl Mempool {
         self.lane = lane;
         let of_lane: Vec<&PoolTx> = self.iter().filter(|tx| self.in_lane(tx)).collect();
         let bytes = of_lane.iter().map(|tx| tx.raw.len()).sum();
+        let txs = of_lane.len();
         let stuck: Vec<[u8; 32]> = of_lane
             .iter()
             .filter(|tx| self.check_lane(tx).is_err())
             .map(|tx| tx.hash)
             .collect();
         self.lane_bytes = bytes;
+        self.lane_txs = txs;
         for hash in &stuck {
             self.remove(hash);
         }
@@ -601,10 +612,14 @@ impl Mempool {
         };
         // A delegated account's code can spend its balance outside its own
         // transactions, so the pool holds at most one of them at a time, as
-        // geth does; a replacement of it is still allowed.
+        // geth does; a replacement of it is still allowed, and so is the
+        // account's next one when only queued ones are held, left from before
+        // the delegation: without it none of them could ever run, and the
+        // account could send nothing more.
         let delegated =
             queue.account.code_hash != [0; 32] || self.authorities.contains_key(&tx.sender);
-        if delegated && !queue.txs.contains_key(&tx.nonce) {
+        let next = tx.nonce == queue.account.nonce;
+        if delegated && !next && !queue.txs.contains_key(&tx.nonce) {
             return Err(PoolError::InflightLimit);
         }
         let Some(old) = queue.txs.get(&tx.nonce) else {
@@ -696,7 +711,7 @@ impl Mempool {
     /// displaced.
     fn put(&mut self, tx: PoolTx) -> Option<PoolTx> {
         let (sender, nonce, hash, len) = (tx.sender, tx.nonce, tx.hash, tx.raw.len());
-        let of_lane = if self.in_lane(&tx) { len } else { 0 };
+        let of_lane = self.in_lane(&tx);
         for authority in &tx.authorities {
             *self.authorities.entry(*authority).or_default() += 1;
         }
@@ -707,7 +722,10 @@ impl Mempool {
         }
         self.index.insert(hash, (sender, nonce));
         self.bytes += len;
-        self.lane_bytes += of_lane;
+        if of_lane {
+            self.lane_bytes += len;
+            self.lane_txs += 1;
+        }
         old
     }
 
@@ -717,6 +735,7 @@ impl Mempool {
         self.bytes -= tx.raw.len();
         if self.in_lane(tx) {
             self.lane_bytes -= tx.raw.len();
+            self.lane_txs -= 1;
         }
         self.unname(&tx.authorities);
     }
@@ -758,19 +777,21 @@ impl Mempool {
     fn plan_eviction(&self, sender: &Address, nonce: u64, base_fee: u128) -> Option<Vec<[u8; 32]>> {
         let limits = self.limits;
         let (_, mut queued) = self.status();
-        let (mut count, mut bytes, mut lane_bytes) = (self.len(), self.bytes, self.lane_bytes);
+        let (mut count, mut bytes) = (self.len(), self.bytes);
+        let (mut lane_txs, mut lane_bytes) = (self.lane_txs, self.lane_bytes);
         let queue = self.queues.get(sender)?;
         let (newcomer, newcomer_pending) = (queue.txs.get(&nonce)?, queue.is_pending(nonce));
         // The lane's share binds its own transactions, not the others'.
-        let share = if self.in_lane(newcomer) {
-            limits.max_bytes / LANE_SHARE_DIVISOR
-        } else {
-            usize::MAX
+        let shared = self.in_lane(newcomer);
+        let over_share = |txs: usize, bytes: usize| {
+            shared
+                && (txs > limits.max_txs / LANE_SHARE_DIVISOR
+                    || bytes > limits.max_bytes / LANE_SHARE_DIVISOR)
         };
         let over = |count: usize, bytes: usize, queued: usize| {
             count > limits.max_txs || bytes > limits.max_bytes || queued > limits.max_queued
         };
-        if lane_bytes <= share && !over(count, bytes, queued) {
+        if !over_share(lane_txs, lane_bytes) && !over(count, bytes, queued) {
             return Some(Vec::new());
         }
         // Each queue's pending run, read once.
@@ -804,8 +825,13 @@ impl Mempool {
         let of_lane = of_lane.map(|(_, tx)| (true, *tx));
         let of_any = candidates.iter().map(|(_, tx)| (false, *tx));
         for (for_share, tx) in of_lane.chain(of_any) {
+            if !for_share && over_share(lane_txs, lane_bytes) {
+                // Cheap transactions of others do not make up for it, not
+                // even with an upload behind one of them.
+                return None;
+            }
             let enough = if for_share {
-                lane_bytes <= share
+                !over_share(lane_txs, lane_bytes)
             } else {
                 !over(count, bytes, queued)
             };
@@ -822,13 +848,14 @@ impl Mempool {
                 bytes -= gone.raw.len();
                 if self.in_lane(gone) {
                     lane_bytes -= gone.raw.len();
+                    lane_txs -= 1;
                 }
                 queued -= usize::from(!pending(gone));
                 victims.push(gone.hash);
             }
             cut.insert(tx.sender, tx.nonce);
         }
-        (lane_bytes <= share && !over(count, bytes, queued)).then_some(victims)
+        (!over_share(lane_txs, lane_bytes) && !over(count, bytes, queued)).then_some(victims)
     }
 
     /// Drops `sender`'s first unfunded pending transaction if its nonce is

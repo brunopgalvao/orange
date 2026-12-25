@@ -207,6 +207,13 @@ fn the_lanes_share_keeps_the_eviction_order() {
         [cheap.hash],
         "one that is not of the lane evicts as ever"
     );
+    // Nor does a cheap one that has an upload behind it make room in the
+    // share, when the pool is full too.
+    let mut pool = small(lane(100, u64::MAX, 8));
+    for t in [&cheap, &upload(1, 1, 9, 90), &dear] {
+        add(&mut pool, t).unwrap();
+    }
+    assert_eq!(add(&mut pool, &upload(4, 0, 5, 50)), Err(PoolError::Full));
     // Room in the share does not make room in the pool.
     let mut pool = small(lane(100, u64::MAX, 8));
     for t in [&cheap, &dear, &sized(6, 0, 9, 90)] {
@@ -355,8 +362,74 @@ fn model(pool: &Mempool, max_bytes: usize, max_gas: u64, base_fee: u128) -> Vec<
     }
 }
 
+/// The transactions the pool holds once `new` arrived, by the rules of spec
+/// 14 §2 and §4 applied one eviction at a time to a plain list; `None` if it
+/// is refused. `account` is the nonce of every sender's account.
+fn arrival(pool: &Mempool, new: &PoolTx, account: &[u64; 5]) -> Option<Vec<[u8; 32]>> {
+    let mut held: Vec<PoolTx> = pool.iter().cloned().collect();
+    let hashes = |held: &[PoolTx]| {
+        let mut hashes: Vec<[u8; 32]> = held.iter().map(|t| t.hash).collect();
+        hashes.sort_unstable();
+        hashes
+    };
+    if held.iter().any(|t| t.hash == new.hash) {
+        return Some(hashes(&held));
+    }
+    let same = |t: &PoolTx| (t.sender, t.nonce) == (new.sender, new.nonce);
+    if pool.check_lane(new).is_err() || held.iter().any(|t| same(t) && !new.bumps(t)) {
+        return None;
+    }
+    held.retain(|t| !same(t));
+    held.push(PoolTx {
+        arrival: u64::MAX,
+        ..new.clone()
+    });
+    let limits = pool.limits;
+    let theirs = held.iter().filter(|t| t.sender == new.sender);
+    if theirs.map(|t| t.gas).sum::<u64>() > limits.per_sender_gas {
+        return None;
+    }
+    let all = held.clone();
+    let pending = |t: &PoolTx| {
+        (account[usize::from(t.sender[0])]..t.nonce)
+            .all(|n| all.iter().any(|o| (o.sender, o.nonce) == (t.sender, n)))
+    };
+    let bytes = |of: &[&PoolTx]| of.iter().map(|t| t.raw.len()).sum::<usize>();
+    for share in [true, false] {
+        loop {
+            let of_lane: Vec<&PoolTx> = held.iter().filter(|t| pool.in_lane(t)).collect();
+            let whole: Vec<&PoolTx> = held.iter().collect();
+            let within = if share {
+                !pool.in_lane(new)
+                    || of_lane.len() <= limits.max_txs / 4
+                        && bytes(&of_lane) <= limits.max_bytes / 4
+            } else {
+                whole.len() <= limits.max_txs
+                    && bytes(&whole) <= limits.max_bytes
+                    && whole.iter().filter(|t| !pending(t)).count() <= limits.max_queued
+            };
+            if within {
+                break;
+            }
+            let victim = if share { of_lane } else { whole }
+                .into_iter()
+                .filter(|t| t.sender != new.sender)
+                .filter(|t| match (pending(new), pending(t)) {
+                    (true, false) => true,
+                    (false, true) => false,
+                    _ => new.outbids(t, 0),
+                })
+                .min_by_key(|t| (pending(t), t.tip_at(0), Reverse(t.arrival)))?
+                .clone();
+            held.retain(|t| t.sender != victim.sender || t.nonce < victim.nonce);
+        }
+    }
+    Some(hashes(&held))
+}
+
 #[derive(Debug, Clone)]
 enum Op {
+    Remove(usize),
     Insert(u8, u64, u128, usize, u64, bool),
     Lane(Option<(u32, u64, u32)>),
     Block(usize, usize),
@@ -368,13 +441,15 @@ fn op() -> impl Strategy<Value = Op> {
         12 => (0u8..5, 0u64..5, 1u128..40, 25usize..120, 1u64..5, any::<bool>())
             .prop_map(|(s, n, fee, size, gas, up)| Op::Insert(s, n, fee, size, gas, up)),
         1 => prop::option::of(limits).prop_map(Op::Lane),
+        1 => (0usize..14).prop_map(Op::Remove),
         1 => (0usize..8, 0usize..8).prop_map(|(ran, listed)| Op::Block(ran, listed)),
     ]
 }
 
 proptest! {
     /// Under random lanes, blocks and arrivals: the lane's bytes are counted
-    /// right and within their share after each of its arrivals, nothing that
+    /// right and within their share after each of its arrivals, an arrival
+    /// leaves what the model of it does, nothing that
     /// can never run waits, and a take is what the model takes, with a lane
     /// and without.
     #[test]
@@ -387,6 +462,8 @@ proptest! {
         let mut pool = Mempool::new(PoolLimits {
             max_bytes: 1_200,
             max_txs: 14,
+            max_queued: 6,
+            per_sender_gas: 12,
             ..PoolLimits::default()
         });
         let mut account = [0u64; 5];
@@ -397,15 +474,30 @@ proptest! {
                     let t = if up { upload(s, n, fee, size) } else { sized(s, n, fee, size) };
                     let (before, held) = (pool.lane_bytes(), pool.len());
                     let new = pool.get(&t.hash).is_none();
-                    let added = pool.insert(PoolTx { gas, ..t.clone() }, rich(account[usize::from(s)]), 0);
+                    let t = PoolTx { gas, ..t };
+                    let expected = arrival(&pool, &t, &account);
+                    let was = pool.iter().map(|t| t.hash).collect::<Vec<_>>();
+                    let added = pool.insert(t.clone(), rich(account[usize::from(s)]), 0);
+                    let mut now: Vec<[u8; 32]> = pool.iter().map(|t| t.hash).collect();
+                    if added.is_ok() {
+                        now.sort_unstable();
+                    }
+                    prop_assert_eq!(added.is_ok(), expected.is_some());
+                    prop_assert_eq!(now, expected.unwrap_or(was));
                     if added.is_err() {
                         prop_assert_eq!((pool.lane_bytes(), pool.len()), (before, held));
                     } else if new && pool.in_lane(&t) {
-                        prop_assert!(pool.lane_bytes() <= 300);
+                        prop_assert!(pool.lane_bytes() <= 300 && pool.lane_txs() <= 3);
                     }
                 }
                 Op::Lane(limits) => {
                     pool.set_lane(limits.map(|(bytes, gas, txs)| lane(bytes, gas, txs)));
+                }
+                Op::Remove(i) => {
+                    let hash = pool.iter().map(|t| t.hash).nth(i);
+                    if let Some(hash) = hash {
+                        prop_assert!(pool.remove(&hash).is_some());
+                    }
                 }
                 Op::Block(ran, listed) => {
                     // The first of a take ran, the rest it was refused.
@@ -428,10 +520,55 @@ proptest! {
             check(&pool);
             let of_lane: Vec<&PoolTx> = pool.iter().filter(|t| pool.in_lane(t)).collect();
             prop_assert_eq!(of_lane.iter().map(|t| t.raw.len()).sum::<usize>(), pool.lane_bytes());
+            prop_assert_eq!(of_lane.len(), pool.lane_txs());
             prop_assert!(of_lane.iter().all(|t| pool.check_lane(t).is_ok()));
             let taken = pool.take(max_bytes, max_gas, &[], base_fee);
             let taken: Vec<[u8; 32]> = taken.iter().map(|raw| keccak256(raw)).collect();
             prop_assert_eq!(taken, model(&pool, max_bytes, max_gas, base_fee));
         }
     }
+}
+
+#[test]
+fn tiny_uploads_do_not_hold_every_place_of_the_pool() {
+    // The lane runs a few of them a block, so were they not bound in number
+    // they would keep others out while blocks have room.
+    let mut pool = Mempool::new(PoolLimits {
+        max_txs: 16,
+        ..PoolLimits::default()
+    });
+    pool.set_lane(Some(lane(1_000, u64::MAX, 1)));
+    for i in 0..16 {
+        let _ = add(&mut pool, &upload(1 + i, 0, 100, 0));
+    }
+    add(&mut pool, &tx(100, 0, 1)).unwrap();
+    assert_eq!((pool.lane_txs(), pool.len()), (4, 5));
+    // One that pays more takes the place of the cheapest, the latest of them.
+    let evicted = add(&mut pool, &upload(101, 0, 110, 0)).unwrap().evicted;
+    assert_eq!(evicted, [upload(4, 0, 100, 0).hash]);
+    assert_eq!((pool.lane_txs(), pool.len()), (4, 5));
+}
+
+#[test]
+fn a_delegated_sender_can_fill_the_gap_before_what_a_block_left() {
+    let mut pool = Mempool::default();
+    let txs = [tx(1, 0, 9), tx(1, 1, 9), tx(1, 2, 9)];
+    for t in &txs {
+        add(&mut pool, t).unwrap();
+    }
+    // Another's transaction delegated the account, and its first could not
+    // run: the two behind wait for a nonce it must be able to send.
+    let carried = txs.each_ref().map(|t| t.hash);
+    pool.remove_carried(&carried, &HashSet::new(), &|_| 0);
+    let delegated = Account {
+        code_hash: [7; 32],
+        ..rich(0)
+    };
+    pool.reset(&[1; 20], delegated.clone());
+    assert_eq!(pool.status(), (0, 2));
+    // Any other nonce is still refused.
+    let further = pool.insert(tx(1, 3, 9), delegated.clone(), 0);
+    assert_eq!(further, Err(PoolError::InflightLimit));
+    pool.insert(tx(1, 0, 8), delegated, 0).unwrap();
+    assert_eq!(pool.status(), (3, 0));
 }
