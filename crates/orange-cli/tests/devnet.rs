@@ -633,7 +633,7 @@ fn an_upgrade_is_proposed_to_a_node_that_does_not_know_orange_status() {
     ])
     .unwrap();
     assert!(
-        report.ends_with("in blocks 5..5\nproposed   block 6\nactivation 9"),
+        report.ends_with("at heights 5..5\nproposed   height 6\nactivation 9"),
         "{report}"
     );
     // Any other error is the node's, and ends the command.
@@ -695,9 +695,9 @@ fn a_proposal_that_lands_too_late_is_sent_again_with_more_slack() {
     assert!(report.starts_with("code hash  0x"), "{report}");
     assert!(
         report.ends_with(
-            "staged     1 chunks (8 bytes) in blocks 5..5\n\
+            "staged     1 chunks (8 bytes) at heights 5..5\n\
              resent     1 time: a proposal landed too late for its activation height\n\
-             proposed   block 10\n\
+             proposed   height 10\n\
              activation 15"
         ),
         "{report}"
@@ -717,7 +717,7 @@ fn a_proposal_that_lands_too_late_is_sent_again_with_more_slack() {
     assert!(
         report.ends_with(
             "resent     2 times: a proposal landed too late for its activation height\n\
-             proposed   block 15\n\
+             proposed   height 15\n\
              activation 24"
         ),
         "{report}"

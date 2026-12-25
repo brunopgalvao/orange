@@ -224,7 +224,7 @@ pub fn submit(
         }
     };
     Ok(format!(
-        "code hash  {}\nstaged     {} chunks ({} bytes) in blocks {}..{}{resent}\nproposed   block {proposed_at}\nactivation {activation_height}",
+        "code hash  {}\nstaged     {} chunks ({} bytes) at heights {}..{}{resent}\nproposed   height {proposed_at}\nactivation {activation_height}",
         data(&code_hash),
         chunks.len(),
         code.len(),
