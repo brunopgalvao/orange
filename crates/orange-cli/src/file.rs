@@ -6,7 +6,18 @@
 //! orange file put --file <path> --storage <address> --key-file <path> [--rpc 127.0.0.1:8545]
 //!               [--periods 1] [--auto-renew] [--window 32] [--timeout <s>]
 //! orange file get --id <0x file id> --storage <address> --out <path> [--rpc 127.0.0.1:8545]
+//! orange file renew   --id <0x file id> --days <n> --storage <address> --key-file <path>
+//! orange file remove  --id <0x file id> --storage <address> --key-file <path>
+//! orange file release --id <0x file id> --owner <address> --storage <address> --key-file <path>
 //! ```
+//!
+//! An operator's `deploy` and `check` are in [`crate::file_setup`]. Every
+//! command waits until `--timeout` for a node that answered before and went
+//! away, and goes on when it is back.
+//!
+//! `put`, `renew`, `remove` and `release` take `--chain-id` too, and then
+//! send nothing to another chain. Without it they sign for the chain the
+//! node names, so use it with a node that is not yours.
 //!
 //! `--storage` is the address of the chain's `FileStorage` proxy. `put`
 //! requests the file for the account of the key, sends the chunks the chain
@@ -22,6 +33,12 @@
 //! `get` needs no trust in the node: the id of what it read has to be the id
 //! asked for, or nothing is written. A file of the name given by `--out` is
 //! replaced only by a whole one.
+//!
+//! `renew` pays, at the price of the day, for as many periods of 30 days as
+//! it takes for the account's file to stay `--days` from now, and for none
+//! if it does already. `remove` gives the account's file up, and `release`
+//! clears somebody's hold whose time is over; both pay the deposit to the
+//! account.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -34,7 +51,8 @@ use orange_host::hash::keccak256;
 use orange_rpc::methods::{data, parse_hex};
 use serde_json::json;
 
-use crate::client::{address, call, legacy_tx, quantity};
+use crate::client::{Account, Node, STALL, Tx, UNDERPRICED, USED};
+use crate::govern::deadline;
 use crate::{DEFAULT_RPC, arg, key_argument, parse_number};
 
 /// The selector of `FileStorage.put`, which the bulk lane goes by.
@@ -45,20 +63,30 @@ const QUOTE: [u8; 4] = [0x25, 0x3b, 0xdc, 0xda];
 const STATUS: [u8; 4] = [0xd6, 0xd7, 0x6e, 0xd5];
 const READ: [u8; 4] = [0x7b, 0x93, 0x8e, 0xcb];
 
-/// Gas limit of a request and of a confirmation (spec 24 §5.11).
+const RENEW: [u8; 4] = [0x07, 0xb9, 0x0f, 0x98];
+const REMOVE: [u8; 4] = [0x95, 0xbc, 0x26, 0x73];
+const RELEASE: [u8; 4] = [0xd7, 0xc2, 0xee, 0xc7];
+pub(crate) const PRICE: [u8; 4] = [0xa0, 0x35, 0xb1, 0xfe];
+
+/// Gas limit of a request, a confirmation and a renewal (spec 24 §5.11).
 const CALL_GAS: u64 = 500_000;
+
+/// Gas limit of a removal and of a release: of 256 chunks it takes
+/// 1 596 201 (spec 24 §5.11).
+const DROP_GAS: u64 = 2_500_000;
+
+/// Seconds of a period, the least time to buy, and of the grace after a
+/// file's end (spec 24 §5.1).
+const PERIOD: u128 = 30 * 86_400;
+const GRACE: u128 = 7 * 86_400;
+
+/// The most days `renew` buys up to: with whole periods, more could pass
+/// the 365 days that can be paid ahead.
+const MAX_DAYS: u64 = 335;
 
 /// Chunks sent and not yet run, unless `--window` says otherwise: a pool
 /// takes 43 full ones of one account (spec 14 §4).
 pub const WINDOW: u64 = 32;
-
-/// How long nothing may happen before the waiting chunks are sent again, at
-/// a higher price: the pool may have dropped them for others that pay more,
-/// or the base fee may have passed what they offer.
-pub const STALL: Duration = Duration::from_secs(20);
-
-/// The pool's answer to a transaction in another's place for too little.
-const UNDERPRICED: &str = "underpriced";
 
 /// How often a chunk's transaction may run and leave the chunk missing.
 const ATTEMPTS: u32 = 3;
@@ -71,19 +99,19 @@ pub fn put_gas(len: usize) -> u64 {
     250_000 + 2_500_000 * len as u64 / CHUNK_LEN as u64
 }
 
-fn number(v: u128) -> [u8; 32] {
+pub(crate) fn number(v: u128) -> [u8; 32] {
     let mut word = [0; 32];
     word[16..].copy_from_slice(&v.to_be_bytes());
     word
 }
 
-fn account(a: &[u8; 20]) -> [u8; 32] {
+pub(crate) fn padded(a: &[u8; 20]) -> [u8; 32] {
     let mut word = [0; 32];
     word[12..].copy_from_slice(a);
     word
 }
 
-fn encode(selector: [u8; 4], words: &[[u8; 32]]) -> Vec<u8> {
+pub(crate) fn encode(selector: [u8; 4], words: &[[u8; 32]]) -> Vec<u8> {
     [&selector[..], words.as_flattened()].concat()
 }
 
@@ -106,7 +134,7 @@ pub fn put_call(id: &Hash, index: u16, chunk: &[u8], proof: &[Hash]) -> Vec<u8> 
 
 /// A `FileStorage` contract as a node shows it.
 struct Storage<'a> {
-    rpc: &'a str,
+    node: &'a Node<'a>,
     address: [u8; 20],
 }
 
@@ -133,28 +161,80 @@ impl Storage<'_> {
     fn view(&self, from: &[u8; 20], calldata: &[u8], words: usize) -> Result<Vec<u8>, String> {
         let request =
             json!({"from": data(from), "to": data(&self.address), "data": data(calldata)});
-        let out = call(self.rpc, "eth_call", &json!([request, "latest"]))?;
+        let out = self.node.call("eth_call", &json!([request, "latest"]))?;
         out.as_str()
             .and_then(|s| parse_hex(s).ok())
             .filter(|b| b.len() >= 32 * words)
-            .ok_or_else(|| {
-                format!(
-                    "{} does not answer as file storage does",
-                    data(&self.address)
-                )
-            })
+            .ok_or_else(|| self.stranger())
+    }
+
+    fn stranger(&self) -> String {
+        let at = data(&self.address);
+        format!("{at} does not answer as file storage does")
     }
 
     fn status(&self, owner: &[u8; 20], id: &Hash) -> Result<Status, String> {
-        let out = self.view(owner, &encode(STATUS, &[account(owner), *id]), 8)?;
-        let length = word(&out, 1);
+        let out = self.view(owner, &encode(STATUS, &[padded(owner), *id]), 8)?;
+        let length = u64::try_from(word(&out, 1)).unwrap_or(u64::MAX);
+        let chunks = files::chunk_count(length).unwrap_or(0);
+        if (length != 0 && chunks == 0) || word(&out, 2) != chunks.into() {
+            return Err(self.stranger());
+        }
         Ok(Status {
             state: word(&out, 0),
-            length: u64::try_from(length).unwrap_or(u64::MAX),
-            chunks: u16::try_from(word(&out, 2)).unwrap_or(0),
+            length,
+            chunks,
             received: out[96..128].try_into().expect("32 bytes"),
             ends_at: word(&out, 5),
         })
+    }
+
+    /// Sends one call of `account` and waits until it ran; `false` if what it
+    /// was meant to do may have been done by another: see [`Account::send`].
+    fn send(
+        &self,
+        account: &Account<'_>,
+        what: &str,
+        value: u128,
+        input: &[u8],
+        seen: u64,
+    ) -> Result<bool, String> {
+        let tx = Tx {
+            to: Some(self.address),
+            value,
+            gas: if input[..4] == REMOVE || input[..4] == RELEASE {
+                DROP_GAS
+            } else {
+                CALL_GAS
+            },
+            input,
+        };
+        Ok(account.send(what, &tx, seen)?.is_some())
+    }
+
+    /// Buys `periods` more for the account's file `id`, whose hold was read
+    /// after the account's nonce was `nonce`.
+    fn renew(
+        &self,
+        account: &Account<'_>,
+        id: &Hash,
+        periods: u128,
+        nonce: u64,
+    ) -> Result<bool, String> {
+        let owner = account.address();
+        let price = word(&self.view(&owner, &encode(PRICE, &[]), 3)?, 0);
+        let billed = self.status(&owner, id)?.length.next_multiple_of(4_096);
+        let rent = (u128::from(billed) * PERIOD)
+            .checked_mul(periods)
+            .and_then(|time| time.checked_mul(price))
+            .ok_or_else(|| self.stranger())?;
+        // Its own for each renewal: the account's nonce tells them apart, and
+        // makes two commands that found the same hold ask for the same one,
+        // which the contract sells once.
+        let word = number(nonce.into());
+        let request = keccak256(&[&b"orange file renew"[..], id, &word].concat());
+        let input = encode(RENEW, &[request, padded(&owner), *id, number(periods)]);
+        self.send(account, "the renewal", rent, &input, nonce)
     }
 
     /// Chunk `index` of the file `id`.
@@ -169,7 +249,7 @@ impl Storage<'_> {
 }
 
 /// The low half of word `i`: no number the contract answers is longer.
-fn word(out: &[u8], i: usize) -> u128 {
+pub(crate) fn word(out: &[u8], i: usize) -> u128 {
     u128::from_be_bytes(out[32 * i + 16..32 * (i + 1)].try_into().expect("16 bytes"))
 }
 
@@ -179,6 +259,8 @@ pub struct Upload<'a> {
     pub rpc: &'a str,
     /// The `FileStorage` proxy.
     pub storage: [u8; 20],
+    /// The chain it has to be, if given.
+    pub chain: Option<u64>,
     /// The key of the owner, who pays.
     pub key: &'a SigningKey,
     /// The file.
@@ -202,95 +284,6 @@ struct Sent {
 }
 
 impl Upload<'_> {
-    fn storage(&self) -> Storage<'_> {
-        Storage {
-            rpc: self.rpc,
-            address: self.storage,
-        }
-    }
-
-    fn nonce(&self, at: &str) -> Result<u64, String> {
-        let params = json!([data(&address(self.key)), at]);
-        quantity(&call(self.rpc, "eth_getTransactionCount", &params)?)
-    }
-
-    fn price(&self) -> Result<u128, String> {
-        quantity(&call(self.rpc, "eth_gasPrice", &json!([]))?).map(u128::from)
-    }
-
-    fn submit(&self, raw: &[u8]) -> Result<String, String> {
-        call(self.rpc, "eth_sendRawTransaction", &json!([data(raw)]))
-            .map(|hash| hash.as_str().unwrap_or_default().to_owned())
-    }
-
-    /// What to offer after `price` had no effect: a tenth more at least, or
-    /// the pool takes no transaction in another's place (spec 14 §2).
-    fn raised(&self, price: u128) -> Result<u128, String> {
-        Ok(self.price()?.max(price * 11 / 10 + 1))
-    }
-
-    /// Sends one call and waits until it ran, offering more while it does
-    /// not. It returns too when the account's nonce turns out to be used, by
-    /// what an earlier run sent through a node that was ahead of this one:
-    /// the caller looks at the file again.
-    fn send(&self, chain: u64, what: &str, value: u128, calldata: &[u8]) -> Result<(), String> {
-        self.settle()?;
-        let nonce = self.nonce("latest")?;
-        let mut price = self.price()?;
-        let mut hashes = Vec::new();
-        loop {
-            let to = self.storage;
-            let raw = legacy_tx(self.key, chain, nonce, price, CALL_GAS, to, value, calldata);
-            match self.submit(&raw) {
-                Ok(hash) => hashes.push(hash),
-                Err(e) if e.contains(UNDERPRICED) => {}
-                Err(e) if e.contains("nonce too low") && hashes.is_empty() => {
-                    return self.pause(what);
-                }
-                Err(e) if e.contains("nonce too low") => {}
-                Err(e) => return Err(format!("{what}: {e}")),
-            }
-            let sent = Instant::now();
-            while sent.elapsed() < self.stall {
-                for hash in &hashes {
-                    let receipt = call(self.rpc, "eth_getTransactionReceipt", &json!([hash]))?;
-                    match receipt["status"].as_str() {
-                        Some("0x1") => return Ok(()),
-                        Some(_) => return Err(format!("{what} {hash} failed")),
-                        None => {}
-                    }
-                }
-                self.pause(what)?;
-            }
-            price = self.raised(price)?;
-        }
-    }
-
-    /// Waits for what the account has in the node's pool that can run, such
-    /// as what an earlier run of the command sent, as long as it runs: what
-    /// stays is replaced.
-    fn settle(&self) -> Result<(), String> {
-        let (mut nonce, mut moved) = (self.nonce("latest")?, Instant::now());
-        while moved.elapsed() < self.stall && self.nonce("pending")? > nonce {
-            self.pause("the account's earlier transactions")?;
-            let now = self.nonce("latest")?;
-            if now > nonce {
-                (nonce, moved) = (now, Instant::now());
-            }
-        }
-        Ok(())
-    }
-
-    fn pause(&self, what: &str) -> Result<(), String> {
-        if Instant::now() >= self.deadline {
-            return Err(format!(
-                "still waiting for {what} at the timeout; the same command goes on from here"
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(200));
-        Ok(())
-    }
-
     /// Stores the file; what it did, in a few lines.
     ///
     /// # Errors
@@ -305,25 +298,41 @@ impl Upload<'_> {
         let root = files::root(&leaves, &keccak256).expect("a length that was checked");
         let length = self.content.len() as u64;
         let id = files::file_id(length, &root, &keccak256);
-        let (storage, owner) = (self.storage(), address(self.key));
-        let chain = quantity(&call(self.rpc, "eth_chainId", &json!([]))?)?;
-        self.settle()?;
+        let node = Node::new(self.rpc, self.deadline);
+        let account = Account::open(&node, self.key, self.chain, self.stall)?;
+        let owner = account.address();
+        let storage = Storage {
+            node: &node,
+            address: self.storage,
+        };
+        account.settle()?;
         let mut sent = 0;
+        let (mut requested, mut confirmed) = (false, false);
         let ends_at = loop {
+            let seen = account.nonce("latest")?;
             let status = storage.status(&owner, &id)?;
-            let block = call(self.rpc, "eth_getBlockByNumber", &json!(["latest", false]))?;
-            let now = quantity(&block["timestamp"])?;
+            // Nothing that ran is paid for again because it does not show.
+            if (status.state == 0 && requested) || (status.state == 1 && confirmed) {
+                return Err(format!(
+                    "the transactions for {} ran, but the node does not show what they did",
+                    data(&id)
+                ));
+            }
+            if status.state != 0 && status.length != length {
+                return Err(storage.stranger());
+            }
             match status.state {
-                0 => self.request(chain, &id, &root)?,
-                1 if status.ends_at > now.into() => {
-                    sent += self.chunks(chain, &id, &leaves)?;
-                    let confirm = encode(CONFIRM, &[account(&owner), id]);
-                    self.send(chain, "the confirmation", 0, &confirm)?;
+                0 => requested = self.request(&account, &storage, &id, &root, seen)?,
+                1 if status.ends_at > node.time()?.into() => {
+                    sent += self.chunks(&account, &storage, &id, &leaves)?;
+                    let confirm = encode(CONFIRM, &[padded(&owner), id]);
+                    let seen = account.nonce("latest")?;
+                    confirmed = storage.send(&account, "the confirmation", 0, &confirm, seen)?;
                 }
                 2 => break status.ends_at,
                 _ => {
                     return Err(format!(
-                        "the time of {} is over: renew or remove it (spec 24 §5.5), then put it again",
+                        "the time of {} is over: `orange file renew` keeps it if it was stored, and after `orange file remove` it can be put again (spec 24 §5.5)",
                         data(&id)
                     ));
                 }
@@ -338,11 +347,18 @@ impl Upload<'_> {
     }
 
     /// Asks for the file to be stored, and pays.
-    fn request(&self, chain: u64, id: &Hash, root: &Hash) -> Result<(), String> {
-        let (storage, owner) = (self.storage(), address(self.key));
+    fn request(
+        &self,
+        account: &Account<'_>,
+        storage: &Storage<'_>,
+        id: &Hash,
+        root: &Hash,
+        seen: u64,
+    ) -> Result<bool, String> {
+        let owner = account.address();
         let length = self.content.len() as u128;
         let periods = number(self.periods.into());
-        let ask = [account(&owner), number(length), *root, periods];
+        let ask = [padded(&owner), number(length), *root, periods];
         let quote = storage.view(&owner, &encode(QUOTE, &ask), 7)?;
         if word(&quote, 6) == 0 {
             return Err(format!(
@@ -351,7 +367,7 @@ impl Upload<'_> {
         }
         // The nonce makes it an id of its own: a file whose hold ended can be
         // requested again.
-        let nonce = number(self.nonce("latest")?.into());
+        let nonce = number(seen.into());
         let request = [
             keccak256(&[&b"orange file put"[..], id, &nonce].concat()),
             number(length),
@@ -359,29 +375,47 @@ impl Upload<'_> {
             periods,
             number(self.auto_renew.into()),
         ];
-        let cost = word(&quote, 1) + word(&quote, 2);
-        self.send(chain, "the request", cost, &encode(REQUEST, &request))
+        let cost = word(&quote, 1)
+            .checked_add(word(&quote, 2))
+            .ok_or_else(|| storage.stranger())?;
+        storage.send(
+            account,
+            "the request",
+            cost,
+            &encode(REQUEST, &request),
+            seen,
+        )
     }
 
     /// Sends the chunks the chain does not hold until it holds them all; how
     /// many transactions that took.
-    fn chunks(&self, chain: u64, id: &Hash, leaves: &[Hash]) -> Result<usize, String> {
-        let (storage, owner) = (self.storage(), address(self.key));
+    fn chunks(
+        &self,
+        account: &Account<'_>,
+        storage: &Storage<'_>,
+        id: &Hash,
+        leaves: &[Hash],
+    ) -> Result<usize, String> {
+        let owner = account.address();
         let chunks: Vec<&[u8]> = self.content.chunks(CHUNK_LEN).collect();
         let sign = |index: u16, nonce: u64, price: u128| {
             let chunk = chunks[usize::from(index)];
             let proof = files::proof(leaves, index, &keccak256).expect("a chunk of the file");
-            let (gas, input) = (put_gas(chunk.len()), put_call(id, index, chunk, &proof));
-            let to = self.storage;
-            legacy_tx(self.key, chain, nonce, price, gas, to, 0, &input)
+            let tx = Tx {
+                to: Some(storage.address),
+                value: 0,
+                gas: put_gas(chunk.len()),
+                input: &put_call(id, index, chunk, &proof),
+            };
+            account.sign(nonce, price, &tx)
         };
         // By nonce, and how often each chunk's transaction left it missing.
         let mut waiting: BTreeMap<u64, Sent> = BTreeMap::new();
         let mut failed: BTreeMap<u16, u32> = BTreeMap::new();
-        let (mut price, mut total, mut moved) = (self.price()?, 0, Instant::now());
+        let (mut price, mut total, mut moved) = (account.price()?, 0, Instant::now());
         loop {
             // The nonce first: what it has passed, the status then shows.
-            let nonce = self.nonce("latest")?;
+            let nonce = account.nonce("latest")?;
             let missing = storage.status(&owner, id)?.missing();
             if missing.is_empty() {
                 return Ok(total);
@@ -402,10 +436,10 @@ impl Upload<'_> {
                 }
             }
             if moved.elapsed() >= self.stall {
-                price = self.raised(price)?;
+                price = account.raised(price)?;
                 for (nonce, tx) in &mut waiting {
                     // Refused, it is one the pool has or has run by now.
-                    if let Ok(hash) = self.submit(&sign(tx.index, *nonce, price)) {
+                    if let Ok(hash) = account.submit(&sign(tx.index, *nonce, price)) {
                         tx.hash = hash;
                     }
                 }
@@ -419,18 +453,20 @@ impl Upload<'_> {
                 if waiting.values().any(|tx| tx.index == index) {
                     continue;
                 }
-                let hash = match self.submit(&sign(index, next, price)) {
+                let hash = match account.submit(&sign(index, next, price)) {
                     Ok(hash) => hash,
                     // Another has the nonce: it runs, or is replaced.
                     Err(e) if e.contains(UNDERPRICED) => String::new(),
                     // Uploads hold their share of the pool: wait for room.
                     Err(e) if e.contains("txpool is full") => break,
+                    // The node has moved on meanwhile: look again.
+                    Err(e) if e.contains(USED) => break,
                     Err(e) => return Err(format!("chunk {index}: {e}")),
                 };
                 waiting.insert(next, Sent { index, hash });
                 (next, total) = (next + 1, total + 1);
             }
-            self.pause("the chunks")?;
+            account.node.pause("the chunks")?;
         }
     }
 }
@@ -440,9 +476,9 @@ impl Upload<'_> {
 /// # Errors
 /// If the chain does not hold the whole file, or what the node answers is
 /// not the file of that id.
-pub fn fetch(rpc: &str, storage: [u8; 20], id: &Hash) -> Result<Vec<u8>, String> {
+pub fn fetch(node: &Node<'_>, storage: [u8; 20], id: &Hash) -> Result<Vec<u8>, String> {
     let storage = Storage {
-        rpc,
+        node,
         address: storage,
     };
     let status = storage.status(&[0; 20], id)?;
@@ -463,12 +499,101 @@ pub fn fetch(rpc: &str, storage: [u8; 20], id: &Hash) -> Result<Vec<u8>, String>
     }
     if files::id_of(&content, &keccak256) != Some(*id) {
         return Err(format!(
-            "{rpc} answered {} bytes that are not the file {}",
+            "{} answered {} bytes that are not the file {}",
+            node.rpc(),
             content.len(),
             data(id)
         ));
     }
     Ok(content)
+}
+
+/// Runs `orange file renew`, `remove` or `release`: one call for one hold,
+/// sent only if there is something left for it to do.
+fn change(args: &[String]) -> Result<String, String> {
+    let act = args[2].as_str();
+    let id: Hash = hex_argument(args, "--id")?;
+    let address = hex_argument(args, "--storage")?;
+    let days = match (act, parse_number(args, "--days")?) {
+        ("renew", None) => return Err("--days is required".to_owned()),
+        ("renew", Some(n)) if !(1..=MAX_DAYS).contains(&n) => {
+            return Err(format!("--days must be 1 to {MAX_DAYS}"));
+        }
+        (_, days) => days.unwrap_or(0),
+    };
+    let owner: Option<[u8; 20]> = match act {
+        "release" => Some(hex_argument(args, "--owner")?),
+        _ => None,
+    };
+    if arg(args, "--key").is_some() {
+        return Err("orange file takes the key from --key-file alone".to_owned());
+    }
+    let key = key_argument(args)?.ok_or("--key-file is required")?;
+    let rpc = arg(args, "--rpc");
+    let node = Node::new(
+        rpc.as_deref().unwrap_or(DEFAULT_RPC),
+        deadline(args, 3_600)?,
+    );
+    let account = Account::open(&node, &key, parse_number(args, "--chain-id")?, STALL)?;
+    let owner = owner.unwrap_or_else(|| account.address());
+    let storage = Storage {
+        node: &node,
+        address,
+    };
+    let name = data(&id);
+    let mut sent = false;
+    // Of `renew`: until when, by the clock as it was first read, or a period
+    // more would be due for the seconds the first one takes to be bought.
+    let mut until = None;
+    account.settle()?;
+    loop {
+        let nonce = account.nonce("latest")?;
+        let hold = storage.status(&owner, &id)?;
+        let now = u128::from(node.time()?);
+        if hold.state == 0 {
+            return match (act, sent) {
+                ("renew", _) => Err(format!("{} has no hold on {name}", data(&owner))),
+                (_, true) => Ok(format!("{name} is no longer held by {}", data(&owner))),
+                (_, false) => Ok(format!(
+                    "{} has no hold on {name}: nothing was sent",
+                    data(&owner)
+                )),
+            };
+        }
+        let end = *until.get_or_insert(now + u128::from(days) * 86_400);
+        if sent && !(act == "renew" && hold.ends_at >= end) {
+            return Err(format!(
+                "the transaction to {act} {name} ran, but the node does not show what it did"
+            ));
+        }
+        sent = match act {
+            "renew" => {
+                if hold.state == 1 {
+                    return Err(format!("{name} is not stored yet: `orange file put` it"));
+                }
+                if hold.ends_at >= end {
+                    let how = if sent { "renewed" } else { "nothing was sent" };
+                    return Ok(format!(
+                        "{name} is stored until unix time {}: {how}",
+                        hold.ends_at
+                    ));
+                }
+                storage.renew(&account, &id, (end - hold.ends_at).div_ceil(PERIOD), nonce)?
+            }
+            "remove" => storage.send(&account, "the removal", 0, &encode(REMOVE, &[id]), nonce)?,
+            _ => {
+                let grace = if hold.state == 1 { 0 } else { GRACE };
+                let from = hold.ends_at.saturating_add(grace);
+                if now < from {
+                    return Err(format!(
+                        "{name} can be released from unix time {from}, and it is {now}"
+                    ));
+                }
+                let input = encode(RELEASE, &[padded(&owner), id]);
+                storage.send(&account, "the release", 0, &input, nonce)?
+            }
+        };
+    }
 }
 
 fn check_length(length: u64) -> Result<(), String> {
@@ -542,13 +667,13 @@ pub fn run(args: &[String]) -> Result<String, String> {
             Upload {
                 rpc,
                 storage: hex_argument(args, "--storage")?,
+                chain: parse_number(args, "--chain-id")?,
                 key: &key,
                 content: &content_argument(args)?,
                 periods: small("--periods", 1)?,
                 auto_renew: args.iter().any(|a| a == "--auto-renew"),
                 window: small("--window", WINDOW)? as usize,
-                deadline: Instant::now()
-                    + Duration::from_secs(parse_number(args, "--timeout")?.unwrap_or(3_600)),
+                deadline: deadline(args, 3_600)?,
                 stall: STALL,
             }
             .run()
@@ -556,7 +681,8 @@ pub fn run(args: &[String]) -> Result<String, String> {
         "get" => {
             let id = hex_argument(args, "--id")?;
             let out = path_argument(args, "--out")?;
-            let content = fetch(rpc, hex_argument(args, "--storage")?, &id)?;
+            let node = Node::new(rpc, deadline(args, 3_600)?);
+            let content = fetch(&node, hex_argument(args, "--storage")?, &id)?;
             write_whole(&out, &content)?;
             Ok(format!(
                 "{out}: {} bytes, the file {}",
@@ -564,6 +690,9 @@ pub fn run(args: &[String]) -> Result<String, String> {
                 data(&id)
             ))
         }
+        "renew" | "remove" | "release" => change(args),
+        "deploy" => crate::file_setup::deploy(args),
+        "check" => crate::file_setup::check(args),
         _ => Err(crate::USAGE.to_owned()),
     }
 }

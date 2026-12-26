@@ -152,6 +152,26 @@ fn a_relayer_gets_certificates_and_outbox_proofs() {
     );
     let header = rpc.node_mut().block_by_number(anchor).unwrap().unwrap();
     assert_eq!(proof["anchorRoot"], json!(data(&header.state_root)));
+    // Without knowing which height to ask for: the same, but for the certificate's bytes.
+    let mut covering = proof.clone();
+    covering.as_object_mut().unwrap().remove("certificate");
+    let ask = |height: u64, key: u64| json!([format!("{height:#x}"), format!("{key:#x}")]);
+    assert_eq!(
+        ok(&mut rpc, "orange_getCoveringProof", ask(sent_at, 0)),
+        covering
+    );
+    assert_eq!(
+        ok(&mut rpc, "orange_getCoveringProof", ask(head, 0)),
+        Value::Null
+    );
+    assert_eq!(
+        err(&mut rpc, "orange_getCoveringProof", ask(sent_at, 7)),
+        (-32000, "the chain holds no key set 7".to_string())
+    );
+    for method in ["orange_getCoveringProof", "orange_getRecovery"] {
+        assert_eq!(err(&mut rpc, method, json!([])).0, -32602);
+        assert_eq!(err(&mut rpc, method, json!(["0x1"])).0, -32602);
+    }
     // The outbox slot of message 1 against that root.
     let slot = ok(
         &mut rpc,
@@ -250,4 +270,25 @@ fn a_relayer_gets_the_handoffs_of_a_rotating_key() {
         Value::Null
     );
     assert_eq!(err(&mut rpc, "orange_getRotation", json!([])).0, -32602);
+    // Whatever a stranger asks for, a node answers, and at once.
+    let numbers = ["0x0", "0x1", "0xfffffffffffffffe", "0xffffffffffffffff"];
+    let started = std::time::Instant::now();
+    for (a, b) in numbers.iter().flat_map(|a| numbers.map(|b| (a, b))) {
+        for method in ["orange_getCoveringProof", "orange_getRecovery"] {
+            let call = json!({"id": 1, "method": method, "params": [a, b]});
+            let answer = rpc.handle(&call);
+            assert!(answer.is_object(), "{method} {a} {b}: {answer}");
+        }
+        for method in [
+            "orange_getRotation",
+            "orange_getFinalityProof",
+            "orange_getOutboxProof",
+        ] {
+            for params in [json!([a]), json!([a, b])] {
+                let answer = rpc.handle(&json!({"id": 1, "method": method, "params": params}));
+                assert!(answer.is_object(), "{method} {params}: {answer}");
+            }
+        }
+    }
+    assert!(started.elapsed().as_secs() < 20);
 }

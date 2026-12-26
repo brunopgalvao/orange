@@ -50,7 +50,9 @@ use orange_bridge::{
 };
 use orange_node::keystore::{Keystore, encryption_key};
 use orange_node::{HISTORY_KEYS_PER_BLOCK, Node, NodeConfig, Sim, validator_id};
+use orange_rpc::Rpc;
 use orange_trie::keccak256;
+use serde_json::json;
 use support::eth::{ETH_CHAIN_ID, Eth, init_code, word_u64};
 use support::orange::{CHAIN_ID, address, create_address, genesis, kernel_module, key, tx};
 
@@ -1105,6 +1107,26 @@ fn a_light_client_follows_the_group_key_across_epochs() {
     assert_eq!(word_u64(&get_from(&mut eth, stale, "keyId()")), MAX_KEY_AGE);
 }
 
+/// The submission a client holding key set `held` takes, found by reading
+/// every certificate from the top, in epochs of 24 blocks.
+fn one_by_one(node: &mut Node, height: u64, held: u64) -> Option<Submission> {
+    let top = node.finalized_height().unwrap();
+    let lowest = height.max(node.oldest_state());
+    let mut best: Option<Submission> = None;
+    for h in (1..=top).rev() {
+        let found = finality_proof(node, h).unwrap();
+        let Some(s) = found.and_then(|p| Submission::new(&p).ok()) else {
+            continue;
+        };
+        let young = s.anchor_height.saturating_sub(1) / 24 <= held + MAX_KEY_AGE;
+        let above = best.as_ref().map_or(0, |b| b.anchor_height);
+        if s.key_id == Some(held) && young && s.anchor_height >= lowest && s.anchor_height > above {
+            best = Some(s);
+        }
+    }
+    best
+}
+
 /// The `u64` at `key` in `node`'s chain state.
 fn state_u64(node: &Node, key: &[u8]) -> Option<u64> {
     node.state_get(key).map(|v| u64::from_bytes(&v).unwrap())
@@ -1299,4 +1321,36 @@ fn a_light_client_stranded_by_a_superseded_rotation_is_detected_and_recovered() 
     for r in rotations_from(&mut sim.nodes[0], handoff.to).unwrap() {
         assert!(eth.call(RELAYER, client, &r.calldata()).success);
     }
+    // For every key set a client may hold, the search finds what reading all
+    // the certificates from the top finds.
+    let node = &mut sim.nodes[0];
+    let top = node.finalized_height().unwrap();
+    let mut found = 0;
+    for held in (0..=handoff.to).filter(|id| *id != 1) {
+        for height in (0..top).step_by(7).chain([top - 1, top]) {
+            let expected = one_by_one(node, height, held);
+            let searched = submission_covering_key(node, height, held).unwrap();
+            found += u32::from(expected.is_some());
+            assert_eq!(searched.submission, expected, "{height} {held}");
+        }
+    }
+    assert!(found > 0);
+    // Over the JSON-RPC, as a relayer of a live chain asks.
+    let mut rpc = Rpc::new(sim.nodes.remove(0));
+    let mut ask = |held: u64, previous: u64| {
+        let params = json!([format!("{held:#x}"), format!("{previous:#x}")]);
+        rpc.handle(&json!({ "id": 1, "method": "orange_getRecovery", "params": params }))
+    };
+    let answer = ask(1, 0);
+    assert_eq!(answer["result"]["stranded"], true, "{answer}");
+    let to = format!("{:#x}", handoff.to);
+    assert_eq!(answer["result"]["recovery"]["from"], "0x0");
+    assert_eq!(answer["result"]["recovery"]["to"], json!(to));
+    let calldata = orange_rpc::methods::data(&recovery_call.calldata());
+    assert_eq!(answer["result"]["recovery"]["calldata"], json!(calldata));
+    let fine = json!({ "stranded": false, "recovery": null });
+    assert_eq!(ask(handoff.to, 0)["result"], fine);
+    let unknown = ask(1, 1_000);
+    let message = "the chain holds no key set 1000";
+    assert_eq!(unknown["error"]["message"], message, "{unknown}");
 }

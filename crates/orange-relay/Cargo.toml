@@ -1,0 +1,31 @@
+[package]
+name = "orange-relay"
+description = "The relayer of messages between two orange chains (spec 26 §10): it keeps the light clients current, delivers, times out and confirms, over both chains' JSON-RPC"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+# tests/relay.rs is a module of the library's own tests (src/lib.rs).
+autotests = false
+
+[dependencies]
+orange-abi = { path = "../orange-abi" }
+orange-bridge = { path = "../orange-bridge" }
+orange-rlp = { path = "../orange-rlp" }
+orange-trie = { path = "../orange-trie" }
+serde_json = "1"
+k256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+
+[dev-dependencies]
+orange-eth = { path = "../orange-eth" }
+orange-ethlc = { path = "../orange-ethlc", features = ["testing"] }
+orange-host = { path = "../orange-host" }
+orange-node = { path = "../orange-node" }
+orange-recompile = { path = "../orange-recompile" }
+orange-rpc = { path = "../orange-rpc" }
+orange-scratch = { path = "../orange-scratch" }
+revm = { version = "43.0.3", default-features = false, features = ["std"] }
+sha2 = { version = "0.10", default-features = false }
+
+[lints]
+workspace = true

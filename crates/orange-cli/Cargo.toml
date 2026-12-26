@@ -18,15 +18,22 @@ orange-host = { path = "../orange-host" }
 orange-recompile = { path = "../orange-recompile" }
 orange-rpc = { path = "../orange-rpc" }
 orange-metrics = { path = "../orange-metrics" }
+orange-relay = { path = "../orange-relay" }
 orange-rlp = { path = "../orange-rlp" }
+orange-eth = { path = "../orange-eth" }
+orange-vm = { path = "../orange-vm" }
 orange-upgrade = { path = "../orange-upgrade" }
 serde_json = "1"
 k256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 getrandom = "0.3"
 
 [dev-dependencies]
+orange-bridge = { path = "../orange-bridge" }
+orange-ethlc = { path = "../orange-ethlc", features = ["testing"] }
+revm = { version = "43.0.3", default-features = false, features = ["std"] }
+sha2 = { version = "0.10", default-features = false }
+orange-trie = { path = "../orange-trie" }
 orange-bls = { path = "../orange-bls" }
-orange-eth = { path = "../orange-eth" }
 orange-scratch = { path = "../orange-scratch" }
 orange-fuzz = { path = "../orange-fuzz" }
 orange-rpc = { path = "../orange-rpc" }

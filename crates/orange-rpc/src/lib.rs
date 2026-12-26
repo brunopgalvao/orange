@@ -5,7 +5,8 @@
 //! receipts with logs, blocks, `eth_call` and gas estimation, code and
 //! storage, log filters (`eth_getLogs` and the polled filters of
 //! `eth_newFilter`), fee history and the `txpool` namespace, the
-//! bridge relayer's `orange_getFinalityProof`, `orange_getOutboxProof` and
+//! bridge relayer's `orange_getFinalityProof`, `orange_getCoveringProof`,
+//! `orange_getRecovery`, `orange_getOutboxProof` and
 //! `orange_getRotation`, governance's `orange_getGovernance`,
 //! `orange_getProposals` and `orange_getProposal`, `orange_getBulkLane`,
 //! `orange_status`, by which
