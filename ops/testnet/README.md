@@ -188,6 +188,17 @@ orange devnet wait --rpc <all rpcs> --kernel-version 2 --timeout 3600
 4. After the voting period and the timelock anyone executes it: `orange gov execute <id>`. The guardian can veto during the timelock; a majority of stake can stop it on the fast track (`orange gov submit 0x…5010 <cancel calldata>`).
 5. Every operator verifies the switch: `orange devnet wait --rpc <their rpcs> --kernel-version <v>`, and `orange devnet status` shows the same kernel hash everywhere.
 
+Steps 3 and 4 are sent by `orange gov vote <id> yes` and `orange gov execute <id>` themselves with `--key-file <key> --chain-id <id>` (spec 13 §9.11).
+
+**A kernel module, or file storage** (spec 24 §5.14), on either track:
+
+1. One operator writes `files.json` and runs `orange file deploy --settings files.json --key-file <any funded key>`. It prints the proxy's address and the commands of the next step. For another module this step falls away.
+2. The governance key, or a validator under the stake track, runs `orange gov install …` and `orange gov set-bulk-lane …` as printed. Publish `files.json`, the proxy's address and the module's ELF.
+3. Every operator runs `orange file check --settings files.json --storage <proxy> --code file-store.elf` against its own node (`orange gov install … --check` for another module), and votes yes only if it succeeds.
+4. Anyone executes the proposals after the timelock, and every operator runs the check again: every line is `ok`.
+
+Any of these commands can be run again after a crash or a timeout. A module at its address is there for good.
+
 ## 8. The rehearsal, and what it measured
 
 ```sh
@@ -226,6 +237,8 @@ What it means for a testnet at the template's 1 s slots, four validators:
 ## 9. Incidents
 
 **A validator is down.** The others keep finalizing as long as more than two thirds of the stake is up (spec 08). `orange-ops status`, `orange-ops logs <host> 500`; fix and `orange-ops --hosts <host> start`. It resumes from its driver state and syncs the blocks it missed (spec 08 §7a). If the host is lost, see "a key compromise or a lost host" below before running the key anywhere else. A validator that stays down misses its DKG phases and holds no share of the next key; it rejoins the threshold key at the next epoch after it returns.
+
+**A node cannot write** (`OrangeWritesBlocked`, `/status` `writeAlert`, `orange doctor`). The disk is full or read-only. The node votes on nothing until it can write (spec 11 §6.1). Make room; if `writeAlert` starts with `driver store`, the node goes on by itself, and if it asks for a restart, restart it: `orange-host restart`. `OrangeDiskLow` warns below 2 GiB, before that happens.
 
 **The chain stalls** (head age and finality lag alerts on every node). Usually more than a third of the stake is offline or partitioned. `orange devnet status --rpc <all>`: which nodes are up, their heads and peers. Bring validators back; check clocks (`timedatectl`), firewalls on the p2p port, and that peers find each other (`peers` in `/status`; `peers.records` on disk). Nodes resume on their own once a quorum is back; nothing needs resetting. A stall right at an upgrade's activation height with `upgradeAlert` set means hosts that cannot run the new kernel: upgrade the binary on those hosts.
 

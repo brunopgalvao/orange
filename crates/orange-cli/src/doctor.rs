@@ -111,6 +111,14 @@ pub fn parse_status(text: &str) -> Result<Status, String> {
                 None | Some(Value::Null) => None,
                 Some(why) => Some(why.as_str()?.to_owned()),
             },
+            write_alert: match v.get("writeAlert") {
+                None | Some(Value::Null) => None,
+                Some(why) => Some(why.as_str()?.to_owned()),
+            },
+            disk_free: match v.get("diskFreeBytes") {
+                None | Some(Value::Null) => None,
+                Some(n) => Some(n.as_u64()?),
+            },
         })
     };
     status().ok_or_else(|| "status: a field is missing or has the wrong type".to_owned())
@@ -131,6 +139,8 @@ fn limits(args: &[String]) -> Result<Limits, String> {
         max_mempool: number("--max-mempool")?.unwrap_or(d.max_mempool),
         max_call_seconds: number("--max-call-ms")?
             .map_or(d.max_call_seconds, |ms| seconds(ms) / 1000.0),
+        min_disk_free: number("--min-disk-free")?
+            .map_or(d.min_disk_free, |mib| mib.saturating_mul(1 << 20)),
     })
 }
 
