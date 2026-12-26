@@ -674,16 +674,15 @@ impl Link {
             .last_root_ms
             .is_some_and(|last| now_ms.saturating_sub(last) < interval);
         let waiting = |w: &&&Want| now_ms.saturating_sub(w.since_ms) >= patience_ms;
-        let on_the_way = host.wallet.in_flight().any(|j| matches!(j, Job::Root(_)));
+        // One that comes after a handoff would be of the wrong key set.
+        let in_the_way = |j: &Job| matches!(j, Job::Root(_) | Job::Rotate(_));
+        let in_the_way = host.wallet.in_flight().any(in_the_way);
         let lowest = open.iter().filter(waiting).map(|w| w.height).min();
         let Some(lowest) = lowest.map(|h| h.max(latest.saturating_add(1))) else {
             return Ok(0);
         };
-        // One that comes after a handoff would be of the wrong key set.
-        let handoff = |j: &Job| matches!(j, Job::Rotate(_));
-        let too_late = host.wallet.in_flight().any(handoff);
         // Before one there may be no other chance for this key set's.
-        if (soon && !self.rotating) || on_the_way || too_late {
+        if (soon && !self.rotating) || in_the_way {
             return Ok(0);
         }
         if self.held.len() >= MAX_HELD {
@@ -853,6 +852,11 @@ mod tests {
         );
     }
 
+    /// A node that has nothing of what it is asked for.
+    fn nothing(_: &str) -> Result<Value, Value> {
+        Ok(Value::Null)
+    }
+
     fn want(n: u64) -> Want {
         let mut id = [0; 32];
         id[..8].copy_from_slice(&n.to_be_bytes());
@@ -924,11 +928,10 @@ mod tests {
             remote.node = Endpoint::new(Box::new(Script(script)), urls.to_vec());
             remote
         };
-        let none = |_: &str| Ok(Value::Null);
         // A head below the root that is no later than the root was seen: the
         // node has yet to get there, however far it is.
         let mut link = start();
-        let mut behind = remote(none);
+        let mut behind = remote(nothing);
         (behind.time, behind.height) = (109, 1);
         for _ in 0..5 {
             let said = link.compare(&mut host, &mut behind, 100_000);
@@ -955,7 +958,7 @@ mod tests {
         // Later than the root was seen, and still without its block: no
         // such block was there.
         let mut link = start();
-        let mut later = remote(none);
+        let mut later = remote(nothing);
         later.time = 109;
         assert_eq!(link.compare(&mut host, &mut later, 100_000), Ok(()));
         later.time = 110;
@@ -1019,7 +1022,7 @@ mod tests {
     #[test]
     fn a_new_verifier_does_not_know_the_roots_of_the_old_one() {
         let mut host = chain_of(Box::new(Moved));
-        let remote = chain(|_| Ok(Value::Null));
+        let remote = chain(nothing);
         let start = |verifier| Link {
             verifier,
             held: vec![held(5, None)],
@@ -1037,7 +1040,7 @@ mod tests {
 
     #[test]
     fn only_so_many_roots_are_kept() {
-        let c = chain(|_| Ok(Value::Null)).config;
+        let c = chain(nothing).config;
         let config = Config {
             chains: [c.clone(), c],
             confirm: Confirm::Never,
@@ -1057,7 +1060,7 @@ mod tests {
             ..Link::default()
         };
         link.held = (0..MAX_HELD as u64).map(|h| held(h, None)).collect();
-        let mut host = chain(|_| Err(json!({"message": "not asked"})));
+        let mut host = chain(nothing);
         let prove = |link: &mut Link, host: &mut Chain, remote: &mut Chain| {
             link.prove(host, remote, &[want(1)], &config, 5, 0)
         };

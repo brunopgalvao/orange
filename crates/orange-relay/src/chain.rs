@@ -408,4 +408,10 @@ pub(crate) mod testing {
         let e = c.estimate(&[1; 20], &[]).unwrap().unwrap_err();
         assert_eq!(e.message, "not an amount of gas: \"lots\"");
     }
+
+    #[test]
+    fn a_messenger_that_counts_nothing_is_an_error() {
+        let mut c = chain(|_| Ok(json!("0x")));
+        assert_eq!(c.sent(), Err("north: the messenger does not count".into()));
+    }
 }

@@ -29,5 +29,14 @@ pub mod rpc;
 pub mod stream;
 pub mod wallet;
 
+// The tests against two chains are built with the unit tests, not as a crate
+// of their own: the coverage gate wants each function covered within one
+// build of it, and the two kinds of test cover the link's together.
+#[cfg(test)]
+extern crate self as orange_relay;
+#[cfg(test)]
+#[path = "../tests/relay.rs"]
+mod two_chains;
+
 pub use config::Config;
 pub use relayer::{Relayer, Step};

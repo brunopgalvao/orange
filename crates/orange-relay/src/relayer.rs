@@ -525,8 +525,8 @@ impl Relayer {
     fn poke(&mut self, i: usize, now_ms: u64) -> Result<(), Problem> {
         let recent = |at: u64| now_ms.saturating_sub(at) < self.config.root_interval_ms;
         let chain = &mut self.chains[i];
-        if self.poked_ms[i].is_some_and(recent) || chain.wallet.in_flight().any(|j| *j == Job::Poke)
-        {
+        let flying: Vec<Job> = chain.wallet.in_flight().copied().collect();
+        if self.poked_ms[i].is_some_and(recent) || flying.contains(&Job::Poke) {
             return Ok(());
         }
         let messenger = chain.config.messenger;

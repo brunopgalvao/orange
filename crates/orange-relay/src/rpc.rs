@@ -348,6 +348,7 @@ mod tests {
             b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n9\r\nhel".to_vec(),
             b"what?".to_vec(),
             vec![0xFF, 0xFE],
+            b"HTTP/1.1 200 OK\r\n\r\n\xFF\xFE".to_vec(),
             endless,
             Vec::new(),
         ]);
@@ -367,6 +368,8 @@ mod tests {
         );
         assert_eq!(http.post(&url, "x"), Err("not an HTTP answer".to_owned()));
         assert_eq!(http.post(&url, "x"), Err("not an HTTP answer".to_owned()));
+        let e = http.post(&url, "x").unwrap_err();
+        assert!(e.contains("invalid utf-8"), "{e}");
         assert_eq!(
             http.post(&url, "x"),
             Err("the answer is longer than 4000 bytes".to_owned())
@@ -405,10 +408,9 @@ mod tests {
     #[test]
     fn a_name_with_an_address_that_does_not_answer_is_no_dead_end() {
         // `localhost` is both ::1 and 127.0.0.1, and only one listens.
-        for address in ["127.0.0.1:0", "[::1]:0"] {
-            let Ok(listener) = TcpListener::bind(address) else {
-                continue;
-            };
+        // A machine without IPv6 has only the one.
+        let listeners = ["127.0.0.1:0", "[::1]:0"].map(TcpListener::bind);
+        for listener in listeners.into_iter().flatten() {
             let port = listener.local_addr().unwrap().port();
             std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();

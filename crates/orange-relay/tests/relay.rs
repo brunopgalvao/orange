@@ -1006,6 +1006,14 @@ fn a_state_file_is_only_ever_a_help() {
     let (steps, lines) = w.work(&mut [&mut r], 1);
     assert!(!lines.contains("the state file is not used"), "{lines}");
     assert_eq!(steps[0].open, 1);
+    // One that is a directory can be neither read nor replaced.
+    std::fs::create_dir(dir.join("taken")).unwrap();
+    let mut taken = config.clone();
+    taken.state_file = Some(dir.join("taken"));
+    let mut r = w.relayer(0, taken);
+    let (steps, lines) = w.work(&mut [&mut r], 1);
+    assert!(lines.contains("the state file is not used"), "{lines}");
+    assert!(has(&steps[0], "directory"), "{:?}", steps[0]);
     // One that cannot be written is a problem, no more.
     config.state_file = Some(dir.join("none/state"));
     w.app_mode(1, 0);
@@ -1232,6 +1240,14 @@ fn contracts_that_are_not_what_the_route_says_are_reported() {
     w.pass(75);
     let step = w.work(&mut [&mut r], 1).0.remove(0);
     assert!(has(&step, "poke would fail: not now"), "{step:?}");
+    w.set_hook(Some(Box::new(|_, _, call, pass| {
+        if call["method"] == "eth_sendRawTransaction" {
+            return Some(json!({"id": call["id"], "error": {"message": "full"}}));
+        }
+        Some(pass())
+    })));
+    let step = w.work(&mut [&mut r], 1).0.remove(0);
+    assert!(has(&step, "transaction refused: full"), "{step:?}");
 }
 
 /// The side, gas limit and data of a transaction.
