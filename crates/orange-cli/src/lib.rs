@@ -734,7 +734,8 @@ impl Reports {
     /// node (spec 06 §6, §7.5). One of the disk comes with its way out.
     fn error(&mut self, result: Result<(), orange_node::NodeError>, node: &orange_node::Node) {
         if let Err(e) = result {
-            let alert = matches!(e, orange_node::NodeError::Store(_)).then(|| node.write_alert());
+            let of_disk = matches!(e, orange_node::NodeError::Store(_));
+            let alert = of_disk.then_some(node.write_alert());
             let why = alert.flatten().unwrap_or_else(|| e.to_string());
             let text = format!("node error: {why}");
             self.complaints

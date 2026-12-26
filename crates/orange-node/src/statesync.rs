@@ -36,6 +36,10 @@ use orange_trie::{EMPTY, Hash, NODE_LEN, SortedRoot, branch_hash, keccak256, lea
 
 /// Most bytes of keys and values in one page of a slice.
 pub const CHUNK_BYTES: usize = 1 << 20;
+/// Most entries in one page, more than fit in [`CHUNK_BYTES`]: the keys of a
+/// page differ, only 65 793 keys are shorter than three bytes, and so 2^19 of
+/// them take more than a mebibyte.
+pub const MAX_PAGE_ENTRIES: usize = 1 << 19;
 /// A served snapshot is split into slices of about this many entries.
 pub const SLICE_ENTRIES: u64 = 4_096;
 /// Most path bits a manifest splits by: at most `2^16` slices.
@@ -160,6 +164,17 @@ pub enum SyncResponse {
     Handoffs(Vec<Handoff>),
 }
 
+/// Reads a list of at most `most` items. An empty item takes one or two bytes
+/// on the wire and many times that in memory, so a list longer than an honest
+/// peer sends is refused by its count, before its items are read.
+fn at_most<T: Decode>(d: &mut Decoder<'_>, most: usize) -> Result<Vec<T>, DecodeError> {
+    let count = d.read_len()?;
+    if count > most {
+        return Err(DecodeError::BadLength);
+    }
+    (0..count).map(|_| d.get()).collect()
+}
+
 impl Encode for SyncRequest {
     fn encode(&self, e: &mut Encoder) {
         match self {
@@ -270,7 +285,7 @@ impl Decode for Manifest {
         Ok(Manifest {
             header: d.get()?,
             depth: d.get()?,
-            slices: d.get::<Seq<Summary>>()?.0,
+            slices: at_most(d, 1 << MAX_DEPTH)?,
         })
     }
 }
@@ -320,7 +335,7 @@ impl Decode for SyncResponse {
             0 => SyncResponse::Offers(d.get::<Seq<Offer>>()?.0),
             1 => SyncResponse::Manifest(d.get()?),
             2 => SyncResponse::Slice {
-                entries: d.get::<Seq<Entry>>()?.0,
+                entries: at_most(d, MAX_PAGE_ENTRIES)?,
                 more: d.get()?,
             },
             3 => SyncResponse::Unavailable,

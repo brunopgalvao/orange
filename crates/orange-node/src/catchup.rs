@@ -14,16 +14,17 @@
 //! know which request an answer serves, trims the blocks the driver has
 //! already finalized off the front of one, and drops one the driver
 //! refused, with whatever else the same peer sent. It holds at most
-//! [`MAX_KEPT`] answers, so that a peer cannot fill its memory. It takes an answer only from the peer it asked, so that no
-//! other peer can answer in its place, and only with heights that run one
-//! by one from the height asked for.
+//! [`MAX_KEPT`] answers and never decodes their blocks, so that a peer
+//! cannot fill its memory. It takes an answer only from the peer it asked,
+//! so that no other peer can answer in its place, and only with heights
+//! that run one by one from the height asked for.
 
 use std::collections::BTreeMap;
 use std::ops::Bound::{Excluded, Unbounded};
 
-use orange_abi::chain::{SyncRequest, SyncResponse};
+use orange_abi::chain::{SyncParts, SyncRequest};
 use orange_abi::types::Input;
-use orange_abi::{Decode, Encode};
+use orange_abi::{Decode, Encode, Encoder};
 
 use crate::extension::Outbound;
 
@@ -130,12 +131,34 @@ impl Default for CatchUp {
     }
 }
 
+/// The proposals of the answer `payload`, found but not decoded: a list of
+/// empty transactions takes 24 times its bytes in memory once decoded, and a
+/// peer may send a frame full of them. The chain's bound on a block's
+/// transactions is the driver's to check; without it the reading still costs
+/// no memory for them.
+fn parts(payload: &[u8]) -> Option<SyncParts<'_>> {
+    SyncParts::read(payload, usize::MAX).ok()
+}
+
+/// The height of an encoded proposal of [`parts`], which follows its view.
+fn height(proposal: &[u8]) -> Option<u64> {
+    u64::from_bytes(proposal.get(8..16)?).ok()
+}
+
 /// The answer `payload` without the proposals below `from`; `None` when it
 /// holds no proposal at `from`.
 fn trimmed(payload: &[u8], from: u64) -> Option<Vec<u8>> {
-    let mut response = SyncResponse::from_bytes(payload).ok()?;
-    response.proposals.0.retain(|p| p.height >= from);
-    (response.proposals.0.first()?.height == from).then(|| response.to_bytes())
+    let response = parts(payload)?;
+    let at = |p: &&[u8]| height(p) == Some(from);
+    let kept = &response.proposals[response.proposals.iter().position(at)?..];
+    let mut e = Encoder::new();
+    e.put(&response.finalized_height);
+    e.write_len(kept.len());
+    for proposal in kept {
+        e.raw(proposal);
+    }
+    e.put(&response.certificate).put(&response.threshold);
+    Some(e.finish())
 }
 
 impl CatchUp {
@@ -266,7 +289,7 @@ impl CatchUp {
             return None;
         }
         self.heard(flight.peer, now_ms);
-        let decoded = SyncResponse::from_bytes(&payload).ok();
+        let decoded = parts(&payload);
         // No blocks from a peer that finalized the first one asked for: it
         // pruned them (spec 22 §8.1).
         if let Some(r) = &decoded
@@ -279,10 +302,10 @@ impl CatchUp {
         // nothing either, and could not be filed by their heights.
         let Some(response) = decoded.filter(|r| {
             r.certificate.is_some()
-                && !r.proposals.0.is_empty()
+                && !r.proposals.is_empty()
                 && (0u64..)
-                    .zip(&r.proposals.0)
-                    .all(|(i, p)| flight.from.checked_add(i) == Some(p.height))
+                    .zip(&r.proposals)
+                    .all(|(i, p)| flight.from.checked_add(i) == height(p))
         }) else {
             // Nothing to serve from: a poll asks someone else, but not at
             // once. While no reachable peer holds the blocks, each would
@@ -295,7 +318,7 @@ impl CatchUp {
             }
             return None;
         };
-        let length = response.proposals.0.len() as u64;
+        let length = response.proposals.len() as u64;
         let (first, top) = (flight.from, flight.from + (length - 1));
         self.out_of_reach = None;
         // Quick answers widen the window; slow ones narrow it.

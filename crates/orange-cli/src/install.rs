@@ -92,8 +92,8 @@ impl Module {
         let status = node.call("orange_upgradeStatus", &json!([]))?;
         let active = &status["host"]["activeGates"];
         let has = |gate: u8| {
-            let mut all = active.as_array().into_iter().flatten();
-            all.any(|g| g.as_u64() == Some(gate.into()))
+            let all = active.as_array();
+            all.is_some_and(|all| all.contains(&json!(gate)))
         };
         match self.gated.iter().find(|(_, gate)| !has(*gate)) {
             None => Ok(()),

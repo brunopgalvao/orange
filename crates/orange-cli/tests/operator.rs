@@ -286,6 +286,9 @@ fn file_storage_comes_up_under_the_key_track() {
     chain.ok(&format!(
         "file check --settings @named.json --storage {storage}"
     ));
+    let known = chain.ok("file deploy --settings @named.json --key-file @key2");
+    assert!(known.contains(", 0 transactions sent now"), "{known}");
+    assert!(known.contains(&format!(" --code-hash {hash} ")), "{known}");
     chain.settings("named.json", &json!({"codeHash": data(&[0xAB; 32])}));
     let named = format!("file check --settings @named.json --storage {storage}");
     chain.refused(&named, &format!("{hash}, not 0xabab"));
@@ -640,6 +643,45 @@ fn a_long_chain_is_searched_to_its_beginning() {
     let execute = orange_abi::governance::Call::Execute { id: 1 };
     let calldata = data(&execute.encode());
     assert_eq!(orange_cli::gov::meaning(&execute), calldata);
+}
+
+/// A proxy of the right code before something else, and a node that does not
+/// run a creation, are named.
+#[test]
+fn a_contract_that_does_not_answer_is_named() {
+    let dir = Scratch::dir("operator", "silent");
+    let settings = dir.join("files.json");
+    let v = json!({
+        "chainId": 1, "module": STORE, "beneficiary": STORE, "guardian": STORE,
+        "codeHash": data(&[1; 32]),
+        "price": 3, "capacity": 1, "depositBase": 1, "depositPerChunk": 1,
+        "lane": {"maxBytes": 278_528, "maxGas": 11_000_000, "maxTxs": 8, "bodyBlocks": 1_024},
+    });
+    std::fs::write(&settings, v.to_string()).unwrap();
+    let proxy = std::fs::read_to_string(format!("{CONTRACTS}FileStorageProxy.bin-runtime"));
+    let proxy = format!("0x{}", proxy.unwrap().trim());
+    for (view, why) in [
+        ("0x", "does not answer as file storage does"),
+        (
+            &*data(&[0; 32]),
+            "the node does not run the contract's creation",
+        ),
+    ] {
+        let (view, proxy) = (view.to_owned(), proxy.clone());
+        let rpc = fake(move |method, params| match method {
+            "eth_getCode" => json!(proxy),
+            "eth_call" if params[0]["to"].is_null() => json!("0x"),
+            "eth_call" => json!(view),
+            _ => json!("0x1"),
+        });
+        let command = format!(
+            "orange file check --settings {} --storage {STORE} --rpc {rpc}",
+            settings.display()
+        );
+        let words: Vec<String> = command.split_whitespace().map(str::to_owned).collect();
+        let text = orange_cli::run(&words).unwrap_err();
+        assert!(text.contains(why), "{text}");
+    }
 }
 
 /// A transaction that ran and changed nothing is not sent for ever.

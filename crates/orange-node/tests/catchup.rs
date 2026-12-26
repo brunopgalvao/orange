@@ -3,7 +3,10 @@
 //! have moved on.
 
 use k256::ecdsa::SigningKey;
-use orange_abi::chain::{Certificate, GenesisParams, Proposal, SyncRequest, SyncResponse};
+use orange_abi::chain::consensus::MAX_PROPOSAL_BYTES;
+use orange_abi::chain::{
+    Certificate, Evidence, GenesisParams, Proposal, SyncRequest, SyncResponse,
+};
 use orange_abi::codec::Seq;
 use orange_abi::types::{Genesis, Input};
 use orange_abi::{Decode, Encode};
@@ -702,4 +705,69 @@ fn useless_answers_to_batches_asked_ahead_do_not_delay_the_driver() {
         asked.is_some_and(|at| at <= 2 * FIRST_WAIT_MS),
         "asked B at {asked:?}"
     );
+}
+
+/// The host finds the blocks of an answer without decoding them: a list of
+/// empty transactions takes 24 times its bytes in memory once decoded, and
+/// before, one frame of them made a node take 700 MB. What it hands the
+/// driver is what an encoder writes, and an answer with a block no validator
+/// votes for by its size is no answer (spec 09 §6a, step 2).
+#[test]
+fn answers_are_cut_without_decoding_their_blocks() {
+    let proposal = |height: u64, txs: usize| Proposal {
+        height,
+        view: height + 3,
+        txs: Seq(vec![Vec::new(); txs]),
+        evidence: Seq(vec![Evidence::default(); 2]),
+        dkg: Seq(vec![vec![7; 40]]),
+        ..Proposal::default()
+    };
+    let whole = SyncResponse {
+        finalized_height: 9,
+        proposals: Seq(vec![
+            proposal(4, 0),
+            proposal(5, 100_000),
+            proposal(6, 1),
+            proposal(7, 0),
+        ]),
+        certificate: Some(Certificate {
+            view: 8,
+            ..Certificate::default()
+        }),
+        threshold: vec![2; 97],
+    };
+    // Asked for from each height it holds, the parked answer is cut there.
+    for from in 4..=7 {
+        let mut c = CatchUp::default();
+        let mut out = Vec::new();
+        c.on_request(A, 1, ask(4), 0, &mut out);
+        let handed = |request_id, answer: &SyncResponse| {
+            Some(Input::Response {
+                request_id,
+                payload: answer.to_bytes(),
+            })
+        };
+        assert_eq!(
+            c.on_response(A, HOST_IDS, whole.to_bytes(), 5, &mut out),
+            handed(1, &whole)
+        );
+        let mut expected = whole.clone();
+        expected.proposals.0.retain(|p| p.height >= from);
+        assert_eq!(
+            c.on_request(A, 2, ask(from), 6, &mut out),
+            handed(2, &expected)
+        );
+    }
+    // One with a block longer than any that validators vote for, or a byte
+    // too many, serves nothing and is not kept.
+    let mut long = whole.clone();
+    long.proposals.0[1] = proposal(5, MAX_PROPOSAL_BYTES);
+    let trailing = [whole.to_bytes(), vec![0]].concat();
+    for bad in [long.to_bytes(), trailing] {
+        let mut c = CatchUp::default();
+        let mut out = Vec::new();
+        c.on_request(A, 1, ask(4), 0, &mut out);
+        assert_eq!(c.on_response(A, HOST_IDS, bad, 5, &mut out), None);
+        assert_eq!((c.parked(), c.in_flight()), (0, 0));
+    }
 }
