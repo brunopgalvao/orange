@@ -1216,6 +1216,9 @@ pub(crate) fn run_inner(
             ..orange_node::NodeConfig::default()
         },
     )?;
+    // Same results and gas as the interpreter (spec 07 §4.1), in a fraction
+    // of the time; what does not compile still runs on the interpreter.
+    node.set_backend(orange_host::Backend::Native);
     let chain_id = node.chain_id().unwrap_or(0);
     let mut transport = if command == "node" {
         Some(bind_transport(args, &node, (chain_id, &bootnodes), peers)?)
