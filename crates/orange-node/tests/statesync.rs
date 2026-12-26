@@ -10,13 +10,15 @@ use std::path::Path;
 
 use k256::ecdsa::SigningKey;
 use orange_abi::chain::{UpgradeParams, keys as ckeys};
+use orange_abi::codec::{DecodeError, Encoder};
 use orange_abi::types::Genesis;
 use orange_abi::{Decode, Encode};
 use orange_host::hash::keccak256;
 use orange_host::storage::MAX_VALUE_LEN;
 use orange_node::statesync::{
-    Entry, MAX_DEPTH, Manifest, OVERFULL, Offer, ServeLimits, SnapshotServer, StateSync, Summary,
-    SyncEvent, SyncRequest, SyncResponse, answer_unserved, combine, depth_for, finish, slice_of,
+    Entry, MAX_DEPTH, MAX_PAGE_ENTRIES, Manifest, OVERFULL, Offer, ServeLimits, SnapshotServer,
+    StateSync, Summary, SyncEvent, SyncRequest, SyncResponse, answer_unserved, combine, depth_for,
+    finish, slice_of,
 };
 use orange_node::{Node, NodeConfig, NodeError, Sim, StoreConfig};
 use orange_scratch::Scratch;
@@ -173,6 +175,30 @@ fn banned(events: &[SyncEvent]) -> Vec<([u8; 32], &'static str)> {
             _ => None,
         })
         .collect()
+}
+
+/// A list longer than an honest peer sends is refused by its count, before
+/// its items are read: an empty item takes a byte or two on the wire and
+/// many times that in memory.
+#[test]
+fn a_list_longer_than_an_honest_peer_sends_is_refused_unread() {
+    let list = |head: &[u8], count: usize| {
+        let mut e = Encoder::new();
+        e.raw(head);
+        e.write_len(count);
+        SyncResponse::from_bytes(&e.finish()).unwrap_err()
+    };
+    for (head, most) in [(&[1, 0, 16][..], 1 << MAX_DEPTH), (&[2], MAX_PAGE_ENTRIES)] {
+        assert_eq!(list(head, most + 1), DecodeError::BadLength);
+        assert_eq!(list(head, most), DecodeError::Truncated);
+    }
+    // The longest manifest passes.
+    let longest = SyncResponse::Manifest(Manifest {
+        header: vec![],
+        depth: MAX_DEPTH,
+        slices: vec![Summary::Empty; 1 << MAX_DEPTH],
+    });
+    assert_eq!(SyncResponse::from_bytes(&longest.to_bytes()), Ok(longest));
 }
 
 #[test]
