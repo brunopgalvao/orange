@@ -853,6 +853,7 @@ mod tests {
     }
 
     /// A node that has nothing of what it is asked for.
+    #[allow(clippy::unnecessary_wraps)] // a script may also refuse
     fn nothing(_: &str) -> Result<Value, Value> {
         Ok(Value::Null)
     }
