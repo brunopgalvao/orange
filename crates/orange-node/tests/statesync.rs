@@ -177,6 +177,30 @@ fn banned(events: &[SyncEvent]) -> Vec<([u8; 32], &'static str)> {
         .collect()
 }
 
+/// A list longer than an honest peer sends is refused by its count, before
+/// its items are read: an empty item takes a byte or two on the wire and
+/// many times that in memory.
+#[test]
+fn a_list_longer_than_an_honest_peer_sends_is_refused_unread() {
+    let list = |head: &[u8], count: usize| {
+        let mut e = Encoder::new();
+        e.raw(head);
+        e.write_len(count);
+        SyncResponse::from_bytes(&e.finish()).unwrap_err()
+    };
+    for (head, most) in [(&[1, 0, 16][..], 1 << MAX_DEPTH), (&[2], MAX_PAGE_ENTRIES)] {
+        assert_eq!(list(head, most + 1), DecodeError::BadLength);
+        assert_eq!(list(head, most), DecodeError::Truncated);
+    }
+    // The longest manifest passes.
+    let longest = SyncResponse::Manifest(Manifest {
+        header: vec![],
+        depth: MAX_DEPTH,
+        slices: vec![Summary::Empty; 1 << MAX_DEPTH],
+    });
+    assert_eq!(SyncResponse::from_bytes(&longest.to_bytes()), Ok(longest));
+}
+
 #[test]
 fn messages_round_trip_and_bad_ones_are_refused() {
     let requests = [
@@ -247,26 +271,6 @@ fn messages_round_trip_and_bad_ones_are_refused() {
     );
     assert!(SyncRequest::from_bytes(&[4]).is_err());
     assert!(SyncResponse::from_bytes(&[5]).is_err());
-    // A list longer than an honest peer sends is refused by its count, before
-    // its items are read: an empty item takes a byte or two on the wire and
-    // many times that in memory.
-    let list = |head: &[u8], count: usize| {
-        let mut e = Encoder::new();
-        e.raw(head);
-        e.write_len(count);
-        SyncResponse::from_bytes(&e.finish()).unwrap_err()
-    };
-    for (head, most) in [(&[1, 0, 16][..], 1 << MAX_DEPTH), (&[2], MAX_PAGE_ENTRIES)] {
-        assert_eq!(list(head, most + 1), DecodeError::BadLength);
-        assert_eq!(list(head, most), DecodeError::Truncated);
-    }
-    // The longest manifest passes.
-    let longest = SyncResponse::Manifest(Manifest {
-        header: vec![],
-        depth: MAX_DEPTH,
-        slices: vec![Summary::Empty; 1 << MAX_DEPTH],
-    });
-    assert_eq!(SyncResponse::from_bytes(&longest.to_bytes()), Ok(longest));
     // Depths and slices.
     assert_eq!(depth_for(0, 8), 0);
     assert_eq!(depth_for(8, 8), 0);
