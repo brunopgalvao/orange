@@ -95,6 +95,8 @@ fn status_json_without_a_validator() {
         active_gates: 0,
         pending_upgrade: None,
         sync_alert: None,
+        write_alert: None,
+        disk_free: None,
     };
     let v = status_json(&status);
     assert_eq!(v["validator"], Value::Null);
@@ -114,6 +116,15 @@ fn status_json_without_a_validator() {
         behind["syncAlert"],
         "block 1 is no longer kept by its peers"
     );
+    assert_eq!(v["writeAlert"], Value::Null);
+    assert_eq!(v["diskFreeBytes"], Value::Null);
+    let full = status_json(&Status {
+        write_alert: Some("driver store: full".to_owned()),
+        disk_free: Some(4096),
+        ..status.clone()
+    });
+    assert_eq!(full["writeAlert"], "driver store: full");
+    assert_eq!(full["diskFreeBytes"], 4096);
     let blocked = status_json(&Status {
         upgrade_alert: Some("cannot load".to_owned()),
         missing_gates: 0b101,

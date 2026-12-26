@@ -83,7 +83,54 @@ fn files_are_stored_on_a_network_of_processes() {
     net.reads_back(3, &big);
     let number = net.call(3, "eth_blockNumber", json!([])).unwrap();
     assert!(quantity(&number).unwrap() > 0);
+    the_validators_vote(&net);
     eprintln!("done after {:?}", started.elapsed());
+}
+
+/// The chain is handed to its validators, who put the lane back and install
+/// a second module: one proposes, the others check what they vote on.
+fn the_validators_vote(net: &Net) {
+    let validators: Vec<_> = (0..4).map(|i| net.validator(i)).collect();
+    net.fund(&validators.iter().map(address).collect::<Vec<_>>());
+    // Long enough to recompile the module twice on a busy machine meanwhile.
+    net.govern(&["set-params", "60", "3", "5000", "0"]);
+    net.govern(&["set-mode", "stake"]);
+    net.level(0);
+    let gateway = data(&net.storage);
+    let mut lane = vec!["set-bulk-lane", &gateway, PUT];
+    lane.extend(LANE);
+    let install = net.install_words(&data(&[0x52; 20]), &gateway);
+    let install: Vec<&str> = install.iter().map(String::as_str).collect();
+    let first = net.sends(0, &validators[0], &lane);
+    assert!(first.contains("proposal 1 is voted on"), "{first}");
+    net.sends(0, &validators[0], &install);
+    net.level(0);
+    let out = net.check(1);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(text.contains("waiting  lane         proposal 1"), "{text}");
+    std::thread::scope(|scope| {
+        for (i, validator) in validators.iter().enumerate() {
+            scope.spawn(move || {
+                for id in ["1", "2"] {
+                    net.sends(i, validator, &["vote", id, "yes"]);
+                }
+            });
+        }
+    });
+    let ends = net.call(0, "orange_getProposal", json!(["0x2"])).unwrap();
+    net.wait_height(quantity(&ends["executableAt"]).unwrap());
+    for i in [0, 1] {
+        for id in ["1", "2"] {
+            let said = net.sends(i, &validators[i], &["execute", id]);
+            assert_eq!(said.contains("nothing was sent"), i == 1, "{said}");
+        }
+        net.level(i);
+    }
+    let check = [&["gov"], &install[..], &["--check", "--rpc", net.rpc(3)]].concat();
+    assert!(ok(&check).contains("ok       init"));
+    let text = String::from_utf8(net.check(2).stdout).unwrap();
+    assert!(text.contains("ok       lane"), "{text}");
 }
 
 /// The seconds each measured stretch takes.
@@ -727,7 +774,7 @@ fn uploads_outlive_crashes_governance_and_a_join() {
     let head = net.height(0);
     wait_for("the new node", 60, || client_height(&joined.rpc) >= head);
     for blob in blobs.iter().chain(&more) {
-        let read = orange_cli::file::fetch(&joined.rpc, net.storage, &blob.id).unwrap();
+        let read = fetch(&joined.rpc, net.storage, &blob.id).unwrap();
         assert!(read == blob.bytes);
     }
     // A new kernel, voted in by governance: files stay, and more are taken.
@@ -953,6 +1000,19 @@ fn a_validator_whose_disk_is_full_comes_back() {
     said.iter().rev().take(6).for_each(|l| println!("   {l}"));
     let stuck = net.height(3);
     assert!(net.height(0) > stuck);
+    // It says so where an operator looks, and its log is no flood.
+    let alert = net.status(3).unwrap().write_alert.unwrap();
+    println!("   alert: {alert}");
+    let doctor = orange(&["doctor", "--rpc", net.rpc(3)]);
+    let why = String::from_utf8_lossy(&doctor.stderr).into_owned();
+    assert!(!doctor.status.success());
+    assert!(
+        why.contains(&format!("the node cannot write: {alert}")),
+        "{why}"
+    );
+    assert!(why.contains(" MiB free on the disk"), "{why}");
+    let errors = log.matches("node error: ").count();
+    assert!((1..60).contains(&errors), "{errors}");
     net.kill(3);
     println!("== started again without more room");
     net.start(3);
@@ -975,6 +1035,7 @@ fn a_validator_whose_disk_is_full_comes_back() {
     let back = Instant::now();
     wait_for("node 3", 300, || net.height(3) + 1 >= net.height(0));
     println!("== with more room it caught up in {:?}", back.elapsed());
+    assert_eq!(net.status(3).unwrap().write_alert, None);
     net.level(0);
     for blob in &blobs {
         net.serves(3, blob).unwrap();

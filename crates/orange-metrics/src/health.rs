@@ -22,6 +22,8 @@ pub struct Limits {
     pub max_mempool: u64,
     /// Most seconds a kernel entrypoint may take per call, on average.
     pub max_call_seconds: f64,
+    /// Fewest bytes that may be free on the disk of the data directory.
+    pub min_disk_free: u64,
 }
 
 /// The defaults, shared with `ops/alerts.yml`.
@@ -31,6 +33,7 @@ pub const DEFAULT_LIMITS: Limits = Limits {
     min_peers: 1,
     max_mempool: 1000,
     max_call_seconds: 1.0,
+    min_disk_free: 2_147_483_648,
 };
 
 impl Default for Limits {
@@ -43,6 +46,17 @@ impl Default for Limits {
 #[must_use]
 pub fn assess(status: &Status, samples: &[Sample], limits: &Limits) -> Vec<String> {
     let mut problems = Vec::new();
+    // First: it is why the head stands still.
+    if let Some(why) = &status.write_alert {
+        problems.push(format!("the node cannot write: {why}"));
+    }
+    if let Some(free) = status.disk_free.filter(|n| *n < limits.min_disk_free) {
+        problems.push(format!(
+            "{} MiB free on the disk of the data directory (minimum {}): make room before it is full, or the node stops",
+            free >> 20,
+            limits.min_disk_free >> 20
+        ));
+    }
     if status.head_age_seconds > limits.max_head_age_seconds {
         problems.push(format!(
             "head {} has not advanced for {:.0}s (limit {}s)",
@@ -174,6 +188,8 @@ mod tests {
             active_gates: 0,
             pending_upgrade: None,
             sync_alert: None,
+            write_alert: None,
+            disk_free: Some(u64::MAX),
         }
     }
 
@@ -217,6 +233,8 @@ mod tests {
             upgrade_alert: Some("this host cannot load upgrade 0x01".to_owned()),
             missing_gates: 0b101,
             sync_alert: Some("block 1 is no longer kept by its peers".to_owned()),
+            write_alert: Some("driver store: no space".to_owned()),
+            disk_free: Some(3 << 20),
             ..status()
         };
         let metrics = parse(
@@ -232,6 +250,8 @@ mod tests {
         assert_eq!(
             problems,
             vec![
+                "the node cannot write: driver store: no space",
+                "3 MiB free on the disk of the data directory (minimum 2048): make room before it is full, or the node stops",
                 "head 40 has not advanced for 75s (limit 60s)",
                 "finalized height 20 trails the head by 20 blocks (limit 16)",
                 "0 peers connected (minimum 1)",

@@ -72,7 +72,7 @@ The genesis file sets the chain id, slot time, accounts, validators and optional
 - **Kernel modules.** A `modules` array installs modules at genesis (spec 16 §4.1). Each module's address becomes a native contract that Solidity calls like any other.
 - **Fees.** Without a `fees` object, the base fee stays zero. With one, for example `{"denominator": 125, "elasticity": 2, "minBaseFee": "1000000000"}`, the chain runs the fee market of spec 23. The base fee is burned, or paid to a `treasury` address.
 - **A chain it continues.** `"ancestor": {"number": "0x4c4b40", "hash": "0x…"}` names the last block of an older chain (spec 20 §3.7). Ethereum tools then see the genesis block as the next one, 5 000 001 here, with that block as its parent; `NUMBER` and `BLOCKHASH` agree. It needs a `timestamp`, later than that block's. `orange_status` gives the `base` by which block numbers are ahead of the heights that `orange_*` methods, `/status` and the metrics count in.
-- **Governance.** A `governance` address acts alone under the key track, the right setting for development. `"governanceMode": "stake"`, or `orange gov set-mode stake` later, hands decisions to the validators for good. `orange gov` prints the calldata of every governance call, `orange gov set-bulk-lane` among them.
+- **Governance.** A `governance` address acts alone under the key track, the right setting for development. `"governanceMode": "stake"`, or `orange gov set-mode stake` later, hands decisions to the validators for good. `orange gov` prints the calldata of every governance call, `orange gov set-bulk-lane` among them. With `--key-file` it also sends installs, the bulk lane, votes and executions, and is safe to run again.
 
 ## Run several validators
 
@@ -117,6 +117,8 @@ On a chain with file storage ([`spec/24-file-storage.md`](spec/24-file-storage.m
 orange file put --file photo.jpg --storage <address> --key-file <path> --rpc 127.0.0.1:8545
 orange file get --id <file id> --storage <address> --out copy.jpg --rpc 127.0.0.1:8546
 ```
+
+`orange file deploy`, `orange gov install` and `orange gov set-bulk-lane` bring file storage up on a chain that runs, and `orange file check` tells anyone whether the chain, or a proposal still being voted on, has what the settings say ([spec 24 §5.14](spec/24-file-storage.md)). `orange gov install` does the same for any other kernel module.
 
 `orange upgrade` proposes a kernel upgrade with the devnet's governance key, and every node switches at the activation height:
 
@@ -164,7 +166,7 @@ orange relay --config relay.json --once; echo $?  # 0 nothing left, 2 cannot sta
 
 ## Monitor a node
 
-Every node serves Prometheus metrics at `GET /metrics` and a JSON status at `GET /status` on its RPC address. `orange doctor` turns both into a verdict and exits non-zero when the node is unhealthy:
+Every node serves Prometheus metrics at `GET /metrics` and a JSON status at `GET /status` on its RPC address. `orange doctor` turns both into a verdict and exits non-zero when the node is unhealthy, such as when its disk is full or nearly so (spec 11 §6.1):
 
 ```sh
 curl -s http://127.0.0.1:8545/status
