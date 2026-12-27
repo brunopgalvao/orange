@@ -190,7 +190,19 @@ fn a_crash_inside_a_block_write_leaves_the_block_before() {
         matches!(&failed, NodeError::Store(why) if why.contains("injected fault")),
         "{failed}"
     );
-    assert_eq!(node.tick(node.now_ms() + SLOT_MS), Err(failed));
+    // It says so, and that only a restart ends it; the write failed once,
+    // however often the node is asked to go on.
+    assert_eq!(node.tick(node.now_ms() + SLOT_MS), Err(failed.clone()));
+    let status = node.status().unwrap();
+    let alert = status.write_alert.unwrap();
+    assert!(
+        alert.starts_with(&failed.to_string()) && alert.contains("restart the node"),
+        "{alert}"
+    );
+    assert!(status.disk_free.is_some());
+    let text = node.metrics_text();
+    assert!(text.contains("\norange_writes_blocked 1\n"), "{text}");
+    assert!(text.contains("\norange_write_failures_total 1\n"), "{text}");
     // Nothing the failed step signed leaves the node: its driver state never
     // reached the disk, so a restart could sign otherwise in the same view.
     assert!(node.take_outbound().is_empty());

@@ -805,8 +805,20 @@ fn a_store_keeps_the_driver_state_across_a_restart() {
             matches!(err, NodeError::Store(_)) && err.to_string().starts_with("driver store: "),
             "{err}"
         );
+        // It shows, with what ends it, until the disk takes the write.
+        let status = fresh.status().unwrap();
+        let alert = status.write_alert.unwrap();
+        assert!(alert.starts_with(&err.to_string()), "{alert}");
+        assert!(alert.ends_with("the node goes on by itself"), "{alert}");
+        assert!(status.disk_free.is_some_and(|free| free > 0));
+        let text = fresh.metrics_text();
+        assert!(text.contains("\norange_writes_blocked 1\n"), "{text}");
+        assert!(text.contains("\norange_write_failures_total 1\n"), "{text}");
+        assert!(text.contains("\norange_disk_free_bytes "), "{text}");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         fresh.sync_store().unwrap();
+        assert_eq!(fresh.status().unwrap().write_alert, None);
+        assert!(fresh.metrics_text().contains("\norange_writes_blocked 0\n"));
         assert_eq!(
             std::fs::read(dir.join(orange_node::store::STATE_FILE)).unwrap(),
             vec![1, 2, 3]

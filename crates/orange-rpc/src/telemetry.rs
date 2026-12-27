@@ -32,6 +32,8 @@ pub fn status_json(s: &Status) -> Value {
             "activationHeight": p.activation_height,
         })),
         "syncAlert": s.sync_alert,
+        "writeAlert": s.write_alert,
+        "diskFreeBytes": s.disk_free,
     })
 }
 

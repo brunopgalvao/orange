@@ -297,7 +297,21 @@ fn the_status_carries_upgrade_alerts() {
             && problems[0].ends_with("--sync-from-peers or --snapshot"),
         "{problems:?}"
     );
+    // One that cannot write says what ends it; a disk that fills is told of
+    // before it is full.
+    assert_eq!((plain.write_alert, plain.disk_free), (None, None));
+    let clear = with("\"writeAlert\":null,\"diskFreeBytes\":null").unwrap();
+    assert_eq!((clear.write_alert, clear.disk_free), (None, None));
+    let full = with("\"writeAlert\":\"driver store: full\",\"diskFreeBytes\":1048576").unwrap();
+    let problems = orange_metrics::assess(&full, &[], &orange_metrics::Limits::default());
+    assert_eq!(problems[0], "the node cannot write: driver store: full");
+    assert!(
+        problems[1].starts_with("1 MiB free on the disk"),
+        "{problems:?}"
+    );
     for bad in [
+        "\"writeAlert\":5",
+        "\"diskFreeBytes\":\"x\"",
         "\"syncAlert\":5",
         "\"upgradeAlert\":5",
         "\"chainName\":5",
@@ -307,4 +321,83 @@ fn the_status_carries_upgrade_alerts() {
     ] {
         assert!(with(bad).is_err(), "{bad}");
     }
+}
+
+/// A node process, stopped also when its test fails.
+#[cfg(unix)]
+struct Process(std::process::Child);
+
+#[cfg(unix)]
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A node whose data directory takes no writes for a while: the doctor says
+/// so and how it ends, the log says it once, not with every try, and all of
+/// it is over when the directory takes writes again.
+#[cfg(unix)]
+#[test]
+fn a_node_that_cannot_write_says_so_until_it_can() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = orange_scratch::Scratch::dir("doctor", "refused");
+    let (data, log) = (dir.join("data"), dir.join("log"));
+    std::fs::write(dir.join("genesis.json"), GENESIS).unwrap();
+    let node = Command::new(env!("CARGO_BIN_EXE_orange"))
+        .args(["dev", "--kernel", KERNEL, "--rpc", "127.0.0.1:0"])
+        .arg("--genesis")
+        .arg(dir.join("genesis.json"))
+        .arg("--data-dir")
+        .arg(&data)
+        .stderr(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let _node = Process(node);
+    let said = || std::fs::read_to_string(&log).unwrap();
+    let deadline = Instant::now() + Duration::from_mins(2);
+    let wait = |what: &str, done: &dyn Fn() -> bool| {
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}: {}", said());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait("a block", &|| said().contains("\nblock 1 "));
+    let line = said();
+    let addr = line.split("JSON-RPC on http://").nth(1).unwrap();
+    let addr = addr.lines().next().unwrap().to_owned();
+    let refusals = || {
+        let metrics = orange_metrics::parse(&get(&addr, "/metrics").unwrap()).unwrap();
+        let of = |name: &str| metrics.iter().find(|s| s.name == name).unwrap().value;
+        assert!(of("orange_disk_free_bytes") > 0.0);
+        (
+            of("orange_writes_blocked"),
+            of("orange_write_failures_total"),
+        )
+    };
+    let roomy = [&TOLERANT[..], &["--min-disk-free", "0"]].concat();
+    assert!(doctor(&addr, &roomy).unwrap().ends_with("\nhealthy"));
+    assert_eq!(refusals(), (0.0, 0.0));
+
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o500)).unwrap();
+    wait("ten refusals", &|| refusals().1 >= 10.0);
+    assert!(refusals().0 > 0.0);
+    let report = doctor(&addr, &roomy).unwrap_err();
+    assert!(
+        report.contains("\n  - the node cannot write: driver store: ")
+            && report.contains("the node goes on by itself"),
+        "{report}"
+    );
+    let errors = || said().matches("node error: driver store: ").count();
+    assert_eq!(errors(), 1, "{}", said());
+
+    std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let again = "\nthe node writes to its disk again, after ";
+    wait("a write", &|| said().contains(again));
+    assert!(doctor(&addr, &roomy).unwrap().ends_with("\nhealthy"));
+    assert!(refusals().0 < 1.0);
+    assert_eq!(errors(), 1, "{}", said());
+    let refused = doctor(&addr, &["--min-disk-free", "999999999999"]).unwrap_err();
+    assert!(refused.contains(" MiB free on the disk"), "{refused}");
 }

@@ -116,6 +116,8 @@ impl Node {
                 stats.nodes,
             );
         }
+        let (blocked, free) = (self.write_alert().is_some(), self.disk_free());
+        self.telemetry.disk(blocked, free);
         let upgrades = &self.upgrades;
         self.telemetry
             .upgrade(upgrades.alert.is_some(), upgrades.missing_gates());
@@ -165,6 +167,8 @@ impl Node {
                     activation_height: p.activation_height,
                 }),
             sync_alert: self.sync_alert(),
+            write_alert: self.write_alert(),
+            disk_free: self.disk_free(),
         })
     }
 }

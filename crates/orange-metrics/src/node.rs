@@ -318,6 +318,28 @@ pub const STORE_NODES: Desc = desc(
     "Trie nodes the chain store holds over every kept root.",
 );
 
+/// `orange_writes_blocked`.
+pub const WRITES_BLOCKED: Desc = desc(
+    "orange_writes_blocked",
+    Kind::Gauge,
+    &[],
+    "1 while the node cannot write to its data directory and therefore votes on nothing (writeAlert of /status says why and whether it has to be restarted), else 0.",
+);
+/// `orange_write_failures_total`.
+pub const WRITE_FAILURES: Desc = desc(
+    "orange_write_failures_total",
+    Kind::Counter,
+    &[],
+    "Writes to the data directory that the disk refused.",
+);
+/// `orange_disk_free_bytes`.
+pub const DISK_FREE: Desc = desc(
+    "orange_disk_free_bytes",
+    Kind::Gauge,
+    &[],
+    "Bytes the file system of the data directory still has for this node; absent on a node that keeps nothing on disk.",
+);
+
 /// Every family the node exports, in the order spec 11 §4 lists them.
 pub const ALL: &[Desc] = &[
     HEAD,
@@ -355,6 +377,9 @@ pub const ALL: &[Desc] = &[
     STORE_WRITE_BYTES,
     STORE_VERSIONS,
     STORE_NODES,
+    WRITES_BLOCKED,
+    WRITE_FAILURES,
+    DISK_FREE,
 ];
 
 /// Every sample name the node exports: what alert rules and dashboards may
@@ -472,6 +497,12 @@ pub struct Status {
     /// Why the node cannot catch up from its peers' blocks, while it cannot
     /// (spec 09 §6a, step 6).
     pub sync_alert: Option<String>,
+    /// Why the node cannot write to its data directory, while it cannot, and
+    /// what ends it (spec 11 §6).
+    pub write_alert: Option<String>,
+    /// Bytes free on the file system of the data directory, for a node that
+    /// has one.
+    pub disk_free: Option<u64>,
 }
 
 /// A kernel upgrade the chain has proposed and not yet switched to or
@@ -551,6 +582,7 @@ impl NodeMetrics {
             &UPGRADE_MISSING_GATES,
             &UPGRADE_ACTIVATION_HEIGHT,
             &KERNEL_VERSION,
+            &WRITES_BLOCKED,
         ] {
             registry.set(d, &[], 0.0);
         }
@@ -565,6 +597,7 @@ impl NodeMetrics {
             registry.set(&EMITTED_DROPPED, &[reason], 0.0);
         }
         registry.set(&QUERIES_ABORTED, &[], 0.0);
+        registry.set(&WRITE_FAILURES, &[], 0.0);
         registry.set(&BUILD_INFO, &[VERSION], 1.0);
         let unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -762,6 +795,21 @@ impl NodeMetrics {
         self.registry.inc(&STORE_WRITE_BYTES, &[], float(grew));
         self.registry.set(&STORE_VERSIONS, &[], float(versions));
         self.registry.set(&STORE_NODES, &[], float(nodes));
+    }
+
+    /// Counts a write the disk refused.
+    pub fn write_failed(&mut self) {
+        self.registry.inc(&WRITE_FAILURES, &[], 1.0);
+    }
+
+    /// Sets whether the node cannot write, and the bytes free on its disk
+    /// if it has one.
+    pub fn disk(&mut self, blocked: bool, free: Option<u64>) {
+        self.registry
+            .set(&WRITES_BLOCKED, &[], f64::from(u8::from(blocked)));
+        if let Some(free) = free {
+            self.registry.set(&DISK_FREE, &[], float(free));
+        }
     }
 
     /// Records how long the node took from opening its store to being ready.
@@ -1051,6 +1099,25 @@ mod tests {
     }
 
     #[test]
+    fn a_node_that_cannot_write_shows_it() {
+        let mut m = NodeMetrics::new();
+        let read = |m: &NodeMetrics, d: &Desc| m.registry().value(d, &[]);
+        assert_eq!(read(&m, &WRITES_BLOCKED), Some(0.0));
+        assert_eq!(read(&m, &WRITE_FAILURES), Some(0.0));
+        m.disk(false, None);
+        assert_eq!(read(&m, &DISK_FREE), None);
+        m.write_failed();
+        m.write_failed();
+        m.disk(true, Some(4096));
+        assert_eq!(read(&m, &WRITES_BLOCKED), Some(1.0));
+        assert_eq!(read(&m, &WRITE_FAILURES), Some(2.0));
+        assert_eq!(read(&m, &DISK_FREE), Some(4096.0));
+        m.disk(false, Some(8192));
+        assert_eq!(read(&m, &WRITES_BLOCKED), Some(0.0));
+        assert_eq!(read(&m, &WRITE_FAILURES), Some(2.0));
+    }
+
+    #[test]
     fn status_is_plain_data() {
         let s = Status {
             version: VERSION.to_owned(),
@@ -1074,6 +1141,8 @@ mod tests {
                 activation_height: 9,
             }),
             sync_alert: None,
+            write_alert: None,
+            disk_free: None,
         };
         assert_eq!(s.clone(), s);
         assert!(format!("{s:?}").contains("chain_id"));

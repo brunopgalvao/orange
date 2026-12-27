@@ -1,8 +1,8 @@
 //! A network of validator processes with file storage as an operator sets it
-//! up (spec 24): the governance key stages the module `file-store`, anyone
-//! deploys `FileStorage` behind its proxy, and governance installs the
-//! module for it and sets the bulk lane, the calldata of both taken from
-//! `orange gov`.
+//! up (spec 24 §5.14), by the operator's commands: any account deploys
+//! `FileStorage` behind its proxy with `orange file deploy`, governance
+//! installs the module `file-store` for it and sets the bulk lane with
+//! `orange gov`, and `orange file check` says that it is what was meant.
 
 #![allow(dead_code)]
 
@@ -15,23 +15,18 @@ use std::time::{Duration, Instant};
 
 use k256::ecdsa::SigningKey;
 use orange_abi::files::{self, CHUNK_LEN};
-use orange_abi::governance::GOVERNANCE_ADDRESS;
-use orange_abi::modules::{Install, MODULE_ADDRESS};
 use orange_cli::client::{self, address, legacy_tx, quantity};
 use orange_cli::devnet::{Devnet, LIFELINE};
 use orange_cli::file::put_call;
 use orange_cli::parse_key;
 use orange_host::hash::keccak256;
-use orange_rlp::{encode_bytes, encode_list, encode_uint};
 use orange_rpc::methods::{data, parse_hex};
-use orange_upgrade::{Action, CHUNK_SIZE};
 use serde_json::{Value, json};
 
 pub const FIXTURES: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../orange-node/tests/fixtures/"
 );
-const CONTRACTS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../contracts/build/");
 /// The account the module is installed at.
 pub const STORE: [u8; 20] = [0x51; 20];
 /// Wei for a billed byte and second.
@@ -172,6 +167,12 @@ impl Drop for Joined {
     }
 }
 
+/// The file `id`, from a node that answers now.
+pub fn fetch(rpc: &str, storage: [u8; 20], id: &Word) -> Result<Vec<u8>, String> {
+    let node = client::Node::new(rpc, Instant::now());
+    orange_cli::file::fetch(&node, storage, id)
+}
+
 /// Bytes nobody has had yet.
 pub fn unique() -> Word {
     static LAST: Mutex<u128> = Mutex::new(0);
@@ -232,6 +233,11 @@ impl Net {
         net.wait_height(1);
         net.install_files(capacity);
         net.set_lane(&LANE);
+        // Every node says that it is what was meant.
+        for i in 0..net.count() {
+            let out = net.check(i);
+            assert!(out.status.success(), "{out:?}");
+        }
         net
     }
 
@@ -395,10 +401,7 @@ impl Net {
     ) -> Vec<u8> {
         let nonce = self.next_nonce(address(from));
         let price = gwei * 1_000_000_000;
-        match to {
-            Some(to) => legacy_tx(from, self.chain, nonce, price, gas, to, value, input),
-            None => create_tx(from, self.chain, nonce, price, gas, input),
-        }
+        legacy_tx(from, self.chain, nonce, price, gas, to, value, input)
     }
 
     pub fn submit(&self, i: usize, raw: &[u8]) -> Result<String, String> {
@@ -452,6 +455,12 @@ impl Net {
         parse_key(&std::fs::read_to_string(self.devnet.governance_key()).unwrap()).unwrap()
     }
 
+    /// The key of validator `i`.
+    pub fn validator(&self, i: usize) -> SigningKey {
+        let path = self.devnet.node_dir(i).join("key");
+        parse_key(std::fs::read_to_string(path).unwrap().trim()).unwrap()
+    }
+
     /// The account the genesis funds.
     pub fn rich() -> SigningKey {
         SigningKey::from_slice(&[1; 32]).unwrap()
@@ -487,67 +496,116 @@ impl Net {
         self.done(&self.governance(), Some(to), 0, gas + 2_000_000, &input)
     }
 
-    /// The module and the contract, as an operator installs them.
+    /// A file of the network's folder with the key of `owner`.
+    pub fn key_file(&self, owner: &SigningKey) -> String {
+        let path = self.dir.join(&data(&address(owner))[2..10]);
+        std::fs::write(&path, &data(&owner.to_bytes())[2..]).unwrap();
+        path.to_str().unwrap().to_owned()
+    }
+
+    /// Runs an `orange gov` command that sends, as `from`, through node `i`.
+    #[track_caller]
+    pub fn sends(&self, i: usize, from: &SigningKey, words: &[&str]) -> String {
+        let key = self.key_file(from);
+        let chain = self.chain.to_string();
+        let more = [
+            "--key-file",
+            &key,
+            "--chain-id",
+            &chain,
+            "--rpc",
+            self.rpc(i),
+        ];
+        let text = ok(&[&["gov"], words, &more].concat());
+        // It counted nonces of its own.
+        self.recount();
+        text
+    }
+
+    /// The module and the contracts, by the operator's commands, each run
+    /// again through another node, which has nothing left to do.
     pub fn install_files(&mut self, capacity: u64) {
-        let module = orange_recompile::recompile(
-            &orange_recompile::Input::load(
-                &std::fs::read(format!("{FIXTURES}file-store.elf")).unwrap(),
-            )
-            .unwrap(),
-            &orange_recompile::Options::default(),
-        )
-        .unwrap();
-        let code_hash = keccak256(&module);
-        for (index, chunk) in module.chunks(CHUNK_SIZE).enumerate() {
-            let action = Action::Stage {
-                code_hash,
-                index: u32::try_from(index).unwrap(),
-                chunk: chunk.to_vec(),
-            };
-            let to = Some(orange_upgrade::UPGRADE_ADDRESS);
-            self.done(&self.governance(), to, 0, 3_000_000, &action.encode());
+        let settings = json!({
+            "chainId": self.chain,
+            "module": data(&STORE),
+            "beneficiary": data(&[0xBE; 20]),
+            "guardian": data(&address(&self.governance())),
+            "price": u64::try_from(PRICE).unwrap(),
+            "capacity": capacity,
+            "depositBase": DEPOSIT.0,
+            "depositPerChunk": DEPOSIT.1,
+            "lane": {"maxBytes": 278_528, "maxGas": 11_000_000, "maxTxs": 8, "bodyBlocks": 1_024},
+        });
+        let path = self.settings();
+        std::fs::write(&path, settings.to_string()).unwrap();
+        let key = self.key_file(&Net::rich());
+        // A network of one asks the same node again.
+        let other = 1.min(self.count() - 1);
+        for (i, sent) in [(0, "2 trans"), (other, "0 trans")] {
+            let args = ["--key-file", &key, "--rpc", self.rpc(i)];
+            let text = ok(&[&["file", "deploy", "--settings", &path], &args[..]].concat());
+            let first = text.lines().next().unwrap();
+            assert!(first.contains(sent), "{text}");
+            let at = first.split_whitespace().nth(1).unwrap();
+            self.storage = parse_hex(at.trim_end_matches(','))
+                .unwrap()
+                .try_into()
+                .unwrap();
+            self.level(i);
         }
-        let created = |r: &Value| -> [u8; 20] {
-            let hex = r["contractAddress"].as_str().unwrap();
-            parse_hex(hex).unwrap().try_into().unwrap()
-        };
-        let rich = Net::rich();
-        let init = [bytecode("FileStorage"), addr(STORE).to_vec(), vec![0; 32]].concat();
-        let code = created(&self.done(&rich, None, 0, 8_000_000, &init));
-        let guardian = address(&self.governance());
-        let initialize = abi(
-            "initialize(address,address,uint256,(uint64,uint64,uint64,uint64))",
-            &[
-                addr([0xBE; 20]),
-                addr(guardian),
-                num(PRICE),
-                num(0u8),
-                num(capacity),
-                num(DEPOSIT.0),
-                num(DEPOSIT.1),
-            ],
-        );
-        // Governance itself runs it, by governed calls (spec 24 §5.10).
-        let mut init = bytecode("FileStorageProxy");
-        init.extend(addr(code));
-        init.extend(addr(GOVERNANCE_ADDRESS));
-        init.extend(num(96u8));
-        init.extend(&files::encode_bytes(&initialize)[32..]);
-        self.storage = created(&self.done(&rich, None, 0, 3_000_000, &init));
-        let install = Install {
-            target: STORE,
-            code_hash,
-            capabilities: 0,
-            init: self.storage.to_vec(),
-        };
-        let words = [&data(&MODULE_ADDRESS)[..], &data(&install.encode())];
-        self.govern(&["submit", words[0], words[1]]);
+        self.recount();
+        let gateway = data(&self.storage);
+        let install = self.install_words(&data(&STORE), &gateway);
+        let install: Vec<&str> = install.iter().map(String::as_str).collect();
+        self.sends(0, &self.governance(), &install);
+        self.level(0);
+        let again = self.sends(other, &self.governance(), &install);
+        assert!(again.contains("nothing was sent"), "{again}");
+    }
+
+    /// The module, recompiled once for all commands.
+    fn module(&self) -> String {
+        let path = self.dir.join("file-store.orange");
+        if !path.exists() {
+            let code = orange_cli::load_kernel(&format!("{FIXTURES}file-store.elf"));
+            std::fs::write(&path, code.unwrap()).unwrap();
+        }
+        path.to_str().unwrap().to_owned()
+    }
+
+    fn settings(&self) -> String {
+        let path = self.dir.join("files.json");
+        path.to_str().unwrap().to_owned()
+    }
+
+    /// `orange gov install` of the module at `at` for `gateway`.
+    pub fn install_words(&self, at: &str, gateway: &str) -> Vec<String> {
+        let code = self.module();
+        let words = [
+            "install",
+            "--code",
+            &code,
+            "--address",
+            at,
+            "--init",
+            gateway,
+        ];
+        words.map(str::to_owned).to_vec()
+    }
+
+    /// `orange file check` through node `i`.
+    pub fn check(&self, i: usize) -> Output {
+        let (path, at) = (self.settings(), data(&self.storage));
+        let code = self.module();
+        let args = ["file", "check", "--settings", &path, "--storage", &at];
+        orange(&[&args[..], &["--code", &code, "--rpc", self.rpc(i)]].concat())
     }
 
     /// Sets the lane for uploads: bytes, gas, transactions and body blocks.
     pub fn set_lane(&self, limits: &[&str; 4]) {
         let to = data(&self.storage);
-        self.govern(&[&["set-bulk-lane", &to, PUT], &limits[..]].concat());
+        let words = [&["set-bulk-lane", &to, PUT], &limits[..]].concat();
+        self.sends(0, &self.governance(), &words);
         self.level(0);
     }
 
@@ -636,7 +694,7 @@ impl Net {
 
     /// Whether node `i` holds the file whole and serves it unchanged, by RPC.
     pub fn serves(&self, i: usize, blob: &Blob) -> Result<(), String> {
-        let read = orange_cli::file::fetch(self.rpc(i), self.storage, &blob.id)?;
+        let read = fetch(self.rpc(i), self.storage, &blob.id)?;
         if read == blob.bytes {
             Ok(())
         } else {
@@ -665,42 +723,6 @@ impl Net {
         assert!(std::fs::read(&out).unwrap() == blob.bytes, "node {i}");
         std::fs::remove_file(&out).unwrap();
     }
-}
-
-fn bytecode(name: &str) -> Vec<u8> {
-    let hex = std::fs::read_to_string(format!("{CONTRACTS}{name}.bin")).unwrap();
-    parse_hex(&format!("0x{}", hex.trim())).unwrap()
-}
-
-/// A legacy transaction that creates a contract.
-fn create_tx(
-    key: &SigningKey,
-    chain: u64,
-    nonce: u64,
-    price: u128,
-    gas: u64,
-    init: &[u8],
-) -> Vec<u8> {
-    let fields = orange_eth::legacy_unsigned(nonce, price, gas, None, 0, init);
-    let list = |body: &[u8]| {
-        let mut out = Vec::new();
-        encode_list(body, &mut out);
-        out
-    };
-    let mut unsigned = fields.clone();
-    encode_uint(u128::from(chain), &mut unsigned);
-    encode_uint(0, &mut unsigned);
-    encode_uint(0, &mut unsigned);
-    let sig = orange_node::sign_recoverable(key, &keccak256(&list(&unsigned))).unwrap();
-    let mut signed = fields;
-    encode_uint(
-        u128::from(chain) * 2 + 35 + u128::from(sig[64]),
-        &mut signed,
-    );
-    for half in [&sig[..32], &sig[32..64]] {
-        encode_bytes(orange_eth::trim(half), &mut signed);
-    }
-    list(&signed)
 }
 
 /// The environment that moves a node's clock `seconds` ahead; the library

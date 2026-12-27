@@ -385,7 +385,8 @@ fn forged_records_are_refused_and_a_flood_displaces_no_good_peer() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn dials_are_judged_by_their_handshakes() {
-    let keys = keys(1);
+    // A key no other test's node has: their dials are told from this node's by it.
+    let keys = vec![stranger(77)];
     let mut net = Net::new(&keys);
     // A closed port and the node's own address as bootstrap addresses.
     let closed = {

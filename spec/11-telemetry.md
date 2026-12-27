@@ -69,6 +69,9 @@ Names follow EIP-2159 where it defines a metric (`ethereum_*`); every other name
 | `orange_store_write_bytes_total` | counter | — | Bytes of keys, values and trie nodes the chain store wrote since the node opened; per block, its write amplification (22 §8). |
 | `orange_store_versions` | gauge | — | Block versions the chain store keeps the state of (20 §5.1). |
 | `orange_store_nodes` | gauge | — | Trie nodes the chain store holds: those the kept roots reach, and those only older versions reached until a prune drops them (22 §3.2). |
+| `orange_writes_blocked` | gauge | — | `1` while the node cannot write to its data directory, `writeAlert` of §6 not being `null`, else `0`. |
+| `orange_write_failures_total` | counter | — | Writes to the data directory that the disk refused: each try of the driver store (08 §7), and the block the chain store could not write (22 §4). |
+| `orange_disk_free_bytes` | gauge | — | Bytes the file system of the data directory still has for this node. Computed at scrape time. Absent on a node that keeps nothing on disk. |
 
 Label values:
 
@@ -126,8 +129,21 @@ Dropping is the "MAY drop" of 05 §4.7; it never changes what the instance obser
 | `activeGates` | array of numbers | The gates active for the next block that this host serves (13 §8.6), ascending; empty when there are none. |
 | `pendingUpgrade` | object or null | The pending kernel upgrade (13 §4) as `{"codeHash": string, "activationHeight": number}`, or `null` while none is pending. |
 | `syncAlert` | string or null | Why the node cannot catch up from its peers' blocks (09 §6a, step 6): a peer reported a finalized height at or above the next block the node needs and no longer holds that block, as a node further behind than its peers keep blocks finds (22 §8.1); the remedy, `--sync-from-peers` or `--snapshot`, is named. `null` otherwise. |
+| `writeAlert` | string or null | Why the node cannot write to its data directory, and what ends it (§6.1), or `null` while it can. |
+| `diskFreeBytes` | number or null | `orange_disk_free_bytes`, or `null` on a node that keeps nothing on disk. |
 
-Fields are only ever added; a client ignores fields it does not know, and reads the fields an earlier release does not send as absent: `upgradeAlert`, `pendingUpgrade` and `syncAlert` as `null`, `missingGates` and `activeGates` as empty, `kernelVersion` as `0`, `kernelHash` as zero and `chainName` as `""`.
+Fields are only ever added; a client ignores fields it does not know, and reads the fields an earlier release does not send as absent: `upgradeAlert`, `pendingUpgrade`, `syncAlert`, `writeAlert` and `diskFreeBytes` as `null`, `missingGates` and `activeGates` as empty, `kernelVersion` as `0`, `kernelHash` as zero and `chainName` as `""`.
+
+### 6.1 A node that cannot write
+
+A node sends nothing that depends on a write the disk refused (08 §7), so a validator with a full disk, or one mounted read-only, casts no vote. It keeps running and answering, and says why in `writeAlert`:
+
+- **The driver store** refused (`driver store: …`). Nothing is lost: the node keeps what it could not write, tries again with every poll, and goes on by itself, with `writeAlert` `null` again, as soon as the disk takes it.
+- **The chain store** refused a block (`chain store: …`). The driver counts that block as executed, and the commit may or may not have reached the disk, which only opening the file again tells. So the node has stopped (22 §4), and has to be restarted once there is room; it goes on from the last block on disk. `writeAlert` stays until then, also when there is room again.
+
+A node that follows the others runs into the second soon after the first, since it goes on executing their blocks.
+
+The node logs an error that goes on once, again after 10 seconds and then after twice as long each time, at most 10 minutes, with how often it came up and for how long. When `writeAlert` becomes `null` it logs that too.
 
 ## 7. Alerts and the health verdict
 
@@ -144,6 +160,8 @@ The framework ships alert rules for Prometheus (`ops/alerts.yml`), a scrape conf
 | `OrangeKernelFault` | `orange_kernel_faults_total` of any other entrypoint increased in the last 5 m; queries aborted by their own budget are not among them (§4) | — | warning |
 | `OrangeKernelCallSlow` | p99 of `orange_kernel_call_duration_seconds` over 5 m `> 1` s, per entrypoint | 10 m | warning |
 | `OrangeUpgradeBlocked` | `orange_upgrade_blocked + orange_upgrade_missing_gates > 0` | — | critical |
+| `OrangeWritesBlocked` | `orange_writes_blocked > 0` | — | critical |
+| `OrangeDiskLow` | `orange_disk_free_bytes < 2147483648` (2 GiB; only nodes with a data directory have the series) | 5 m | warning |
 | `OrangeEmittedMetricsDropped` | `orange_emitted_dropped_total` increased in the last 15 m | — | info |
 
 `orange doctor [--rpc <addr>]` reads `/status` and `/metrics` once and judges the node by the same conditions on that snapshot. The node is unhealthy, with one reason per failed check, when:
@@ -155,7 +173,9 @@ The framework ships alert rules for Prometheus (`ops/alerts.yml`), a scrape conf
 5. any `orange_kernel_faults_total` series is above zero: a fault since the node opened, which `orange_queries_aborted_total` does not count (§4), so that no client can make a node unhealthy with a query that costs too much;
 6. for any entrypoint but `kernel_init`, `kernel_migrate` and `kernel_version`, which run only at open or around a kernel switch, `orange_kernel_call_duration_seconds` `_sum / _count` exceeds the call-time limit (default 1 s, `--max-call-ms`): a mean since the node opened, where the alert uses a recent p99;
 7. `upgradeAlert` is not `null`, or `missingGates` is not empty: the node cannot run what the chain is upgrading to (13 §7.2);
-8. `syncAlert` is not `null`: the node is too far behind to catch up from its peers' blocks (22 §8.1), and the reason names the remedy.
+8. `syncAlert` is not `null`: the node is too far behind to catch up from its peers' blocks (22 §8.1), and the reason names the remedy;
+9. `writeAlert` is not `null`: the node cannot write and votes on nothing, and the reason says whether room on the disk is enough or a restart is needed too (§6.1);
+10. `diskFreeBytes` is below the free-space minimum (default 2048 MiB, `--min-disk-free`).
 
 The doctor prints a summary line and `healthy` and exits with status 0, or prints the summary, `unhealthy:` and the reasons to standard error and exits with status 2. A node it cannot reach, or whose answers do not parse, is reported the same way with the reason.
 

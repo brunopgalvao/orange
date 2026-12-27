@@ -326,6 +326,8 @@ pub struct Node {
     pub(crate) upgrades: Upgrades,
     /// Where the driver's node-local data goes between steps, if anywhere.
     store: Option<DriverStore>,
+    /// Why the driver store refused its last write, until it takes one.
+    refused: Option<String>,
     /// The snapshots this node serves to peers that sync from it (spec 22
     /// §7.4), once [`Node::serve_snapshots`] turned it on.
     server: Option<crate::statesync::SnapshotServer>,
@@ -418,6 +420,7 @@ impl Node {
             telemetry: orange_metrics::NodeMetrics::new(),
             upgrades: Upgrades::new(active_gates),
             store: None,
+            refused: None,
             server: None,
             catch_up: crate::catchup::CatchUp::default(),
             background: config.background,
@@ -1195,6 +1198,10 @@ impl Node {
             if let NodeError::Store(_) = e {
                 services.outbound.clear();
                 drop(services);
+                // A node that has halted answers every step with the error.
+                if self.upgrades.halted().is_none() {
+                    self.telemetry.write_failed();
+                }
                 self.upgrades.halt(e.clone());
             }
         }
@@ -1343,9 +1350,44 @@ impl Node {
             return Ok(());
         };
         let services = self.services.borrow();
-        store
+        // What was refused is written again first, so a success means that
+        // nothing waits any more.
+        self.refused = store
             .sync(self.persisted_driver_state.as_deref(), &services.persisted)
-            .map_err(|e| NodeError::Store(format!("driver store: {e}")))
+            .err()
+            .map(|e| format!("driver store: {e}"));
+        self.refused.clone().map_or(Ok(()), |why| {
+            self.telemetry.write_failed();
+            Err(NodeError::Store(why))
+        })
+    }
+
+    /// Why the node cannot write to its data directory, while it cannot, and
+    /// what ends it (spec 11 §6). A node whose driver store refuses goes on
+    /// by itself once it takes writes; one whose chain store refused a block
+    /// has stopped (see [`Node::step`]).
+    #[must_use]
+    pub fn write_alert(&self) -> Option<String> {
+        if let Some(NodeError::Store(why)) = self.upgrades.halted() {
+            return Some(format!(
+                "{why}; the driver counts a block as executed that is not on disk, so the node has stopped: make room on the disk, or repair it, and restart the node, which goes on from the last block on disk"
+            ));
+        }
+        self.refused.as_ref().map(|why| {
+            format!(
+                "{why}; the node sends nothing it has not on disk, votes included: make room on the disk, or repair it, and the node goes on by itself"
+            )
+        })
+    }
+
+    /// Bytes free for this node on the file system of its data directory,
+    /// if it has one and the system says.
+    #[must_use]
+    pub fn disk_free(&self) -> Option<u64> {
+        let chain = self.chain_store().map(orange_store::DiskStore::path);
+        let path = chain.or(self.store.as_ref().map(DriverStore::dir))?;
+        let stat = rustix::fs::statvfs(path).ok()?;
+        Some(stat.f_bavail.saturating_mul(stat.f_frsize))
     }
 
     /// Applies one driver effect as the host would, returning any follow-up

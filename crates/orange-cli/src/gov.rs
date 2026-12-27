@@ -34,7 +34,11 @@
 //! orange gov set-fee-params <denominator> <elasticity> <minBaseFee wei> <treasury address|burn>
 //! orange gov set-bulk-lane <to> <0x selector> <maxBytes> <maxGas> <maxTxs> <bodyBlocks>
 //! orange gov set-bulk-lane none                       # removes the lane
+//! orange gov install …                                # a kernel module, see [`crate::install`]
 //! ```
+//!
+//! With `--key-file` and `--chain-id`, `install`, `set-bulk-lane`, `vote`
+//! and `execute` are sent as well; see [`crate::govern`].
 
 use orange_abi::bulk::{
     BulkLane, LANE_TXS_DIVISOR, MAX_LANE_BYTES, MAX_LANE_GAS, MIN_BODY_BLOCKS, MIN_LANE_BYTES,
@@ -45,6 +49,7 @@ use orange_abi::fees::FeeParams;
 use orange_abi::governance::{
     Call, GOVERNANCE_ADDRESS, GovernanceParams, MAX_CALL_GAS, is_system, mode,
 };
+use orange_abi::modules::{Install, MODULE_ADDRESS};
 use serde_json::Value;
 
 fn address(text: &str, what: &str) -> Result<[u8; 20], String> {
@@ -80,7 +85,7 @@ fn wei(text: &str, what: &str) -> Result<u128, String> {
 /// refuses a lane outside its bounds (spec 13 §9.5), so the command does
 /// too, but for a `maxTxs` above a quarter of the chain's own, which it
 /// does not know.
-fn parse_lane(words: &[String]) -> Result<BulkLane, String> {
+pub(crate) fn parse_lane(words: &[String]) -> Result<BulkLane, String> {
     if words == ["none"] {
         return Ok(BulkLane::default());
     }
@@ -127,8 +132,9 @@ fn parse_lane(words: &[String]) -> Result<BulkLane, String> {
     })
 }
 
-/// The lines of [`describe`] on the bulk lane, when `call` submits one.
-fn describe_lane(call: &Call) -> Option<String> {
+/// The bulk lane `call` submits, if it submits one; a zero one removes it.
+#[must_use]
+pub fn lane_of(call: &Call) -> Option<BulkLane> {
     let Call::Submit {
         target: GOVERNANCE_ADDRESS,
         data,
@@ -136,22 +142,54 @@ fn describe_lane(call: &Call) -> Option<String> {
     else {
         return None;
     };
-    let Some(Call::SetBulkLane { lane }) = Call::decode(data) else {
-        return None;
-    };
+    match Call::decode(data) {
+        Some(Call::SetBulkLane { lane }) => Some(lane),
+        _ => None,
+    }
+}
+
+/// The lines of [`describe`] on the bulk lane `lane`.
+fn describe_lane(lane: &BulkLane) -> String {
     if !lane.is_set() {
-        return Some("\nlane     none: removes the bulk lane".to_owned());
+        return "lane     none: removes the bulk lane".to_owned();
     }
     let hex = orange_rpc::methods::data;
-    Some(format!(
-        "\nlane     calls of {} on {}\n         a block runs at most {} of them, of {} bytes and {} gas in all\n         their calldata leaves the state after {} blocks\n         maxTxs must be at most a quarter of the chain's (orange_status)",
+    format!(
+        "lane     calls of {} on {}\n         a block runs at most {} of them, of {} bytes and {} gas in all\n         their calldata leaves the state after {} blocks\n         maxTxs must be at most a quarter of the chain's (orange_status)",
         hex(&lane.selector),
         hex(&lane.to),
         lane.max_txs,
         lane.max_bytes,
         lane.max_gas,
         lane.body_blocks,
-    ))
+    )
+}
+
+/// What the submission `call` does, for a reader: an install and a lane by
+/// their values, anything else by its target and calldata.
+#[must_use]
+pub fn meaning(call: &Call) -> String {
+    let hex = orange_rpc::methods::data;
+    if let Some(lane) = lane_of(call) {
+        return describe_lane(&lane);
+    }
+    let (Call::Submit { target, data } | Call::SubmitCall { target, data, .. }) = call else {
+        return hex(&call.encode());
+    };
+    if let Some(i) = Install::decode(data).filter(|_| *target == MODULE_ADDRESS) {
+        return format!(
+            "install  the module {}\n         at {}\n         capabilities {}, init {}",
+            hex(&i.code_hash),
+            hex(&i.target),
+            i.capabilities,
+            hex(&i.init)
+        );
+    }
+    let with = match call {
+        Call::SubmitCall { value, gas, .. } => format!(" with {value} wei and {gas} gas"),
+        _ => String::new(),
+    };
+    format!("call     of {}{with}\n         {}", hex(target), hex(data))
 }
 
 /// The governance call `args` (the words after `orange gov`) name.
@@ -275,7 +313,9 @@ pub fn describe(call: &Call) -> String {
             "\nvalue    0 from the key or a validator; else the proposal deposit (orange_getGovernance)",
         );
     }
-    text.extend(describe_lane(call));
+    if let Some(lane) = lane_of(call) {
+        text = format!("{text}\n{}", describe_lane(&lane));
+    }
     if matches!(call, Call::Execute { .. }) {
         text.push_str("\n         plus the call's gas, for a proposal that carries a call");
     }
