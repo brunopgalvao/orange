@@ -1,0 +1,23 @@
+# Its own workspace, so that the `mirror` feature of orange-node never reaches
+# a build of the `orange` command.
+[workspace]
+
+[package]
+name = "orange-mirror"
+description = "Reproduces another EVM chain's blocks on orange and compares what they did"
+version = "0.0.1"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+orange-abi = { path = "../../crates/orange-abi" }
+orange-host = { path = "../../crates/orange-host" }
+orange-node = { path = "../../crates/orange-node", features = ["mirror"] }
+orange-recompile = { path = "../../crates/orange-recompile" }
+serde_json = "1"
+k256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+
+[profile.release]
+debug = 1
+lto = "thin"

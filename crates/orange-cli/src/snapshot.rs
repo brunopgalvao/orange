@@ -168,6 +168,7 @@ fn import(args: &[String]) -> Result<String, String> {
         ..NodeConfig::default()
     };
     let mut node = Node::open(&kernel, &genesis, config).map_err(|e| e.to_string())?;
+    node.set_backend(orange_host::Backend::Native);
     import_into(&mut node, &snapshot)?;
     Ok(format!("{} imported into {dir}", describe(&snapshot)))
 }
