@@ -91,6 +91,7 @@ pub mod gov;
 pub mod govern;
 pub mod install;
 pub mod modules;
+pub mod refusals;
 pub mod relay;
 pub mod snapshot;
 pub mod staking;
@@ -233,6 +234,7 @@ pub fn parse_genesis(text: &str) -> Result<Genesis, String> {
     };
     let validators = parse_validators(&v)?;
     check_stake(&validators, &params)?;
+    refusals::check(&validators, &modules, &params)?;
     Ok(Genesis {
         chain_id,
         fee_schedule: vec![],

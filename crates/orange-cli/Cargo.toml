@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 orange-abi = { path = "../orange-abi" }
+orange-bls = { path = "../orange-bls" }
 orange-node = { path = "../orange-node" }
 orange-store = { path = "../orange-store" }
 orange-host = { path = "../orange-host" }
@@ -33,7 +34,6 @@ orange-ethlc = { path = "../orange-ethlc", features = ["testing"] }
 revm = { version = "43.0.3", default-features = false, features = ["std"] }
 sha2 = { version = "0.10", default-features = false }
 orange-trie = { path = "../orange-trie" }
-orange-bls = { path = "../orange-bls" }
 orange-scratch = { path = "../orange-scratch" }
 orange-fuzz = { path = "../orange-fuzz" }
 orange-rpc = { path = "../orange-rpc" }
