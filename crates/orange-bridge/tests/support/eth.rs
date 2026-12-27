@@ -302,6 +302,18 @@ impl Eth {
             .unwrap_or_default()
     }
 
+    /// Every contract: its address, nonce, balance and code.
+    pub fn contracts(&self) -> Vec<([u8; 20], u64, u128, Vec<u8>)> {
+        let cache = &self.evm.ctx.journaled_state.database.cache;
+        let contract = |(address, a): (&Address, &revm::database::DbAccount)| {
+            let kept = cache.contracts.get(&a.info.code_hash);
+            let code = a.info.code.as_ref().or(kept)?.original_byte_slice();
+            let balance = a.info.balance.to::<u128>();
+            (!code.is_empty()).then(|| (address.0.0, a.info.nonce, balance, code.to_vec()))
+        };
+        cache.accounts.iter().filter_map(contract).collect()
+    }
+
     /// The state as Ethereum commits to it, with the proofs `eth_getProof` returns.
     pub fn state(&self) -> orange_ethlc::testing::EthState {
         let mut out = orange_ethlc::testing::EthState::default();

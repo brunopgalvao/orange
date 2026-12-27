@@ -2097,19 +2097,25 @@ dependencies = [
  "k256",
  "orange-abi",
  "orange-bls",
+ "orange-bridge",
  "orange-eth",
+ "orange-ethlc",
  "orange-fuzz",
  "orange-host",
  "orange-metrics",
  "orange-node",
  "orange-recompile",
+ "orange-relay",
  "orange-rlp",
  "orange-rpc",
  "orange-scratch",
  "orange-store",
+ "orange-trie",
  "orange-upgrade",
  "orange-vm",
+ "revm",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -2246,6 +2252,27 @@ dependencies = [
  "orange-scratch",
  "orange-vm",
  "tiny-keccak",
+]
+
+[[package]]
+name = "orange-relay"
+version = "0.0.1"
+dependencies = [
+ "k256",
+ "orange-abi",
+ "orange-bridge",
+ "orange-eth",
+ "orange-ethlc",
+ "orange-host",
+ "orange-node",
+ "orange-recompile",
+ "orange-rlp",
+ "orange-rpc",
+ "orange-scratch",
+ "orange-trie",
+ "revm",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

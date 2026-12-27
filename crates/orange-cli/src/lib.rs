@@ -91,6 +91,7 @@ pub mod gov;
 pub mod govern;
 pub mod install;
 pub mod modules;
+pub mod relay;
 pub mod snapshot;
 pub mod staking;
 pub mod upgrade;
@@ -159,6 +160,7 @@ pub const USAGE: &str = "usage:
   orange gov  submit <target> <0x calldata> | vote <id> yes|no | execute <id> | veto <id> | pause <target> | set-guardian <address> | set-mode stake | set-params <voting> <timelock> <quorumBps> <deposit> | set-fee-params <denominator> <elasticity> <minBaseFee> <treasury|burn> | set-bulk-lane <to> <0x selector> <maxBytes> <maxGas> <maxTxs> <bodyBlocks> | set-bulk-lane none
   orange gov  install --code <module.elf|module.orange> --address <address> [--init <0x bytes>] [--hooks] [--code-hash <0x hash>] [--check [--chain-id <id>] [--rpc 127.0.0.1:8545]]
   orange gov  install ... | set-bulk-lane ... | vote ... | execute ... --key-file <path> --chain-id <id> [--rpc 127.0.0.1:8545] [--timeout <s>]
+  orange relay --config <relay.json> [--once [--timeout <s>]]
   orange file id --file <path> | put --file <path> --storage <address> --key-file <path> [--chain-id <id>] [--rpc 127.0.0.1:8545] [--periods 1] [--auto-renew] [--window 32] [--timeout <s>] | get --id <0x file id> --storage <address> --out <path> [--rpc 127.0.0.1:8545] [--timeout <s>]
   orange file renew --id <0x file id> --days <n> | remove --id <0x file id> | release --id <0x file id> --owner <address>, each with --storage <address> --key-file <path> [--chain-id <id>] [--rpc 127.0.0.1:8545] [--timeout <s>]
   orange file deploy --settings <files.json> --key-file <path> [--rpc 127.0.0.1:8545] [--timeout <s>]
@@ -680,6 +682,18 @@ fn unix_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Runs the command line; the exit code: 0 but for `orange relay --once`,
+/// which tells more (see [`relay`]).
+///
+/// # Errors
+/// As [`run`]; the caller exits with 2.
+pub fn command(args: &[String]) -> Result<u8, String> {
+    if args.get(1).map(String::as_str) == Some("relay") {
+        return relay::run(args);
+    }
+    run(args).map(|()| 0)
 }
 
 /// Runs the command line. Returns when `--blocks` blocks have been produced

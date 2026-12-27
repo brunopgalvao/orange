@@ -654,6 +654,8 @@ impl Rpc {
                 crate::txpool::content(self.node.mempool(), self.max_response_bytes)?
             }
             "orange_getFinalityProof" => crate::bridge::finality_proof(&mut self.node, params)?,
+            "orange_getCoveringProof" => crate::bridge::covering_proof(&mut self.node, params)?,
+            "orange_getRecovery" => crate::bridge::recovery(&mut self.node, params)?,
             "orange_getOutboxProof" => crate::bridge::outbox_proof(&mut self.node, params)?,
             "orange_getRotation" => crate::bridge::rotation(&mut self.node, params)?,
             "orange_getGroupKey" => crate::bridge::group_key(&self.node),

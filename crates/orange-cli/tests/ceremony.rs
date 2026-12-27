@@ -1137,6 +1137,74 @@ fn the_network_registry_is_well_formed() {
     }
 }
 
+/// What is wrong with a registry of message routes, whose networks are
+/// `networks`.
+fn wrong_routes(registry: &serde_json::Value, networks: &serde_json::Value) -> Option<String> {
+    let mut pairs = std::collections::BTreeSet::new();
+    for route in registry["routes"].as_array()? {
+        let ends = route["ends"].as_array().filter(|e| e.len() == 2);
+        let Some(ends) = ends else {
+            return Some(format!("two ends: {route}"));
+        };
+        for end in ends {
+            let known = networks["networks"]
+                .as_array()?
+                .iter()
+                .any(|n| n["chainId"] == end["chainId"] && n["genesisHash"] == end["genesisHash"]);
+            let address = |name: &str| {
+                let bytes = orange_rpc::methods::parse_hex(end[name].as_str().unwrap_or_default());
+                bytes.is_ok_and(|b| b.len() == 20)
+            };
+            let contracts = ["messenger", "vault", "verifier", "lightClient"];
+            if !known || !contracts.into_iter().all(address) || !end["fromBlock"].is_u64() {
+                return Some(format!("an end: {end}"));
+            }
+        }
+        let mut pair = [&ends[0], &ends[1]].map(|e| e["chainId"].as_u64());
+        pair.sort_unstable();
+        let date = route["opened"].as_str().unwrap_or_default().as_bytes();
+        let dated = date.len() == 10 && date[4] == b'-' && date[7] == b'-';
+        if pair[0] == pair[1] || !dated || !pairs.insert(pair) {
+            return Some(format!("the pair or the date: {route}"));
+        }
+    }
+    None
+}
+
+/// `ops/message-routes.json`, the registry of open message routes (spec 26
+/// §10.6): both ends are registered networks, and no pair is listed twice.
+#[test]
+fn the_registry_of_message_routes_is_well_formed() {
+    let ops = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ops");
+    let networks = read_json(&format!("{ops}/networks.json"));
+    let registry = read_json(&format!("{ops}/message-routes.json"));
+    assert!(registry["about"].is_string() && registry["routes"].is_array());
+    assert_eq!(wrong_routes(&registry, &networks), None);
+
+    // An entry as it will look, and what is refused.
+    let hash = |n: u8| format!("0x{}", format!("{n:02x}").repeat(32));
+    let networks = json!({"networks": [
+        {"chainId": 1, "genesisHash": hash(1)}, {"chainId": 2, "genesisHash": hash(2)},
+    ]});
+    let address = format!("0x{}", "ab".repeat(20));
+    let end = |n: u8| {
+        json!({
+            "chainId": n, "genesisHash": hash(n), "messenger": address, "vault": address,
+            "verifier": address, "lightClient": address, "fromBlock": 7,
+        })
+    };
+    let route = json!({"ends": [end(1), end(2)], "opened": "2026-12-26"});
+    let wrong = |routes: serde_json::Value| wrong_routes(&json!({"routes": routes}), &networks);
+    assert_eq!(wrong(json!([route])), None);
+    let mut turned = route.clone();
+    turned["ends"] = json!([end(2), end(1)]);
+    assert!(wrong(json!([route, turned])).unwrap().contains("the pair"));
+    let one = json!([{"ends": [end(1)], "opened": "2026-12-26"}]);
+    assert!(wrong(one).unwrap().contains("two ends"));
+    let unknown = json!([{"ends": [end(1), end(3)], "opened": "2026-12-26"}]);
+    assert!(wrong(unknown).unwrap().contains("an end"));
+}
+
 const ORANGE_OPS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../ops/testnet/orange-ops");
 const REHEARSAL: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),

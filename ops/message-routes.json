@@ -1,0 +1,4 @@
+{
+  "about": "Every pair of orange chains whose messengers (spec 26) have an open route to each other in public: for each of its two ends the chain id and genesis hash, as ops/networks.json lists them, the addresses of the Messenger, AssetVault, OrangeStateVerifier and light client deployed there, and the first block a message can be in (a relayer's fromBlock); and the date the route opened (UTC). It is a convenience, not an authority: check each address with the messenger's own routeOf before relying on it. crates/orange-cli/tests/ceremony.rs checks this file.",
+  "routes": []
+}
