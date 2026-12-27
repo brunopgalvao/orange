@@ -165,6 +165,7 @@ fn import(args: &[String]) -> Result<String, String> {
     let dir = arg(args, "--data-dir").ok_or("--data-dir is required")?;
     let config = NodeConfig {
         store: StoreConfig::Disk(dir.clone().into()),
+        backend: crate::backend(args),
         ..NodeConfig::default()
     };
     let mut node = Node::open(&kernel, &genesis, config).map_err(|e| e.to_string())?;

@@ -61,6 +61,10 @@ pub struct NodeConfig {
     /// runs inside the step that asks for it, which makes every run of a
     /// simulated network the same.
     pub background: bool,
+    /// What runs the kernel and its modules, from genesis or the resumed
+    /// head on. The interpreter by default; `orange node` asks for native
+    /// code. Results and gas are the same (spec 07 §4.1).
+    pub backend: Backend,
 }
 
 impl Default for NodeConfig {
@@ -76,6 +80,7 @@ impl Default for NodeConfig {
             history_keys_per_block: HISTORY_KEYS_PER_BLOCK,
             store: StoreConfig::Memory,
             background: false,
+            backend: Backend::Interpreter,
         }
     }
 }
@@ -388,6 +393,7 @@ impl Node {
         let state = ChainState::open(&config.store)?;
         let fresh = state.is_fresh();
         let mut exec = Executor::new(ModuleCache::default(), state);
+        exec.set_backend(config.backend);
         let active_gates = Rc::new(Cell::new(0));
         exec.set_extension(Box::new(GatedExtension::new(
             NodeExtension::new(Rc::clone(&services)),
@@ -845,10 +851,17 @@ impl Node {
     }
 
     /// Runs the kernel, and every module it invokes, on `backend` from the
-    /// next call on; the interpreter by default. Both backends produce the
-    /// same results and gas (spec 07 §4.1); the native one runs faster.
+    /// next call on, instead of [`NodeConfig::backend`]. Both backends produce
+    /// the same results and gas (spec 07 §4.1); the native one runs faster.
     pub fn set_backend(&mut self, backend: Backend) {
         self.exec.set_backend(backend);
+    }
+
+    /// Whether the kernel runs as native code. Asked for and not so, the
+    /// target has no native backend or the system refused the memory.
+    #[must_use]
+    pub fn runs_natively(&self) -> bool {
+        self.exec.runs_natively(&self.kernel) == Some(true)
     }
 
     fn call_raw(&mut self, export: &'static str, input: &[u8]) -> Result<CallResult, NodeError> {
