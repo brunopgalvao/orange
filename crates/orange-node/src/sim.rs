@@ -425,6 +425,7 @@ impl Sim {
             history_keys_per_block: old.history_keys_per_block,
             store: self.stores[index].clone(),
             background: false,
+            backend: orange_host::Backend::Interpreter,
         };
         // A disk store is held by one node at a time: the old one lets go
         // before the new one opens it.

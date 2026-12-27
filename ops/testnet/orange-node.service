@@ -34,9 +34,10 @@ LimitNOFILE=65536
 # ops/testnet/README.md).
 SyslogIdentifier=orange-node
 
-# Hardening. The node writes only its data directory. The interpreter it
-# runs by default allocates no executable memory; if the native backend
-# (orange-jit) is ever turned on, MemoryDenyWriteExecute must go.
+# Hardening. The node writes only its data directory. It compiles its kernel
+# to native code (spec 07 §4.1), so MemoryDenyWriteExecute= must stay off: with
+# it the node falls back to the interpreter, several times slower, and says so
+# at its start. For a node with ORANGE_EXTRA_ARGS=--interpreter it may be on.
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/var/lib/orange
@@ -54,7 +55,6 @@ RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
-MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 CapabilityBoundingSet=
 AmbientCapabilities=

@@ -428,6 +428,21 @@ fn in_process_node_stops_on_blocks_and_on_request() {
         .unwrap();
         assert_eq!(kept, Some(expected), "{flags:?}");
     }
+    // The kernel runs as native code where there is a backend for the
+    // platform, unless it is not to.
+    let supported = cfg!(any(
+        all(target_arch = "aarch64", target_os = "macos"),
+        all(target_arch = "x86_64", unix)
+    ));
+    for (flags, expected) in [(&[][..], supported), (&["--interpreter"][..], false)] {
+        let mut native = None;
+        run_until(&dev_args(&good, flags), |rpc| {
+            native = Some(rpc.node().runs_natively());
+            false
+        })
+        .unwrap();
+        assert_eq!(native, Some(expected), "{flags:?}");
+    }
     // A starved kernel fails every slot; the caller's condition ends the loop after enough ticks.
     let mut iterations = 0;
     run_until(
@@ -480,6 +495,9 @@ fn start(extra: &[&str]) -> Live {
     stderr.read_line(&mut line).unwrap();
     assert!(line.contains("chain id 1337"), "{line}");
     let addr = line.rsplit("http://").next().unwrap().trim().to_owned();
+    line.clear();
+    stderr.read_line(&mut line).unwrap();
+    assert!(line.starts_with("the kernel runs "), "{line}");
     Live {
         child,
         addr,

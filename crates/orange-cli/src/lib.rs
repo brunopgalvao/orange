@@ -2,7 +2,7 @@
 //!
 //! `orange dev --kernel <kernel.elf|kernel.orange> --genesis <genesis.json>
 //! [--rpc 127.0.0.1:8545] [--blocks <n>] [--kernel-gas <n>] [--query-gas <n>] [--trace-gas <n>]
-//! [--state-history <blocks> | --archive] [--data-dir <dir>]`
+//! [--state-history <blocks> | --archive] [--interpreter] [--data-dir <dir>]`
 //! runs a single-node development chain with Ethereum JSON-RPC. The node keeps
 //! the state of its latest 1 024 blocks for historical queries and proofs, or
 //! `--state-history` of them, or every block's with `--archive` (spec 20 §5).
@@ -149,8 +149,8 @@ pub const DEFAULT_RPC: &str = "127.0.0.1:8545";
 
 /// Usage line printed on a command-line mistake.
 pub const USAGE: &str = "usage:
-  orange dev  --kernel <kernel.elf|kernel.orange> --genesis <genesis.json> [--rpc 127.0.0.1:8545] [--rpc-stop] [--rpc-cors <origin>]... [--blocks <n>] [--kernel-gas <n>] [--query-gas <n>] [--trace-gas <n>] [--state-history <blocks> | --archive] [--data-dir <dir>]
-  orange node --kernel <kernel.elf|kernel.orange> --genesis <genesis.json> [--key <64 hex> | --key-file <path>] [--data-dir <dir>] [--snapshot <file> | --sync-from-peers] [--trust-key <id>:<0x 96 bytes> | <0x 96 bytes>] [--serve-snapshots] [--listen 127.0.0.1:30333] [--peer <ip:port|host:port>]... [--bootstrap <ip:port|host:port>]... [--max-peers 32] [--outbound-peers 8] [--advertise <ip:port>] [--no-discovery] [--node-key-file <path>] [--rpc 127.0.0.1:8545] [--rpc-stop] [--rpc-debug] [--rpc-cors <origin>]... [--blocks <n>] [--query-gas <n>] [--trace-gas <n>] [--state-history <blocks> | --archive]
+  orange dev  --kernel <kernel.elf|kernel.orange> --genesis <genesis.json> [--rpc 127.0.0.1:8545] [--rpc-stop] [--rpc-cors <origin>]... [--blocks <n>] [--kernel-gas <n>] [--query-gas <n>] [--trace-gas <n>] [--state-history <blocks> | --archive] [--interpreter] [--data-dir <dir>]
+  orange node --kernel <kernel.elf|kernel.orange> --genesis <genesis.json> [--key <64 hex> | --key-file <path>] [--data-dir <dir>] [--snapshot <file> | --sync-from-peers] [--trust-key <id>:<0x 96 bytes> | <0x 96 bytes>] [--serve-snapshots] [--listen 127.0.0.1:30333] [--peer <ip:port|host:port>]... [--bootstrap <ip:port|host:port>]... [--max-peers 32] [--outbound-peers 8] [--advertise <ip:port>] [--no-discovery] [--node-key-file <path>] [--rpc 127.0.0.1:8545] [--rpc-stop] [--rpc-debug] [--rpc-cors <origin>]... [--blocks <n>] [--query-gas <n>] [--trace-gas <n>] [--state-history <blocks> | --archive] [--interpreter]
   orange key  <64 hex> | --key-file <path> | generate --out <path>
   orange genesis operator --key-file <key> --name <name> --chain-id <id> [--p2p <ip:port|host:port>] --out <card.json>
   orange genesis assemble --template <template.json> --kernel <kernel> --operator <card.json>... [--bootnode <ip:port|host:port>]... [--genesis-time <unix seconds>] [--operator-funding <wei>] [--operator-weight <gwei>] --out <genesis.json>
@@ -1093,11 +1093,13 @@ fn report_driver_state(node: &orange_node::Node, resumed: Option<&[u8]>, opened_
     }
 }
 
-/// Binds the JSON-RPC listener and announces the node.
+/// Binds the JSON-RPC listener and announces the node, and what runs its
+/// kernel.
 fn bind_rpc(
     rpc_addr: &str,
     command: &str,
-    (chain_id, name): (u64, &str),
+    chain_id: u64,
+    node: &orange_node::Node,
     key: Option<&k256::ecdsa::SigningKey>,
 ) -> Result<std::net::TcpListener, CliError> {
     let listener = match orange_rpc::http::bind(rpc_addr) {
@@ -1109,6 +1111,7 @@ fn bind_rpc(
     let validator = key.map_or("none (observer)".to_owned(), |k| {
         orange_rpc::methods::data(&orange_node::validator_id(k))
     });
+    let name = node.chain_name();
     let name = if name.is_empty() {
         String::new()
     } else {
@@ -1117,6 +1120,7 @@ fn bind_rpc(
     eprintln!(
         "orange {command} node: chain id {chain_id}{name}, validator {validator}, JSON-RPC on http://{bound}"
     );
+    eprintln!("{}", engine(node.runs_natively()));
     Ok(listener)
 }
 
@@ -1201,6 +1205,26 @@ fn genesis_argument(
     Ok((genesis, bootnodes))
 }
 
+/// What runs the kernel: native code, unless `--interpreter` asks for the
+/// reference interpreter, the way out should the two ever differ.
+fn backend(args: &[String]) -> orange_host::Backend {
+    if args.iter().any(|a| a == "--interpreter") {
+        orange_host::Backend::Interpreter
+    } else {
+        orange_host::Backend::Native
+    }
+}
+
+/// What a node says at its start of what runs its kernel: one that asked for
+/// native code and did not get it would otherwise only be slow.
+fn engine(native: bool) -> &'static str {
+    if native {
+        "the kernel runs as native code"
+    } else {
+        "the kernel runs on the interpreter, several times slower than native code: --interpreter was given, this platform has no native backend, or the system refuses executable memory"
+    }
+}
+
 /// The JSON-RPC over `node` with what its options serve (spec 20 §8.5):
 /// `orange_stop` with `--rpc-stop` and without `--no-rpc-stop`, browser
 /// pages from `--rpc-cors` origins, and tracing on a development chain,
@@ -1266,6 +1290,7 @@ pub(crate) fn run_inner(
             // Exports and DKG computations stay off the loop that answers
             // peers and keeps the clock (spec 22 §7.4, spec 15 §6.4).
             background: true,
+            backend: backend(args),
             ..orange_node::NodeConfig::default()
         },
     )?;
@@ -1284,9 +1309,8 @@ pub(crate) fn run_inner(
     }
     node.start(resumed.clone())?;
     report_driver_state(&node, resumed.as_deref(), opened_at);
-    let chain_name = node.chain_name();
     let mut rpc = rpc_for(node, args, command);
-    let listener = bind_rpc(rpc_addr, command, (chain_id, &chain_name), key.as_ref())?;
+    let listener = bind_rpc(rpc_addr, command, chain_id, rpc.node(), key.as_ref())?;
     let mut last_tick = Instant::now();
     let mut reports = Reports::default();
     let blocks_seen = Rc::new(Cell::new(0u64));
